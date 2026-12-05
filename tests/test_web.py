@@ -69,6 +69,44 @@ class MainEntry(unittest.TestCase):
         finally:
             env.close()
 
+    def test_port_in_use_is_one_clear_line_not_a_traceback(self):
+        import errno
+        env = Env()
+        try:
+            old = os.environ.get("ALM_HOME")
+            os.environ["ALM_HOME"] = env.base
+
+            def busy(self, **kw):
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            try:
+                with mock.patch.object(webapp.Flask, "run", busy), mock.patch.dict("sys.modules", {"waitress": None}), \
+                        self.assertLogs(level="ERROR") as cap:
+                    rc = webapp.main(["--port", "18998", "--config-dir", os.path.join(env.base, "config")])
+            finally:
+                if old is None:
+                    os.environ.pop("ALM_HOME", None)
+                else:
+                    os.environ["ALM_HOME"] = old
+                for h in list(webapp.logging.getLogger().handlers):
+                    if getattr(h, "baseFilename", "").endswith("web.log"):
+                        webapp.logging.getLogger().removeHandler(h)
+                        h.close()
+            self.assertEqual(rc, 2)
+            msg = "\n".join(cap.output)
+            self.assertIn("127.0.0.1:18998", msg)
+            self.assertIn("already in use", msg)
+            self.assertIn("--port", msg)
+            self.assertNotIn("Traceback", msg)
+        finally:
+            env.close()
+
+    def test_listen_error_messages(self):
+        import errno
+        m = webapp.listen_error_message
+        self.assertIn("permission denied", m("0.0.0.0", 80, OSError(errno.EACCES, "x")))
+        self.assertIn("not configured", m("10.9.9.9", 8080, OSError(errno.EADDRNOTAVAIL, "x")))
+        self.assertIn("boom", m("h", 1, OSError(5, "boom")))
+
     def test_cli_web_passes_its_options_through(self):
         from alm import cli
         seen = {}

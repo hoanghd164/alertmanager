@@ -12,7 +12,7 @@ Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã b�
 
 ```bash
 cat > /root/env-alm.sh <<'EOF'
-export H=/opt/alm                                   # ALM_HOME: code, venv, config, db, log
+export H=/opt/alm                                   # ALM_HOME: config, db, log, venv (code is the git checkout in $H/app)
 export N=vng                                        # project name: config/$N/, db/$N.sqlite
 export PROM1=10.10.99.251:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
 export PROM2=''                                     # optional (leave empty if the cluster has one replica)
@@ -61,29 +61,27 @@ Repo private: trên máy đích dùng deploy key hoặc token ở credential hel
 
 ```bash
 apt update && apt install -y git python3-venv
-[ ! -e "$H/alm" ] && git clone "$REPO" /tmp/alm-src && cp -a /tmp/alm-src/{alm,bin,requirements.txt} "$H"/ \
-  && git -C /tmp/alm-src log --oneline -1            # must equal the commit you pushed
-chown -R alm:alm "$H"
+[ ! -e "$H/app" ] && git clone "$REPO" "$H/app"       # code = a git checkout, so updates are `git pull` (see "Cập nhật code")
+git -C "$H/app" log --oneline -1                      # must equal the commit you pushed
 runuser -u alm -- python3 -m venv "$H/venv"
-runuser -u alm -- "$H/venv/bin/pip" install -r "$H/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
+runuser -u alm -- "$H/venv/bin/pip" install -r "$H/app/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
 runuser -u alm -- "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
-ls "$H" "$H/bin"
-
-# Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
-rm -rf /tmp/alm-src
+ls "$H" "$H/app/bin"
 ```
+
+Bố cục: code ở `$H/app` (chủ sở hữu root, chỉ đọc với user `alm`), còn `config/`, `db/`, `log/`, `venv/` nằm ngay dưới `$H` và **không bị `git pull` đụng tới**. Code do root clone và pull nên dịch vụ không ghi được vào thư mục code.
 
 ## 4. Lệnh `alm` cho root
 
 Engine/web chạy bằng user `alm`; nếu root chạy `alm` trực tiếp, file DB (`-wal`, `-shm`) và YAML mới sẽ thuộc root và service sẽ không ghi được. Wrapper luôn chạy bằng user `alm`:
 
 ```bash
-id alm && test -x "$H/bin/alm"                      # user from step 2 and code from step 3 must exist first
+id alm && test -x "$H/app/bin/alm"                      # user from step 2 and code from step 3 must exist first
 cat > /usr/local/bin/alm <<EOF
 #!/bin/sh
 # root -> run as user alm (runuser needs no password and no sudo); alm itself -> run directly
-if [ "\$(id -u)" = 0 ]; then exec runuser -u alm -- env ALM_HOME=$H $H/bin/alm "\$@"; fi
-exec env ALM_HOME=$H $H/bin/alm "\$@"
+if [ "\$(id -u)" = 0 ]; then exec runuser -u alm -- env ALM_HOME=$H $H/app/bin/alm "\$@"; fi
+exec env ALM_HOME=$H $H/app/bin/alm "\$@"
 EOF
 chmod 755 /usr/local/bin/alm
 cat /usr/local/bin/alm
@@ -179,8 +177,8 @@ Type=simple
 User=alm
 Group=alm
 Environment=ALM_HOME=$H
-WorkingDirectory=$H
-ExecStart=$H/bin/alm supervisor
+WorkingDirectory=$H/app
+ExecStart=$H/app/bin/alm supervisor
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -213,8 +211,8 @@ Type=simple
 User=alm
 Group=alm
 Environment=ALM_HOME=$H
-WorkingDirectory=$H
-ExecStart=$H/bin/alm web --host 127.0.0.1 --port 8080
+WorkingDirectory=$H/app
+ExecStart=$H/app/bin/alm web --host 127.0.0.1 --port 8780
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -256,7 +254,7 @@ alm logs engine -n 30
 
 Kỳ vọng:
 - `alm status`: `engine pid ..., up ...`, `sender: ... sent 0 failed 0`. Với địa chỉ Prometheus thật: `HEALTH_OK`, mỗi group có đúng 1 endpoint leader. Với địa chỉ mặc định chưa thật: `HEALTH_ERR` kiểu `DS_...` (endpoint down) là **bình thường**; điều cần thấy là engine `up` và không `NOT RUNNING`.
-- `alm endpoint list`: đúng số endpoint đã khai (3 replica: 1 leader, 2 standby).
+- `alm endpoint list`: đúng số endpoint đã khai (1 replica: 1 `active`, `HEALTH_OK` vẫn bình thường; 3 replica: 1 `active`, 2 `standby`).
 - Lần chạy đầu series đã xấu được ghi **im lặng** (baseline), nên không có tin nào.
 - Không có `ERROR` trong `alm logs engine`.
 - `ls -l $H/db` có `$N.sqlite` thuộc user `alm`.
@@ -309,16 +307,17 @@ Thử một alert thật (tuỳ chọn): sửa một ngưỡng rule thấp xuố
 ## 10. Web console
 
 ```bash
+ss -ltn | grep ':8780' || echo "8780 free"      # the port must be free (shared host: another service may use it); else change --port in alm-web.service + daemon-reload
 systemctl enable --now alm-web
 sleep 3
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/        # 200 or 302
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8780/        # 200 or 302
 journalctl -u alm-web -n 10 --no-pager
 ```
 
 Web bind `127.0.0.1`: vào từ máy bạn bằng SSH tunnel, không mở cổng ra mạng:
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 root@<máy-đích>     # then open http://127.0.0.1:8080
+ssh -p <ssh-port> -L 8780:127.0.0.1:8780 root@<máy-đích>     # then open http://127.0.0.1:8780 on your Mac
 ```
 
 Đăng nhập lần đầu `admin` / `admin`, hệ thống bắt đổi mật khẩu ngay. Hoặc đặt mật khẩu trước bằng CLI (≥ 12 ký tự, có chữ hoa, chữ thường, chữ số; không đưa mật khẩu vào tham số dòng lệnh):
@@ -399,18 +398,24 @@ alm config check                             # always before and after editing c
 
 ## Cập nhật code
 
+Sửa code trên Mac, `git push`, rồi trên máy đích:
+
 ```bash
-alm db backup && cp -a "$H/config" "/root/alm-config-$(date +%Y%m%d)"
-rm -rf /tmp/alm-src && git clone "$REPO" /tmp/alm-src && git -C /tmp/alm-src log --oneline -1
-systemctl stop alm-supervisor alm-web
-rsync -a --delete /tmp/alm-src/alm/ "$H/alm/" && rsync -a /tmp/alm-src/bin/ "$H/bin/"
-chown -R alm:alm "$H/alm" "$H/bin"
-alm config check --no-network; echo "exit=$?"            # exit 2 -> do not start, fix first
-systemctl start alm-supervisor alm-web
+git -C "$H/app" pull && git -C "$H/app" log --oneline -1
+alm config check --no-network; echo "exit=$?"            # exit 2 -> do not restart, fix first
+systemctl restart alm-supervisor alm-web
 sleep 40; alm status
 ```
 
-Thư viện thay đổi thì chạy lại `pip install` ở bước 3. Không đụng `config/` và `db/`.
+Chỉ restart khi code đổi (`.py`, web). Sửa config thì không cần pull hay restart (`alm engine reload --wait`). State nằm trong SQLite nên restart không làm mất alert đang mở.
+
+Đổi `requirements.txt` thì cài lại thư viện trước khi restart:
+
+```bash
+runuser -u alm -- "$H/venv/bin/pip" install -r "$H/app/requirements.txt" waitress
+```
+
+Muốn lùi phiên bản: `git -C "$H/app" log --oneline -5`, `git -C "$H/app" checkout <commit>`, restart. Quay lại bản mới: `git -C "$H/app" checkout main && git -C "$H/app" pull`. `git pull` báo xung đột nghĩa là ai đó sửa tay file trong `$H/app`: không sửa code trực tiếp trên máy đích.
 
 ## Dừng khẩn cấp
 

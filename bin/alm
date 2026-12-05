@@ -1,9 +1,10 @@
 #!/bin/sh
-# Launcher: runs `python3 -m alm` from the installation directory (ALM_HOME defaults to it).
+# Launcher: runs `python -m alm` from the code directory. ALM_HOME (config/db/log/venv) defaults to the code directory;
+# with a git checkout in $ALM_HOME/app, set ALM_HOME=$ALM_HOME and the venv at $ALM_HOME/venv is used.
 here="$(cd "$(dirname "$0")/.." && pwd)"
 ALM_HOME="${ALM_HOME:-$here}"
 export ALM_HOME
 PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
-if [ -n "$ALM_PYTHON" ]; then py="$ALM_PYTHON"; elif [ -x "$here/venv/bin/python" ]; then py="$here/venv/bin/python"; else py=python3; fi
+if [ -n "$ALM_PYTHON" ]; then py="$ALM_PYTHON"; elif [ -x "$ALM_HOME/venv/bin/python" ]; then py="$ALM_HOME/venv/bin/python"; elif [ -x "$here/venv/bin/python" ]; then py="$here/venv/bin/python"; else py=python3; fi
 exec "$py" -m alm "$@"

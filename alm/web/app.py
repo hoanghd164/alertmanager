@@ -7,6 +7,7 @@ strict security headers, no stack traces in responses.
 from __future__ import annotations
 
 import argparse
+import errno
 import hmac
 import json
 import logging
@@ -795,12 +796,34 @@ def main(argv=None):
         log.exception("cannot ensure the default admin")
     try:
         from waitress import serve
-        log.info("serving on http://%s:%d (waitress)", a.host, a.port)
-        serve(app, host=a.host, port=a.port, threads=8)
     except ImportError:
-        log.warning("waitress is not installed: using werkzeug's threaded server (fine for light use only)")
-        app.run(host=a.host, port=a.port, threaded=True, use_reloader=False)
+        serve = None
+    try:
+        if serve is not None:
+            log.info("serving on http://%s:%d (waitress)", a.host, a.port)
+            serve(app, host=a.host, port=a.port, threads=8)
+        else:
+            log.warning("waitress is not installed: using werkzeug's threaded server (fine for light use only)")
+            app.run(host=a.host, port=a.port, threaded=True, use_reloader=False)
+    except OSError as e:                              # bind failures: one clear line, no traceback
+        log.error("%s", listen_error_message(a.host, a.port, e))
+        return 2
     return 0
+
+
+def listen_error_message(host, port, e):
+    """A one-line, actionable explanation of why the console could not listen."""
+    where = "%s:%s" % (host, port)
+    code = getattr(e, "errno", None)
+    if code == errno.EADDRINUSE:
+        return ("alm web: cannot listen on %s: the port is already in use by another process. Find it with: ss -ltnp | grep ':%s'. "
+                "Use a free port: alm web --port <N> (systemd: change --port in alm-web.service, then systemctl daemon-reload && systemctl restart alm-web)"
+                % (where, port))
+    if code == errno.EACCES:
+        return "alm web: cannot listen on %s: permission denied (ports below 1024 need root; use a port >= 1024)" % where
+    if code == errno.EADDRNOTAVAIL:
+        return "alm web: cannot listen on %s: that address is not configured on this machine (use --host 127.0.0.1 or 0.0.0.0)" % where
+    return "alm web: cannot listen on %s: %s" % (where, e)
 
 
 if __name__ == "__main__":
