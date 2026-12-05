@@ -1,0 +1,395 @@
+# Deploy alm: từ máy trống đến service chạy
+
+Máy đích: Linux có systemd (Ubuntu 22.04 hoặc tương đương), chạy bằng root. Làm theo thứ tự, bước nào không đúng "Kỳ vọng" thì dừng.
+
+Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã bật một engine con) và **một** web console (`alm-web`). Hai dịch vụ cùng user `alm`, cùng `ALM_HOME`, dùng chung DB SQLite. Thêm project = làm lại bước 5, 6, 9 (xem mục 13).
+
+> ⚠️ Không chạy `alm engine run -p X` bằng tay song song với supervisor đã bật `X`: tin gửi trùng. Bước 8 đầu tiên chạy ở chế độ **không gửi** (`send_msg: false`), bật gửi thật ở bước 9.
+
+> ⚠️ Chưa kiểm chứng trên máy thật: các unit systemd (bước 7) và cách vào web qua SSH tunnel. Đã kiểm chứng bằng test và benchmark: engine, CLI, web (xem `docs/19-kiem-thu-va-benchmark.md`).
+
+## 0. Biến dùng chung
+
+```bash
+cat > /root/env-alm.sh <<'EOF'
+export H=/opt/alm                                   # ALM_HOME: code, venv, config, db, log
+export N=vng                                        # project name: config/$N/, db/$N.sqlite
+export PROM1=10.0.0.1:9095                          # Prometheus replicas of ONE cluster (3 replicas -> 3 values)
+export PROM2=10.0.0.2:9095
+export PROM3=10.0.0.3:9095
+export CLUSTER=CEPH-HCM01                           # datasource group name
+export BOT_TOKEN='CHANGE-ME'                        # Telegram bot token (never commit it)
+export CHAT_ID='CHANGE-ME'                          # e.g. -1001234567890
+export TOPIC_ID=''                                  # forum topic, empty if none
+export REPO=https://github.com/hoanghd164/alertmanager.git
+EOF
+chmod 600 /root/env-alm.sh                          # holds the token
+. /root/env-alm.sh
+echo "$H | $N | $CLUSTER | $PROM1 $PROM2 $PROM3"
+```
+
+Sửa các giá trị `CHANGE-ME` trước khi nạp file (hoặc sửa file rồi `. /root/env-alm.sh` lại).
+
+## 1. Kiểm tra môi trường
+
+```bash
+python3 --version                                            # >= 3.8
+python3 -c 'import hashlib; hashlib.scrypt; print("scrypt ok")'
+python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'   # >= 3.24
+python3 -m venv --help >/dev/null && echo venv ok            # else: apt install python3-venv
+timedatectl show -p NTPSynchronized --value                  # yes
+for p in $PROM1 $PROM2 $PROM3; do curl -s -o /dev/null -w "$p %{http_code}\n" --max-time 5 http://$p/-/ready; done
+curl -s -o /dev/null -w "telegram %{http_code}\n" --max-time 8 https://api.telegram.org    # 302 or 200 (404 is also reachable)
+df -h /opt
+```
+
+Kỳ vọng: Python >= 3.8 có `scrypt`, SQLite >= 3.24, NTP `yes`, cả 3 Prometheus trả `200`, Telegram truy cập được (nếu phải qua proxy: đặt `telegram_proxies` ở bước 5, không đặt ở unit).
+
+## 2. User và thư mục
+
+```bash
+id alm >/dev/null 2>&1 || useradd --system --home-dir "$H" --shell /usr/sbin/nologin alm
+mkdir -p "$H"/{config,db,log}
+chown -R alm:alm "$H"
+chmod 700 "$H/db"                                   # DB + .web_secret
+ls -ld "$H" "$H"/*
+```
+
+## 3. Cài code và virtualenv
+
+Repo private: trên máy đích dùng deploy key hoặc token ở credential helper. Không dán token vào URL.
+
+```bash
+apt update && apt install -y git python3-venv
+[ ! -e "$H/alm" ] && git clone "$REPO" /tmp/alm-src && cp -a /tmp/alm-src/{alm,bin,requirements.txt} "$H"/ \
+  && git -C /tmp/alm-src log --oneline -1            # must equal the commit you pushed
+chown -R alm:alm "$H"
+sudo -u alm python3 -m venv "$H/venv"
+sudo -u alm "$H/venv/bin/pip" install flask requests pyyaml ruamel.yaml waitress
+sudo -u alm "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
+ls "$H" "$H/bin"
+```
+
+Không dùng `requirements.txt` để cài nếu thấy `pymongo` trong đó (thuộc engine cũ); lệnh `pip install` ở trên là danh sách đúng. Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
+
+## 4. Lệnh `alm` cho root
+
+Engine/web chạy bằng user `alm`; nếu root chạy `alm` trực tiếp, file DB (`-wal`, `-shm`) và YAML mới sẽ thuộc root và service sẽ không ghi được. Wrapper luôn chạy bằng user `alm`:
+
+```bash
+cat > /usr/local/bin/alm <<EOF
+#!/bin/sh
+exec sudo -u alm env ALM_HOME=$H $H/bin/alm "\$@"
+EOF
+chmod 755 /usr/local/bin/alm
+cat /usr/local/bin/alm
+alm version
+```
+
+Kỳ vọng: `alm 2.0.0` (hoặc phiên bản hiện tại).
+
+## 5. Project và config
+
+`alm project create` tạo project ở trạng thái **tắt** (kèm `projects.yml`). Ghi đè `main.yml`, `notify.yml`, `rules/common.yml` bằng nội dung dưới (không ghi đè nếu đã có).
+
+```bash
+(
+set -e
+test -n "$N"; test -n "$CLUSTER"; test -n "$BOT_TOKEN" && [ "$BOT_TOKEN" != CHANGE-ME ]; test -n "$CHAT_ID" && [ "$CHAT_ID" != CHANGE-ME ]
+[ ! -d "$H/config/$N" ]                               # never overwrite a project
+alm project create "$N"
+D=$H/config/$N
+cat > $D/main.yml <<'EOF'
+default:
+  interval: 30
+  config_files: [rules/common.yml]
+  startup: {silence_existing: true}      # first loop: already-bad series are recorded quietly
+  msg: {send_msg: false}                 # DRY: renders and records, sends nothing (turned on in step 9)
+  datasource_notify: platform-ops
+  rule_defaults:
+    for: 2m
+    every: 30s
+    notify: team
+datasources:
+  prometheus:
+    __CLUSTER__: ["__PROM1__", "__PROM2__", "__PROM3__"]
+  canary:
+    __CLUSTER__: ['count(up)']
+EOF
+cat > $D/notify.yml <<'EOF'
+channels:
+  tg-main: {type: telegram, bot_token: "__BOT_TOKEN__"}
+receivers:
+  ops: {channel: tg-main, chat_id: __CHAT_ID__}
+groups:
+  team: [ops]
+  platform-ops: [ops]
+contacts: {}
+EOF
+cat > $D/rules/common.yml <<'EOF'
+rules:
+  - id: node-cpu-used
+    title: CPU used
+    query: 100 - avg by (hostname) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100
+    levels: {85: warning, 95: critical}
+    unit: '%'
+    for: 5m
+    message: "CPU {{ labels.hostname }} {{ value }}{{ unit }}"
+EOF
+sed -i -e "s#__CLUSTER__#$CLUSTER#g" -e "s#__PROM1__#$PROM1#" -e "s#__PROM2__#$PROM2#" -e "s#__PROM3__#$PROM3#" $D/main.yml
+sed -i -e "s#__BOT_TOKEN__#$BOT_TOKEN#" -e "s#__CHAT_ID__#$CHAT_ID#" $D/notify.yml
+[ -z "$TOPIC_ID" ] || sed -i "s#chat_id: $CHAT_ID}#chat_id: $CHAT_ID, topic_id: $TOPIC_ID}#" $D/notify.yml
+[ "$(grep -c '__' $D/main.yml $D/notify.yml | awk -F: '{s+=$2} END{print s}')" = 0 ]
+chown -R alm:alm $D; chmod 600 $D/notify.yml
+ls -l $D $D/rules
+)
+[ $? = 0 ] && echo "STEP 5 OK" || echo "STEP 5 REFUSED: a check above failed; nothing was overwritten"
+alm project enable "$N" && alm project default "$N" && alm project list
+```
+
+Kỳ vọng: `STEP 5 OK`, `alm project list` hiện `$N  yes  *`. Rule trên là mẫu CPU; thay bằng rule thật của bạn (`docs/05-viet-rule.md`, mẫu: `docs/06-rule-mau.md`). Qua proxy: thêm `telegram_proxies: {enable: true, ipaddr: x, port: 3128}` dưới `default:` (`docs/04-cau-hinh.md`).
+
+## 6. Kiểm config
+
+```bash
+alm config check --no-network; echo "exit=$?"
+alm config check; echo "exit=$?"          # also probes Telegram getMe and each Prometheus
+alm rule lint; echo "exit=$?"
+alm notify list
+```
+
+Kỳ vọng: không có `[FAIL]`. `[WARN] state db database not found` là bình thường trước lần chạy đầu. Với `config check` đầy đủ: bot `getMe` OK, cả 3 endpoint đạt. Token chỉ hiện dạng `123456...UVWX`. Exit 2 (có FAIL) thì sửa config rồi chạy lại, không sang bước sau.
+
+## 7. systemd
+
+```bash
+cat > /etc/systemd/system/alm-supervisor.service <<EOF
+[Unit]
+Description=alm alert engine supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alm
+Group=alm
+Environment=ALM_HOME=$H
+WorkingDirectory=$H
+ExecStart=$H/bin/alm supervisor
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$H/db $H/log $H/config
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/alm-web.service <<EOF
+[Unit]
+Description=alm web console
+After=network-online.target
+
+[Service]
+Type=simple
+User=alm
+Group=alm
+Environment=ALM_HOME=$H
+WorkingDirectory=$H
+ExecStart=$H/bin/alm web --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$H/db $H/log $H/config
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemd-analyze verify /etc/systemd/system/alm-supervisor.service /etc/systemd/system/alm-web.service
+```
+
+Kỳ vọng: `systemd-analyze verify` không in lỗi. `ReadWritePaths` phải có `config/` vì web/CLI ghi YAML.
+
+## 8. Chạy thử không gửi (dry)
+
+`send_msg: false` đang bật từ bước 5: engine đánh giá, ghi state và render tin nhưng không gửi gì ra Telegram.
+
+```bash
+systemctl enable --now alm-supervisor
+sleep 40
+systemctl status alm-supervisor --no-pager | head -12
+alm status; echo "exit=$?"
+alm health detail; echo "exit=$?"
+alm endpoint list
+alm alert list --limit 20
+alm logs engine -n 30
+```
+
+Kỳ vọng:
+- `alm status`: `engine pid ..., up ...`, `HEALTH_OK`, mỗi group có đúng 1 endpoint leader, `sender: ... sent 0 failed 0`.
+- `alm endpoint list`: 3 endpoint, 1 leader, 2 standby.
+- Lần chạy đầu series đã xấu được ghi **im lặng** (baseline), nên không có tin nào.
+- Không có `ERROR` trong `alm logs engine`.
+- `ls -l $H/db` có `$N.sqlite` thuộc user `alm`.
+
+Chờ ít nhất một vòng 30 s sau khi bật; `alm status` thấy `NOT RUNNING` thì xem `journalctl -u alm-supervisor -n 50`.
+
+## 9. Bật gửi thật
+
+```bash
+alm notify test ops --message "alm deploy test"     # send_msg=false: prints "not sent"
+sed -i 's/send_msg: false/send_msg: true/' "$H/config/$N/main.yml"
+alm engine reload --wait
+alm notify test ops --message "alm deploy test"     # a real message must arrive in the chat
+alm status
+```
+
+Kỳ vọng: sau khi bật, tin `[TEST] alm deploy test` đến đúng chat/topic, `alm status` vẫn `HEALTH_OK`, `sender: failed 0`. Không thấy tin: `alm notify list` (đúng chat_id?), `alm logs engine --level warning`. Lỗi sai cú pháp config thì reload bị từ chối và engine **giữ config cũ** (`alm health` báo `cfg_error`).
+
+Thử một alert thật (tuỳ chọn): sửa một ngưỡng rule thấp xuống, chờ `for` + 1-2 vòng, kiểm `alm alert list --firing` và tin Telegram, rồi trả ngưỡng về. Series đã xấu ngay từ vòng đầu sẽ im lặng (baseline); chỉ chuyển trạng thái sau đó mới báo.
+
+## 10. Web console
+
+```bash
+systemctl enable --now alm-web
+sleep 3
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/        # 200 or 302
+journalctl -u alm-web -n 10 --no-pager
+```
+
+Web bind `127.0.0.1`: vào từ máy bạn bằng SSH tunnel, không mở cổng ra mạng:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 root@<máy-đích>     # then open http://127.0.0.1:8080
+```
+
+Đăng nhập lần đầu `admin` / `admin`, hệ thống bắt đổi mật khẩu ngay. Hoặc đặt mật khẩu trước bằng CLI (≥ 12 ký tự, có chữ hoa, chữ thường, chữ số; không đưa mật khẩu vào tham số dòng lệnh):
+
+```bash
+read -rsp "admin password: " PW; echo
+printf '%s\n' "$PW" | alm user passwd admin --password-stdin; unset PW
+printf '%s\n' 'Abcdefghij12' | alm user add viewer1 --role viewer --password-stdin
+alm user list
+```
+
+Kỳ vọng: đăng nhập được, trang Overview hiện project `$N`, mỗi panel có khối "Same from the CLI". Mở ra ngoài mạng (HTTPS reverse proxy) là việc riêng, chưa có hướng dẫn đã kiểm chứng.
+
+## 11. Test khởi động lại và chịu lỗi
+
+```bash
+systemctl restart alm-supervisor; sleep 45; alm status                   # engine back, state kept (no duplicate "New" alerts)
+pkill -f "alm engine run -p $N"; sleep 20; alm status                   # supervisor restarts the engine (backoff 5 s)
+journalctl -u alm-supervisor -n 20 --no-pager
+reboot                                                                   # after reboot: both services are active
+```
+
+Sau reboot:
+
+```bash
+systemctl is-active alm-supervisor alm-web
+alm status
+```
+
+Kỳ vọng: engine tự dựng lại, không có tin trùng vì state nằm trong SQLite, hai service `active` sau reboot.
+
+## 12. Theo dõi vài ngày
+
+```bash
+alm status
+alm health detail
+alm endpoint stats
+alm logs engine --level warning -n 50
+alm db info
+journalctl -u alm-supervisor -u alm-web --since "1 day ago" -p warning --no-pager | tail -30
+```
+
+Sao lưu DB định kỳ (an toàn khi engine chạy), ví dụ cron hằng ngày:
+
+```bash
+cat > /etc/cron.d/alm-backup <<EOF
+15 3 * * * root /usr/local/bin/alm db backup >/dev/null 2>&1
+EOF
+alm db backup && ls -l "$H/db/backup"
+```
+
+Kèm sao lưu `$H/config/` (chứa token, giữ quyền 600). `db/backup/` không tự xoay vòng: dọn file cũ bằng tay.
+
+## 13. Thêm project khác trên cùng máy
+
+Đặt `N` và các giá trị mới trong file env (hoặc `export` lại), rồi làm lại **bước 5, 6, 9** (project mới là project **tắt** cho tới khi `alm project enable`). Supervisor tự khởi động engine mới (hot reload `projects.yml`), không cần restart. Mỗi project có DB, log và config riêng; đừng chạy hai engine cho cùng một project.
+
+```bash
+alm project list
+alm -p <tên> status
+```
+
+## Điều khiển hằng ngày
+
+```bash
+alm status                                   # overview (exit 0/1/2 = OK/WARN/ERR)
+alm alert list --firing                      # current alerts
+alm silence add ... ; alm silence list       # mute alerts (see docs/17 §8)
+alm engine pause   / alm engine resume       # stop/start SENDING (rules still evaluate)
+alm engine reload --wait                     # apply config edits now (it also hot reloads on its own)
+alm config check                             # always before and after editing config
+```
+
+## Cập nhật code
+
+```bash
+alm db backup && cp -a "$H/config" "/root/alm-config-$(date +%Y%m%d)"
+rm -rf /tmp/alm-src && git clone "$REPO" /tmp/alm-src && git -C /tmp/alm-src log --oneline -1
+systemctl stop alm-supervisor alm-web
+rsync -a --delete /tmp/alm-src/alm/ "$H/alm/" && rsync -a /tmp/alm-src/bin/ "$H/bin/"
+chown -R alm:alm "$H/alm" "$H/bin"
+alm config check --no-network; echo "exit=$?"            # exit 2 -> do not start, fix first
+systemctl start alm-supervisor alm-web
+sleep 40; alm status
+```
+
+Thư viện thay đổi thì chạy lại `pip install` ở bước 3. Không đụng `config/` và `db/`.
+
+## Dừng khẩn cấp
+
+```bash
+alm engine pause                             # stop sending, engine keeps evaluating and recording
+systemctl stop alm-supervisor                # stop everything; state stays in SQLite
+# later
+systemctl start alm-supervisor && alm engine resume
+```
+
+## Gỡ
+
+```bash
+systemctl disable --now alm-supervisor alm-web
+alm db backup --dest /root/alm-final-$(date +%Y%m%d).sqlite
+tar czf /root/alm-config-final.tgz -C "$H" config            # holds the bot token: keep private or destroy
+rm -f /etc/systemd/system/alm-supervisor.service /etc/systemd/system/alm-web.service /etc/cron.d/alm-backup /usr/local/bin/alm
+systemctl daemon-reload
+```
+
+⚠️ Xoá `$H` (code, config, DB, log) và user `alm` chỉ sau khi chắc đã lưu bản sao lưu ở trên: `rm -rf /opt/alm && userdel alm`.
