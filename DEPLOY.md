@@ -43,7 +43,7 @@ curl -s -o /dev/null -w "telegram %{http_code}\n" --max-time 8 https://api.teleg
 df -h /opt
 ```
 
-Kỳ vọng: Python >= 3.8 có `scrypt`, SQLite >= 3.24, NTP `yes`, mỗi Prometheus đã khai trả `200`, Telegram truy cập được (nếu phải qua proxy: đặt `telegram_proxies` ở bước 5, không đặt ở unit). Chưa có Prometheus hay Telegram thật thì bỏ qua hai dòng `curl` tương ứng và sửa ở bước 9.
+Kỳ vọng: Python >= 3.8 có `scrypt`, SQLite >= 3.24, NTP `yes`, mỗi Prometheus đã khai trả `200`, Telegram truy cập được. Máy không ra thẳng Telegram (curl timeout) thì phải đặt `telegram_proxies` ở bước 9; biến `HTTP_PROXY` của hệ thống hay unit **không có tác dụng** vì alm tắt `trust_env`. Chưa có Prometheus hay Telegram thật thì bỏ qua hai dòng `curl` tương ứng và sửa ở bước 9.
 
 ## 2. User và thư mục
 
@@ -141,7 +141,7 @@ EOF
 sed -i -e "s#__CLUSTER__#$CLUSTER#g" -e "s#__PROMS__#$PL#" $D/main.yml
 sed -i -e "s#__BOT_TOKEN__#$BOT_TOKEN#" -e "s#__CHAT_ID__#$CHAT_ID#" $D/notify.yml
 [ -z "$TOPIC_ID" ] || sed -i "s#chat_id: $CHAT_ID}#chat_id: $CHAT_ID, topic_id: $TOPIC_ID}#" $D/notify.yml
-[ "$(grep -c '__' $D/main.yml $D/notify.yml | awk -F: '{s+=$2} END{print s}')" = 0 ]
+! grep -qE '__(CLUSTER|PROMS|BOT_TOKEN|CHAT_ID)__' $D/main.yml $D/notify.yml    # every placeholder was replaced
 chown -R alm:alm $D; chmod 600 $D/notify.yml
 ls -l $D $D/rules
 )
@@ -149,8 +149,7 @@ ls -l $D $D/rules
 alm project enable "$N" && alm project default "$N" && alm project list
 ```
 
-Kỳ vọng: `STEP 5 OK`, `alm project list` hiện `$N  yes  *`, và `grep -A3 prometheus: $H/config/$N/main.yml` hiện đúng danh sách replica đã khai. Token, chat id và Prometheus đang là giá trị mặc định thì **bình thường**: sửa ở bước 9. Rule trên là mẫu CPU; thay bằng rule thật của bạn (`docs/05-viet-rule.md`, mẫu: `docs/06-rule-mau.md`). Qua proxy: thêm `telegram_proxies: {enable: true, ipaddr: x, port: 3128}` dưới `default:` (`docs/04-cau-hinh.md`).
-
+Kỳ vọng: `STEP 5 OK`, `alm project list` hiện `$N  yes  *`, và `grep -A3 prometheus: $H/config/$N/main.yml` hiện đúng danh sách replica đã khai. Token, chat id và Prometheus đang là giá trị mặc định thì **bình thường**: sửa ở bước 9. Rule trên là mẫu CPU; thay bằng rule thật của bạn (`docs/05-viet-rule.md`, mẫu: `docs/06-rule-mau.md`).
 ## 6. Kiểm config
 
 ```bash
@@ -282,6 +281,14 @@ alm config check; echo "exit=$?"    # real probe: Telegram getMe and every Prome
 alm engine reload --wait
 ```
 
+**Máy không ra thẳng Telegram** (`curl https://api.telegram.org` timeout, `config check` báo `getMe: ConnectTimeout`): đặt proxy HTTP trong `main.yml`, dưới `default:`. Bot `tg-main` đã dùng `proxy: default` nên tự theo khối này:
+
+```yaml
+  telegram_proxies: {enable: true, ipaddr: 10.0.0.5, port: 3128}     # your HTTP proxy
+```
+
+Rồi `alm config check` lại: dòng `[PASS] bot tg-main` phải hiện. Chưa qua được thì chưa bật gửi.
+
 Rồi bật gửi và thử:
 
 ```bash
@@ -328,7 +335,12 @@ Kỳ vọng: đăng nhập được, trang Overview hiện project `$N`, mỗi p
 systemctl restart alm-supervisor; sleep 45; alm status                   # engine back, state kept (no duplicate "New" alerts)
 pkill -f "alm engine run -p $N"; sleep 20; alm status                   # supervisor restarts the engine (backoff 5 s)
 journalctl -u alm-supervisor -n 20 --no-pager
-reboot                                                                   # after reboot: both services are active
+```
+
+⚠️ Reboot cả máy (chỉ khi máy này được phép khởi động lại; trên máy dùng chung thì bỏ qua và chỉ kiểm `systemctl is-enabled alm-supervisor alm-web` = `enabled`):
+
+```bash
+reboot
 ```
 
 Sau reboot:
