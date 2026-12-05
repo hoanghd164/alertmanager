@@ -1,0 +1,12 @@
+# fixture notify
+channels:
+  tg-main: {type: telegram, bot_token: "123456:ABCDEFGHIJKLMNOPQRSTUVWX", proxy: default}
+  slack1: {type: slack}
+receivers:
+  ops: {channel: tg-main, chat_id: -100123, topic_id: 12}
+  boss: {channel: tg-main, chat_id: "-100999"}
+groups:
+  team: [ops]
+  escalate: [team, boss]
+contacts:
+  alice: "@alice"

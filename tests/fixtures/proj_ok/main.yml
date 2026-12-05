@@ -1,0 +1,27 @@
+# fixture: a good project
+default:
+  interval: 30
+  healthcheck: {enable: true, schedules: ["08:00"], notify: ops}
+  datasource_notify: ops
+  config_files: [rules/common.yml, ../shared/extra.yml]
+  rule_defaults:
+    for: 2m
+    every: 30s
+    notify: team
+    contacts: ["@alice"]
+
+datasources:
+  prometheus:
+    CEPH-HCM01:
+      - 10.0.0.1:9095
+      - {endpoint: "10.0.0.2:9095", priority: 10, note: standby, maintenance_until: "2099-01-01T00:00:00"}
+    CEPH-HAN01: ["10.0.1.1:9095"]
+  canary:
+    CEPH-HCM01: ['count(ceph_health_status)']
+
+rules:
+  - id: inline-up
+    query: up
+    states: {0: down, 1: up}
+    bad: [0]
+    message: "{{ rule }} is {{ state }}"

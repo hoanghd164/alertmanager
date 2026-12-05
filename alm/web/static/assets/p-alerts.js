@@ -1,0 +1,72 @@
+(function () {
+  'use strict';
+  var PER = 15, qs = new URLSearchParams(location.search);
+  var st = { kind: 'all', page: 1, q: qs.get('q') || '', rule: '', group: '', sel: {}, items: [] };
+  var KINDS = [['all', 'All'], ['firing', 'Firing'], ['pending', 'Pending'], ['nodata', 'No data'], ['inhibited', 'Inhibited'], ['silenced', 'Silenced'], ['closed', 'Closed']];
+
+  function params() { return { state: st.kind === 'all' ? '' : st.kind, rule: st.rule, group: st.group, q: st.q, limit: PER, offset: (st.page - 1) * PER }; }
+  function chips(c) {
+    var s = (c && c.state) || {};
+    return KINDS.map(function (k) { var n = k[0] === 'all' ? Object.keys(s).reduce(function (a, x) { return a + s[x]; }, 0) : s[k[0]]; return '<button class="chip ' + (st.kind === k[0] ? 'on' : '') + '" data-k="' + k[0] + '">' + esc(T(k[1])) + (n != null ? ' <span class="n">' + num(n) + '</span>' : '') + '</button>'; }).join('');
+  }
+  function selBar() {
+    var n = Object.keys(st.sel).length, b = document.getElementById('selbar'); b.hidden = !n;
+    document.getElementById('seln').textContent = T('{n} selected', { n: n });
+  }
+  function view() {
+    return API.get('/api/alerts', params()).then(function (r) {
+      st.items = r.items; document.getElementById('chips').innerHTML = chips(r.counts);
+      document.getElementById('cnt').textContent = T('{n} alerts', { n: r.total });
+      document.getElementById('pager').innerHTML = pager(r.total, st.page, PER); hydrate(document.getElementById('pager'));
+      if (!r.items.length) return '<div class="empty"><div class="big">🎉</div>' + T('No alerts match this filter.') + '</div>';
+      var admin = isAdmin();
+      var heads = (admin ? [['', 'sel-col']] : []).concat([T('Severity'), T('Rule'), T('Group'), T('Series'), [T('Value'), 'num'], T('Since'), T('Receivers')]);
+      return table(heads, r.items.map(function (a) {
+        var cells = [alertBadge(a), '<b>' + esc(a.rule) + '</b><div class="muted" style="font-size:12px">' + esc(a.title) + '</div>', esc(a.group), labelsHtml(a.labels, 3), '<b>' + esc(fmtVal(a.value)) + '</b>',
+          '<span class="muted">' + esc(fmtTs(a.since)) + '</span>', (a.receivers || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') || '<span class="muted">—</span>'];
+        if (admin) cells.unshift('<input type="checkbox" class="cb" data-sel="' + esc(a.id) + '" ' + (st.sel[a.id] ? 'checked' : '') + ' aria-label="' + esc(T('Select')) + '">');
+        return { a: 'data-id="' + esc(a.id) + '"', c: cells };
+      }));
+    });
+  }
+  function go() { return reload('#tbl', view).then(selBar); }
+
+  ALM.start({ page: 'alerts', title: T('Alerts'), sub: T('Every series the engine tracks, with its state'), doc: T('doc.alerts'), init: function () {
+    var c = document.getElementById('content');
+    c.innerHTML = '<div class="page-actions"><div class="chips" id="chips"></div><span class="grow"></span><span class="live"><i></i><span data-updated></span></span><button class="btn" id="refresh">' + icon('refresh') + ' ' + T('Refresh') + '</button></div>' +
+      '<div class="card"><div class="card-head"><h3>' + T('Alerts') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span>' +
+      '<select class="select" id="frule"><option value="">' + T('All rules') + '</option></select><select class="select" id="fgrp"><option value="">' + T('All groups') + '</option></select>' +
+      '<label class="search" style="width:220px;height:36px">' + icon('search') + '<input id="q" placeholder="' + esc(T('Filter rule, host, group')) + '" value="' + esc(st.q) + '"></label></div>' +
+      '<div class="row" id="selbar" hidden style="margin-bottom:12px;flex-wrap:wrap"><b id="seln"></b><button class="btn sm" id="bulk">' + icon('mute') + ' ' + T('Silence selected') + '</button><button class="btn sm ghost" id="clr">' + T('Clear selection') + '</button></div>' +
+      '<div class="tablewrap" id="tbl">' + skeleton(8, 6) + '</div><div class="pager" id="pager"></div></div>';
+    hydrate(c);
+    API.get('/api/rules', null, { quiet: true }).then(function (rs) { document.getElementById('frule').insertAdjacentHTML('beforeend', rs.map(function (r) { return '<option value="' + esc(r.id) + '">' + esc(r.id) + '</option>'; }).join('')); });
+    API.get('/api/endpoints', null, { quiet: true }).then(function (e) { document.getElementById('fgrp').insertAdjacentHTML('beforeend', e.groups.map(function (g) { return '<option value="' + esc(g.name) + '">' + esc(g.name) + '</option>'; }).join('')); });
+    go();
+    document.getElementById('chips').onclick = function (e) { var b = e.target.closest('[data-k]'); if (b) { st.kind = b.dataset.k; st.page = 1; go(); } };
+    document.getElementById('pager').onclick = function (e) { var b = e.target.closest('[data-p]'); if (b) { st.page = +b.dataset.p; go(); } };
+    document.getElementById('q').oninput = debounce(function (e) { st.q = e.target.value; st.page = 1; go(); }, 300);
+    document.getElementById('frule').onchange = function (e) { st.rule = e.target.value; st.page = 1; go(); };
+    document.getElementById('fgrp').onchange = function (e) { st.group = e.target.value; st.page = 1; go(); };
+    document.getElementById('refresh').onclick = go;
+    document.getElementById('clr').onclick = function () { st.sel = {}; go(); };
+    document.getElementById('tbl').onclick = function (e) {
+      var cb = e.target.closest('[data-sel]');
+      if (cb) { if (cb.checked) { st.sel[cb.dataset.sel] = st.items.filter(function (a) { return a.id === cb.dataset.sel; })[0]; } else delete st.sel[cb.dataset.sel]; selBar(); return; }
+      var r = e.target.closest('tr[data-id]'); if (r) openAlert(r.dataset.id);
+    };
+    document.getElementById('bulk').onclick = function () {
+      var items = Object.keys(st.sel).map(function (k) { return st.sel[k]; }).filter(Boolean);
+      formModal({ title: T('Silence {n} alerts', { n: items.length }), banner: T('One silence per selected series is created. They are still tracked, just not sent.'), values: { hours: '4', reason: '' },
+        fields: [{ k: 'hours', label: T('Duration'), type: 'select', options: [['1', T('1 hour')], ['4', T('4 hours')], ['24', T('24 hours')], ['168', T('7 days')]] }, { k: 'reason', label: T('Reason'), req: true, span: 4 }],
+        okLabel: T('Silence'), onSave: function (v) {
+          var until = Math.round(Date.now() / 1000 + 3600 * Number(v.hours));
+          return Promise.all(items.map(function (a) {
+            var match = {}; Object.keys(a.labels || {}).forEach(function (k) { match[k] = reEsc(a.labels[k]); });
+            return API.post('/api/alerts/silence', { rule: reEsc(a.rule), match: match, until: until, reason: v.reason });
+          })).then(function () { closeAll(); st.sel = {}; toast(T('{n} silences created', { n: items.length })); go(); }, function () { /* toasted */ });
+        } });
+    };
+    setInterval(function () { if (!document.hidden && !document.querySelector('.modal.on')) go(); }, 30000);
+  } });
+})();

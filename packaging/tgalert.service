@@ -1,0 +1,27 @@
+[Unit]
+Description=tgalert - Prometheus to Telegram alert engine (supervisor: one engine per enabled project)
+Documentation=file:///opt/tgalert/docs/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgalert
+Group=tgalert
+WorkingDirectory=/opt/tgalert
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/default/tgalert
+ExecStart=/opt/tgalert/venv/bin/python /opt/tgalert/run.py
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+# hardening: the engine only needs to write its own config, state and logs
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/tgalert /var/lib/tgalert /var/log/tgalert
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+rules:
+  - id: shared-latency
+    query: latency_ms
+    when: '>'
+    levels: {200: warning}
+    unit: ms
+    repeat: 1h
+    on_absent: {mode: resolve, expire: 2h}
+    message: "latency {{ value }}{{ unit }}"

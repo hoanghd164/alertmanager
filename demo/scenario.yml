@@ -1,0 +1,41 @@
+# Live demo scenario for mock_prometheus.py (used by run_demo.sh)
+# Each value lasts `step_seconds`. null = series absent.
+# loop: false -> the values play ONCE, then each series holds its last value (one alert +
+# one resolve per rule). loop: true replays forever = a new alert/resolve every cycle.
+# run.py (config/demo/main.yml) polls every 5s -> ~2 loops per step.
+step_seconds: 10
+loop: false
+
+series:
+  # common.yml / Service Status (==, verify=1): goes inactive at step 2, back at step 5
+  - query: service_status
+    labels: {instance: node1:9100, job: node, service: nginx}
+    values: [1, 1, 0, 0, 0, 1, 1, 1]
+
+  # common.yml / NF Conntrack (>= 90, verify=2)
+  - query: nf_conntrack_percent
+    labels: {instance: node1:9100, job: node}
+    values: [40, 92, 95, 95, 60, 60, 60, 60]
+
+  # common.yml / Monitoring Endpoint (==, verify=5): one target stays up, one goes down
+  - query: up
+    labels: {instance: node1:9100, job: node}
+    values: [1, 1, 1, 1, 1, 1, 1, 1]
+  - query: up
+    labels: {instance: node2:9100, job: node}
+    values: [1, 0, 0, 0, 0, 1, 1, 1]
+
+  # ceph.yml / Ceph OSD (==, verify=1)
+  - query: sum by (instance, public_addr, cluster_addr, device_class, hostname, ceph_daemon) (ceph_osd_up)
+    labels: {ceph_daemon: osd.3, hostname: ceph2, device_class: ssd}
+    values: [1, 1, 1, 0, 0, 1, 1, 1]
+
+  # ceph.yml / Ceph Pool Percent Used (>= 75/80/85/90, verify=5): 77 -> 91 -> back to 40
+  - query: (ceph_pool_percent_used  * on(instance, pool_id) group_left(name) ceph_pool_metadata{name!~".mgr|.nfs|.rgw.root|fs.*|default.*|cephfs.*"}) * 100
+    labels: {name: rbd, pool_id: "2"}
+    values: [50, 77, 77, 77, 91, 91, 91, 40, 40, 40, 40]
+
+  # compare.yml / Ceph Health Status (!=, verify=2)
+  - query: ceph_health_status
+    labels: {cluster: PUBC07}
+    values: [0, 1, 1, 2, 2, 0, 0, 0]

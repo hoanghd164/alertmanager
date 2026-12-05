@@ -1,0 +1,146 @@
+(function () {
+  'use strict';
+  var T_ = 'ds', GROUPS = [], epRe = /^[\w.-]+:\d{2,5}$/, HG = '', DAYS = 30;
+  function epBadge(e) {
+    if (e.role === 'maint') return '<span class="badge b-warn">' + T('maintenance') + '</span>';
+    if (e.role === 'active') return '<span class="badge b-ok">' + T('leader') + '</span>';
+    if (e.role === 'cooldown' || e.state === 'down') return '<span class="badge b-crit">' + T('down') + '</span>';
+    if (e.state === 'nodata' || e.state === 'no_data' || e.state === 'no-data') return '<span class="badge b-nodata">' + T('no data') + '</span>';
+    return '<span class="badge b-info">' + T('standby') + '</span>';
+  }
+  var admin = function () { return isAdmin(); };
+  var epPayload = function (e, over) { return Object.assign({ addr: e.addr, priority: e.priority, note: e.note, maintenance_until: e.maintenance_until }, over || {}); };
+
+  function dsView() {
+    return API.get('/api/endpoints').then(function (r) {
+      GROUPS = r.groups;
+      if (!GROUPS.length) return '<div class="empty card"><div class="big">🛰️</div>' + T('No datasource groups yet.') + '</div>';
+      return GROUPS.map(function (g) {
+        var lead = g.endpoints.filter(function (e) { return e.role === 'active'; })[0], a = admin();
+        return '<div class="card" style="margin-bottom:20px" data-g="' + esc(g.name) + '"><div class="card-head"><h3>' + esc(g.name) + '</h3>' +
+          (lead ? '<span class="badge b-ok">' + T('leader {a}', { a: esc(lead.addr) }) + '</span>' : '<span class="badge b-crit">' + T('no usable endpoint') + '</span>') + '<span class="sp"></span>' +
+          '<button class="btn sm" data-ga="probe">' + icon('refresh') + ' ' + T('Probe') + '</button>' +
+          (a ? '<button class="btn sm" data-ga="addep">' + icon('server') + ' ' + T('Add endpoint') + '</button><button class="btn sm" data-ga="editg">' + icon('rule') + ' ' + T('Edit group') + '</button><button class="btn sm" data-ga="delg" style="color:var(--crit)">' + icon('x') + ' ' + T('Delete') + '</button>' : '') + '</div>' +
+          '<div class="row" style="flex-wrap:wrap;margin-bottom:10px;gap:6px"><span class="muted" style="font-size:12.5px">' + T('Canary:') + '</span>' + (g.canary.map(function (c) { return '<span class="pill">' + esc(c) + '</span>'; }).join('') || '<span class="muted">' + T('none — health only') + '</span>') + '</div>' +
+          '<div class="tablewrap">' + table([T('Endpoint'), T('State'), [T('Latency'), 'num'], [T('Priority'), 'num'], T('Note'), [T('Actions'), 'act']], g.endpoints.map(function (e) {
+            return { a: 'data-ep="' + esc(e.addr) + '"', c: ['<span class="mono"><b>' + esc(e.addr) + '</b></span>', epBadge(e) + (e.maintenance_until ? '<div class="muted" style="font-size:11.5px">' + T('until {t}', { t: esc(fmtTs(e.maintenance_until)) }) + '</div>' : '') + (e.last_err && e.state === 'down' ? '<div class="muted" style="font-size:11.5px">' + esc(e.last_err) + '</div>' : ''),
+              e.latency_ms ? esc(Math.round(e.latency_ms)) + ' ms' : '—', e.priority ? esc(e.priority) : '—', '<span class="muted">' + esc(e.note) + '</span>',
+              rowMenu(a ? [[T('Probe now'), 'probe', '', 'zap'], [e.role === 'maint' ? T('End maintenance') : T('Maintenance'), 'maint', '', 'clock'], [T('Edit'), 'edit', '', 'rule'], [T('Remove'), 'rm', 'del', 'x']] : [[T('Probe now'), 'probe', '', 'zap']])] };
+          })) + '</div></div>';
+      }).join('');
+    });
+  }
+  function targetsView() {
+    return API.get('/api/targets').then(function (r) {
+      var down = r.items.filter(function (i) { return i.health !== 'up'; }).slice(0, 50);
+      var head = '<div class="card" style="margin-bottom:20px"><div class="card-head"><h3>' + T('Scrape targets') + '</h3><span class="badge b-gray">' + T('{u} / {t} up', { u: num(r.up), t: num(r.total) }) + '</span><span class="sp"></span><span class="muted" style="font-size:12.5px">' +
+        (r.ts ? T('cached · {a} ago', { a: esc(fmtAgo(r.ts)) }) : T('no data cached yet')) + '</span>' + (admin() ? '<button class="btn sm" id="trefresh">' + icon('refresh') + ' ' + T('Fetch now') + '</button>' : '') + '</div>';
+      var sum = r.summary.length ? '<div class="tablewrap">' + table([T('Group'), T('Job'), [T('Up / total'), 'num'], [T('Down'), 'num'], T('Watched by')], r.summary.map(function (s) {
+        return { c: [esc(s.group), esc(s.job), esc(s.up + ' / ' + s.total), s.down ? '<b style="color:var(--crit)">' + num(s.down) + '</b>' : '0', (s.watched_by || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') + (s.parent_firing ? ' <span class="badge b-crit">' + T('{n} firing', { n: num(s.parent_firing) }) + '</span>' : '') + (!(s.watched_by || []).length ? '<span class="badge b-warn">' + T('no parent rule') + '</span>' : '')] };
+      })) + '</div></div>' : '<div class="empty"><div class="big">📡</div>' + T('No targets cached yet. The engine stores them when it runs.') + '</div></div>';
+      var cov = r.coverage.filter(function (c) { return !c.watched; });
+      var grid = '<div class="grid g-2"><div class="card"><div class="card-head"><h3>' + T('Down now') + '</h3></div><div class="feed">' + (down.map(function (d) { return '<div class="it"><time>' + esc(d.group) + '</time><div><b>' + esc(d.hostname || d.instance) + '</b> ' + esc(d.job) + ' · ' + esc(d.last_error || d.health) + '</div></div>'; }).join('') || '<span class="muted">' + T('Nothing is down.') + '</span>') + '</div></div>' +
+        '<div class="card"><div class="card-head"><h3>' + T('Coverage') + '</h3></div>' + (cov.map(function (c) { return '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('<b>{j}</b> has no parent rule: its targets can die silently.', { j: esc(c.job) }) + '</div></div>'; }).join('') +
+          r.coverage.filter(function (c) { return c.watched; }).map(function (c) { return '<div class="banner info" style="margin-bottom:10px">' + icon('check') + '<div>' + T('<b>{j}</b> is covered by {r}.', { j: esc(c.job), r: esc(c.parent_rules.join(', ')) }) + '</div></div>'; }).join('') || (cov.length ? '' : '<span class="muted">—</span>')) + '</div></div>';
+      return head + sum + grid;
+    });
+  }
+  function histView() {
+    return API.get('/api/endpoints/history', { group: HG, limit: 200 }).then(function (rows) {
+      var opts = '<option value="">' + T('All groups') + '</option>' + GROUPS.map(function (g) { return '<option value="' + esc(g.name) + '"' + (g.name === HG ? ' selected' : '') + '>' + esc(g.name) + '</option>'; }).join('');
+      return '<div class="card"><div class="card-head"><h3>' + T('Endpoint switches') + '</h3><span class="sp"></span><select class="select" id="hg">' + opts + '</select></div><div class="tablewrap">' + (rows.length ? table([T('Time'), T('Group'), T('From'), T('To'), T('Reason'), T('Notified')], rows.map(function (h) {
+        return { c: ['<span class="mono">' + esc(fmtTs(h.ts)) + '</span>', esc(h.grp), '<span class="mono">' + esc(h.from_ep || '—') + '</span>', '<span class="mono">' + esc(h.to_ep || '—') + '</span>', badge(h.reason === 'down' ? 'critical' : h.reason === 'failback' ? 'ok' : h.reason === 'latency' ? 'warning' : 'nodata', h.reason) + ' ' + esc(h.detail || ''), h.notified ? '✔' : '—'] };
+      })) : '<div class="empty"><div class="big">✅</div>' + T('No switches recorded.') + '</div>') + '</div><div class="muted" style="margin-top:10px;font-size:12.5px">' + T('Kept forever.') + '</div></div>';
+    });
+  }
+  function statsView() {
+    return API.get('/api/endpoints/stats', { days: DAYS }).then(function (rows) {
+      var opts = [7, 30, 90].map(function (d) { return '<option value="' + d + '"' + (d === DAYS ? ' selected' : '') + '>' + T('{n} days', { n: d }) + '</option>'; }).join('');
+      var V = { stable: 'b-ok', flapping: 'b-crit', 'data moves': 'b-nodata', 'no data': 'b-gray' };
+      return '<div class="card"><div class="card-head"><h3>' + T('Stability') + '</h3><span class="sp"></span><select class="select" id="sd">' + opts + '</select></div><div class="tablewrap">' + (rows.length ? table([T('Group'), T('Endpoint'), [T('Leader %'), 'num'], [T('Avail %'), 'num'], [T('Switches'), 'num'], [T('No data'), 'num'], [T('Latency p95'), 'num'], T('Verdict')], rows.map(function (r) {
+        return { c: [esc(r.group), '<span class="mono">' + esc(r.endpoint) + '</span>', esc(r.leader_pct), r.avail_pct == null ? '—' : esc(r.avail_pct), num(r.switches), num(r.nodata), r.lat_p95 == null ? '—' : esc(Math.round(r.lat_p95)) + ' ms', '<span class="badge ' + (V[r.verdict] || 'b-gray') + '">' + esc(r.verdict) + '</span>'] };
+      })) : '<div class="empty"><div class="big">📊</div>' + T('No statistics yet.') + '</div>') + '</div></div>';
+    });
+  }
+  var VIEWS = { ds: dsView, targets: targetsView, hist: histView, stats: statsView };
+  var refreshPanel = function () { return reload('#panel', VIEWS[T_]); };
+
+  function probeToast(r, addr) {
+    var eps = []; r.groups.forEach(function (g) { g.endpoints.forEach(function (e) { if (!addr || e.addr === addr) eps.push(e); }); });
+    var bad = eps.filter(function (e) { return !e.ok; });
+    if (addr && eps[0]) { var e = eps[0]; toast(e.ok ? T('{a}: ready · {ms} ms · canary {c}', { a: e.addr, ms: num(Math.round(e.latency_ms || 0)), c: (e.canary_ok == null ? '-' : e.canary_ok + '/' + e.canary_total) }) : e.addr + ': ' + (e.err || e.state), e.ok ? '' : 'err'); return; }
+    toast(T('Probed {n} endpoints · {k} not ready', { n: num(eps.length), k: num(bad.length) }), bad.length ? 'err' : '');
+  }
+  function grpForm(g) {
+    var ed = !!g;
+    formModal({ title: ed ? T('Edit group · {n}', { n: g.name }) : T('Add datasource group'), banner: T('A group is a set of <b>replicas of the same Prometheus</b>. Different clusters belong in different groups.'),
+      values: ed ? { name: g.name, canary: g.canary.join('\n') } : { name: '', canary: 'count(ceph_health_status)', eps: '' },
+      fields: [{ k: 'name', label: T('Group name'), req: true, mono: true, ph: 'CEPH-HCM09', validate: function (v) { return !/^[A-Za-z0-9_-]{2,40}$/.test(v || '') ? T('letters, digits, - and _') : GROUPS.some(function (x) { return x.name === v && (!ed || x !== g); }) ? T('already exists') : ''; } },
+        { k: 'canary', label: T('Canary queries (one per line)'), type: 'textarea', rows: 3, span: 4, hint: T('A replica must return at least one series for each to be eligible. Leave empty for health-only checks.') },
+        { k: 'eps', label: T('Endpoints (one per line, host:port)'), type: 'textarea', rows: 3, span: 4, show: function () { return !ed; }, ph: '10.166.90.11:9095\n10.166.90.12:9095', req: true,
+          validate: function (v) { return (v || '').split('\n').filter(function (l) { return l.trim(); }).some(function (l) { return !epRe.test(l.trim()); }) ? T('each line must be host:port') : ''; } }],
+      onSave: function (v) {
+        var can = (v.canary || '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+        var eps = ed ? g.endpoints.map(function (e) { return epPayload(e); }) : v.eps.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).map(function (a) { return { addr: a }; });
+        var body = { name: v.name, endpoints: eps, canary: can };
+        return act(ed ? API.put('/api/endpoints/groups/' + API.enc(g.name), body) : API.post('/api/endpoints/groups', body), T('Group saved · hot reloaded'), function () { closeAll(); refreshPanel(); });
+      } });
+  }
+  function epForm(g, e) {
+    var ed = !!e;
+    formModal({ title: ed ? T('Edit endpoint') : T('Add endpoint to {g}', { g: g.name }), values: ed ? { ep: e.addr, prio: e.priority || 0, note: e.note } : { ep: '', prio: 0, note: '' },
+      fields: [{ k: 'ep', label: T('Endpoint (host:port)'), req: true, mono: true, ph: '10.166.10.14:9095', validate: function (v) { return !epRe.test(v || '') ? T('host:port, e.g. 10.0.0.5:9090') : g.endpoints.some(function (x) { return x.addr === v && x !== e; }) ? T('already in this group') : ''; } },
+        { k: 'prio', label: T('Priority'), mono: true, hint: T('Higher is preferred. 0 = no preference (sticky leader).'), validate: function (v) { return isNaN(Number(v)) ? T('number') : ''; } }, { k: 'note', label: T('Note'), span: 4 }],
+      onSave: function (v) {
+        var body = { addr: v.ep, priority: Number(v.prio) || 0, note: v.note }; if (ed && e.maintenance_until) body.maintenance_until = e.maintenance_until;
+        var p = ed ? API.put('/api/endpoints/groups/' + API.enc(g.name) + '/endpoints/' + API.enc(e.addr), body) : API.post('/api/endpoints/groups/' + API.enc(g.name) + '/endpoints', body);
+        return act(p, T('Endpoint saved'), function () { closeAll(); refreshPanel(); });
+      } });
+  }
+  function maintForm(g, e) {
+    formModal({ title: T('Maintenance · {a}', { a: e.addr }), banner: T('During maintenance the endpoint is never queried and its availability alerts are dropped. The engine switches leader if needed (and tells you).'), values: { until: toLocalInput(Date.now() / 1000 + 7200) },
+      fields: [{ k: 'until', label: T('Until'), req: true, mono: true, ph: 'YYYY-MM-DD HH:MM', validate: function (v) { var t = parseLocalInput(v); return t === null ? 'YYYY-MM-DD HH:MM' : t <= Date.now() / 1000 ? T('must be in the future') : ''; } }], okLabel: T('Start maintenance'),
+      onSave: function (v) { return act(API.post('/api/endpoints/groups/' + API.enc(g.name) + '/endpoints/' + API.enc(e.addr) + '/maintenance', { until: parseLocalInput(v.until) }), T('Maintenance until {t}', { t: v.until }), function () { closeAll(); refreshPanel(); }); } });
+  }
+
+  ALM.start({ page: 'endpoints', title: T('Endpoints & targets'), sub: T('Prometheus servers the engine queries, and the targets they scrape'), doc: T('doc.endpoints'), init: function () {
+    var c = document.getElementById('content');
+    c.innerHTML = '<div class="page-actions"><div class="tabs" id="tabs"><button data-t="ds" class="on">' + T('Datasources') + '</button><button data-t="targets">' + T('Targets') + '</button><button data-t="hist">' + T('History') + '</button><button data-t="stats">' + T('Stability') + '</button></div>' +
+      '<span class="grow"></span><button class="btn" id="probe">' + icon('refresh') + ' ' + T('Probe all') + '</button>' + (admin() ? '<button class="btn primary" id="addg">' + icon('server') + ' ' + T('Add group') + '</button>' : '') + '</div><div id="panel">' + skeleton(5, 4) + '</div>';
+    hydrate(c); refreshPanel();
+    document.getElementById('tabs').onclick = function (e) {
+      var b = e.target.closest('button'); if (!b) return; T_ = b.dataset.t; document.querySelectorAll('#tabs button').forEach(function (x) { x.classList.toggle('on', x === b); });
+      if (document.getElementById('addg')) document.getElementById('addg').hidden = T_ !== 'ds'; refreshPanel();
+    };
+    if (admin()) document.getElementById('addg').onclick = function () { grpForm(null); };
+    document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; API.post('/api/endpoints/probe', {}).then(function (r) { probeToast(r); b.disabled = false; refreshPanel(); }, function () { b.disabled = false; }); };
+    var panel = document.getElementById('panel');
+    panel.onchange = function (e) {
+      if (e.target.id === 'hg') { HG = e.target.value; refreshPanel(); } if (e.target.id === 'sd') { DAYS = Number(e.target.value); refreshPanel(); }
+    };
+    panel.onclick = function (e) {
+      if (e.target.closest('#trefresh')) { API.get('/api/targets', { refresh: true }).then(function () { refreshPanel(); }); return; }
+      var card = e.target.closest('[data-g]'); if (!card || T_ !== 'ds') return;
+      var g = GROUPS.filter(function (x) { return x.name === card.dataset.g; })[0], ga = e.target.closest('[data-ga]'), tr = e.target.closest('tr[data-ep]'), a = e.target.closest('[data-act]');
+      if (ga) {
+        var k = ga.dataset.ga;
+        if (k === 'probe') { API.post('/api/endpoints/probe', { group: g.name }).then(function (r) { probeToast(r); }); return; }
+        if (k === 'addep') return epForm(g); if (k === 'editg') return grpForm(g);
+        if (k === 'delg') return confirmBox(T('Delete group “{g}”?', { g: g.name }), T('Open alerts of this group are closed <b>silently</b> and its state is dropped. History is kept.') + '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Rules whose <span class="mono">groups</span> regex matched it will simply stop matching.') + '</div></div>',
+          function () { act(API.del('/api/endpoints/groups/' + API.enc(g.name)), T('Group deleted'), refreshPanel); });
+      }
+      if (tr) {
+        var ep = g.endpoints.filter(function (x) { return x.addr === tr.dataset.ep; })[0], what = a ? a.dataset.act : (admin() ? 'edit' : '');
+        var base = '/api/endpoints/groups/' + API.enc(g.name) + '/endpoints/' + API.enc(ep.addr);
+        if (what === 'probe') { API.post('/api/endpoints/probe', { group: g.name }).then(function (r) { probeToast(r, ep.addr); }); return; }
+        if (what === 'maint') { if (ep.role === 'maint') return act(API.post(base + '/maintenance', { until: null }), T('Maintenance ended · probing'), refreshPanel); return maintForm(g, ep); }
+        if (what === 'rm') {
+          if (g.endpoints.length <= 1) { toast(T('A group needs at least one endpoint — delete the group instead'), 'err'); return; }
+          return confirmBox(T('Remove {a}?', { a: ep.addr }), ep.role === 'active' ? T('This is the <b>current leader</b>: the engine will switch to another replica and notify. State and alerts are kept (same group).') : T('Alerts are not affected: state belongs to the group, not to one endpoint.'),
+            function () { act(API.del(base), T('Endpoint removed'), refreshPanel); }, T('Remove'));
+        }
+        if (what === 'edit') epForm(g, ep);
+      }
+    };
+  } });
+})();

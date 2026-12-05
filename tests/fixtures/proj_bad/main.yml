@@ -1,0 +1,9 @@
+default:
+  interval: 0
+  notify_band_change: sometimes
+datasources:
+  prometheus:
+    G1: ["bad addr"]
+rules:
+  - id: no-query
+    levels: {1: nope}

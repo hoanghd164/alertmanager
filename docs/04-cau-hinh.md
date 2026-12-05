@@ -1,0 +1,218 @@
+# 04 · Tham chiếu `main.yml`
+
+`config/<project>/main.yml` có ba khoá top-level; khoá khác bị lint cảnh báo.
+
+| Khoá | Nội dung |
+|---|---|
+| `default:` | mọi setting (bảng ở §2). **Mọi khoá đều có mặc định**; chỉ khai cái cần đổi |
+| `datasources:` | group Prometheus + canary (§4) |
+| `rules:` | (tuỳ chọn) rule viết thẳng trong `main.yml`, nạp trước các file |
+
+Khoá lạ trong `default:` bị lint cảnh báo "unknown setting ... it is ignored". Sai kiểu/giá trị
+(`interval: 30s`, `notify_band_change: sometimes`...) là **lỗi** và engine không nạp.
+
+## 1. Kiểu giá trị
+
+- **duration**: `30s`, `2m`, `6h`, `1d`, `1w`; số trần = giây; `0`, `off`, `none`, `never`, `false`, rỗng = 0.
+- Chỗ nào ghi "number" thì phải là số (không nhận `30s`): `interval`, các `*_seconds`, `max_mb`...
+- Merge: giá trị bạn khai được **gộp sâu** vào mặc định (khai `flapping: {mute_seconds: 60}` giữ nguyên hai
+  khoá còn lại). Riêng list (`config_files`, `schedules`, `drop_labels`) thay thế nguyên list.
+
+## 2. Bảng setting (`default:`)
+
+Cột "Nóng": **có** = engine áp dụng khi hot reload (đổi file là xong, ≤ một tick); **restart** = chỉ đọc lúc
+khởi động engine.
+
+### Vòng lặp và khởi động
+
+| Khoá | Mặc định | Ý nghĩa | Nóng |
+|---|---|---|---|
+| `interval` | `30` | tick tối thiểu của engine (giây, number ≥ 1). Rule có `every` nhỏ hơn `interval` vẫn chỉ chạy mỗi `interval` | có |
+| `startup.silence_existing` | `true` | lần đánh giá đầu tiên của (rule, group): series đã xấu sẵn được ghi nhận im lặng (quiet), chỉ leo thang mới báo. [07 §8](07-co-che-canh-bao.md#8-baseline-và-quiet) | có |
+| `notify_band_change` | `up_only` | band đổi khi alert đang mở: `up_only` (chỉ báo leo thang), `improving` (leo thang + tin "Improving" khi giảm), `both` (giảm cũng báo như alert). Rule ghi đè bằng `band_change` | có |
+
+### Chống spam
+
+| Khoá | Mặc định | Ý nghĩa | Nóng |
+|---|---|---|---|
+| `flapping.window_seconds` | `600` | sau Resolved, entry giữ dạng `closed` trong khoảng này; xấu lại trong khoảng = reopen (đếm `flaps`). `0` = tắt hẳn phát hiện flapping | có |
+| `flapping.max_reopens` | `3` | số reopen để chuyển sang mute | có |
+| `flapping.mute_seconds` | `1800` | thời gian mute sau khi đạt `max_reopens` | có |
+| `digest.threshold` | `5` | một vòng có **nhiều hơn** số này tin cùng (rule, loại, severity, nơi nhận) thì gộp thành 1 tin | có |
+| `digest.max_items` | `20` | số dòng tối đa trong tin digest (phần dư ghi "… and N more") | có |
+
+### Gửi tin
+
+| Khoá | Mặc định | Ý nghĩa | Nóng |
+|---|---|---|---|
+| `msg.send_msg` | `true` | công tắc tổng; `false` = vẫn render, ghi nhận, **không gửi** | có |
+| `msg.form_msg` | `markdown` | `markdown` (khối ```` ``` ````), `html` (`<pre>` + escape), `text` (không parse_mode) | có |
+| `msg.queue_max_size` | `1000` | hàng đợi đầy thì tin mới bị **bỏ** (đếm `dropped`) | có |
+| `msg.queue_max_age_seconds` | `900` | tin nằm trong queue quá lâu thì bị bỏ khi tới lượt (đếm `dropped`) | có |
+| `msg.telegram_workers` | `8` | số luồng gửi | **restart** |
+| `msg.per_chat_rate` | `20` | tin/phút/chat (token bucket, dung lượng tối đa = giá trị này, tối thiểu 1). Phải ≥ 0.01, không tắt được | có |
+| `telegram_proxies.enable` | `false` | dùng proxy cho receiver có `proxy: default` | có |
+| `telegram_proxies.ipaddr` / `.port` | `x` / `3128` | proxy HTTP `http://ipaddr:port` | có |
+| `telegram_api_base` | `https://api.telegram.org` | base URL Bot API (test trỏ vào server giả) | có |
+| `datasource_notify` | `''` | tên receiver/group nhận tin "Datasource switched/down"; rỗng = không gửi | có |
+| `healthcheck.enable` | `true` | gửi tin "Health Check" theo lịch | có |
+| `healthcheck.schedules` | `["08:00", "23:00"]` | giờ `HH:MM` theo **giờ máy chủ**; mỗi mốc gửi tối đa một lần/ngày (khoá `hc:HH:MM` trong `meta`) | có |
+| `healthcheck.notify` | `''` | nơi nhận; rỗng thì dùng `datasource_notify`; cả hai rỗng = không gửi | có |
+
+### Nguồn dữ liệu: `datasource_policy`
+
+Chi tiết và đánh đổi từng núm: [09 §6](09-nguon-du-lieu.md#6-bảng-policy). **Cả khối chỉ đọc lúc khởi động**
+(restart), ngoại trừ `max_series` (engine đọc lại mỗi tick khi fetch).
+
+| Khoá | Mặc định | Ý nghĩa |
+|---|---|---|
+| `timeout_seconds` | `5` | timeout HTTP mỗi request (connect = min(3, giá trị)) |
+| `max_workers` | `16` | kích thước thread pool cho fetch + probe |
+| `probe_interval` | `15s` | chu kỳ probe sức khoẻ mỗi endpoint (duration) |
+| `promote_after` | `3` | số probe tốt liên tiếp để ứng viên được thay leader |
+| `promote_min_seconds` | `120` | ... và đã tốt liên tục tối thiểu từng này giây |
+| `unhealthy_after` | `2` | số probe lỗi liên tiếp → endpoint `down` |
+| `nodata_after` | `2` | số probe liên tiếp "up nhưng canary rỗng" → leader bị coi `nodata` |
+| `latency_ratio` | `2.0` | leader "chậm" khi ewma latency > ratio × ứng viên tốt nhất |
+| `latency_min_diff_ms` | `200` | ... và chậm hơn tối thiểu từng này ms |
+| `latency_for` | `5m` | ... liên tục tối thiểu thời gian này mới đổi vì latency |
+| `min_active_seconds` | `600` | giữ leader tối thiểu từng này giây trước khi đổi vì lý do mềm (priority/flapping/latency) |
+| `failover_grace_loops` | `2` | số tick sau khi đổi leader mà group không được đánh giá |
+| `max_series` | `200000` | trần series mỗi query (vượt: cắt + đánh dấu `truncated`) |
+| `proxies` | `{enable: false}` | proxy cho query Prometheus: `{enable: true, ipaddr: x, port: 3128}` hoặc `{enable: true, http: URL, https: URL}` |
+
+Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn đọc các khoá sau nếu bạn khai trong `datasource_policy`
+(đã kiểm với `flap_*`, `ewma_alpha`, `targets_ttl`: load + lint không báo, `Policy` nhận giá trị), nhưng chúng không nằm trong
+`default_settings()`:
+
+| Khoá | Mặc định | Ý nghĩa |
+|---|---|---|
+| `flap_window` | `20` | số probe giữ lại để tính tỉ lệ lỗi |
+| `flap_min_samples` | `10` | cần tối thiểu từng này mẫu mới kết luận endpoint "flapping" |
+| `flap_error_rate` | `0.3` | tỉ lệ lỗi trong cửa sổ để coi là flapping |
+| `ewma_alpha` | `0.3` | hệ số làm mượt latency |
+| `targets_ttl` | `60s` | cache `/api/v1/targets` trong `DatasourceManager` |
+| `targets_refresh` | `300` (giây/duration) | **engine** đọc khoá này: mỗi chừng ấy engine lưu `/api/v1/targets` của leader từng group vào bảng `targets_cache` (cho CLI/web); `0` = tắt. Không validate, không nằm trong `default_settings()` |
+
+### Log, DB, rule
+
+| Khoá | Mặc định | Ý nghĩa | Nóng |
+|---|---|---|---|
+| `logging.dir` | `log` | thư mục log (tương đối so với `ALM_HOME`) | restart |
+| `logging.level` | `info` | `debug`/`info`/`warning`/`error`/`critical` | restart |
+| `logging.rotate` | `size` | `size` hoặc `none` (không xoay). Code runtime còn nhánh `daily` nhưng validate **từ chối** giá trị này | restart |
+| `logging.max_mb` | `10` | dung lượng mỗi file log trước khi xoay | restart |
+| `logging.backups` | `7` | số file log giữ lại | restart |
+| `logging.console` | `true` | ghi thêm ra stderr | restart |
+| `database.path` | `db/<project>.sqlite` | đường dẫn DB; `<project>` được thay bằng tên project; tương đối so với `ALM_HOME` | restart |
+| `config_files` | `[]` | file rule (tương đối thư mục project, cho phép `../shared/x.yml`); rỗng = mọi `rules/*.yml` | có |
+| `rule_defaults` | xem dưới | giá trị rule thừa hưởng khi không tự khai | có |
+
+### `rule_defaults`
+
+Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `groups`, `on_absent`, `notify`, `contacts`,
+`runbook`, `drop_labels`, `rename_labels`, `band_change`, `max_series`, `hysteresis`, `message`,
+`resolved_message`. Khoá khác trong `rule_defaults` bị lint cảnh báo.
+
+| Khoá | Mặc định | Ghi chú |
+|---|---|---|
+| `for` | `2m` | rule không khai `for` sẽ có `for: 2m`, **không phải 0** |
+| `every` | `30s` | chu kỳ đánh giá |
+| `repeat` | `0` | tắt nhắc lại |
+| `notify` | `''` | rule bật mà không có notify (kể cả mặc định) là **lỗi lint** |
+| `contacts` | `[]` | |
+| `groups` | `.*` | regex khớp toàn phần tên group |
+| `drop_labels` | `[job, instance, prometheus, prometheus_replica, __replica__]` | rule khai `drop_labels` thì **thay** cả list, không gộp. Lưu ý `instance` bị bỏ: hai series chỉ khác `instance` sẽ gộp thành một |
+| `on_absent` | `{mode: nodata, expire: 24h}` | rule khai `on_absent: resolve` hay `{expire: 2h}`; `expire` bỏ trống thì lấy từ đây |
+
+`notify` trong `rule_defaults` có thể là một tên hoặc `{default: ..., critical: ...}`. Rule tự khai
+`notify` dạng mapping mà thiếu `default` thì `default` được lấy từ `rule_defaults.notify`.
+
+## 3. Ví dụ `main.yml` đầy đủ
+
+```yaml
+# example: main
+default:
+  interval: 30
+  startup: {silence_existing: true}
+  notify_band_change: up_only
+  flapping: {window_seconds: 600, max_reopens: 3, mute_seconds: 1800}
+  digest: {threshold: 5, max_items: 20}
+  msg:
+    send_msg: true
+    form_msg: markdown
+    queue_max_size: 1000
+    queue_max_age_seconds: 900
+    telegram_workers: 8
+    per_chat_rate: 20
+  telegram_proxies: {enable: false}
+  datasource_policy:
+    timeout_seconds: 5
+    probe_interval: 15s
+    promote_after: 3
+    max_series: 200000
+  datasource_notify: platform-ops
+  healthcheck: {enable: true, schedules: ["08:00", "23:00"], notify: platform-ops}
+  logging: {dir: log, level: info, rotate: size, max_mb: 10, backups: 7}
+  database: {path: "db/<project>.sqlite"}
+  rule_defaults:
+    for: 2m
+    every: 30s
+    notify: team
+    contacts: [hoanghd3]
+    on_absent: {mode: nodata, expire: 24h}
+datasources:
+  prometheus:
+    CEPH-HCM01: ["10.0.0.1:9095", "10.0.0.2:9095", "10.0.0.3:9095"]
+    CEPH-HAN01: ["10.0.1.1:9095"]
+  canary:
+    CEPH-HCM01: ['count(ceph_health_status)']
+```
+
+## 4. `datasources:`
+
+```yaml
+# example: main
+datasources:
+  prometheus:
+    CEPH-HCM01:
+      - "10.0.0.1:9095"                                  # dạng ngắn
+      - endpoint: "10.0.0.2:9095"                        # dạng đầy đủ
+        priority: 10                                     # số lớn hơn = ưu tiên hơn (mặc định 0)
+        note: "replica ở rack B"
+        maintenance_until: "2099-01-01T00:00:00"         # bỏ qua endpoint này tới thời điểm đó (giờ máy chủ)
+      - {endpoint: "10.0.0.3:9095", maintenance: true}   # bảo trì không hạn
+    WEB-HCM01: ["https://prom.example.com"]              # có scheme thì dùng nguyên, không thì thêm http://
+  canary:
+    CEPH-HCM01: ['count(ceph_health_status)']            # mỗi query phải trả >= 1 series
+```
+
+| Khoá | Ý nghĩa |
+|---|---|
+| `prometheus.<group>` | list endpoint. Tên group là chuỗi tuỳ ý; rule chọn group bằng regex `groups` |
+| `endpoint` (hoặc `addr`/`url`) | `host:port` hoặc URL đầy đủ; không được chứa khoảng trắng; không trùng trong cùng group |
+| `priority` | mặc định 0; endpoint ưu tiên cao hơn, đủ điều kiện và đã "promote" sẽ giành leader (kể cả khi leader hiện tại khoẻ) |
+| `note` | ghi chú hiển thị |
+| `maintenance_until` | ISO `YYYY-MM-DDTHH:MM:SS` (giờ máy chủ) hoặc số epoch; hết hạn tự quay lại |
+| `maintenance: true` | bảo trì không hạn (tương đương `maintenance_until` năm 9999) |
+| `canary.<group>` | list query; endpoint chỉ "có data" khi **mọi** canary trả ≥ 1 series. Không khai = không kiểm data |
+
+Vị trí cũ `default.datasources` vẫn được đọc nếu top-level `datasources:` vắng.
+
+Hot reload với datasources: group/endpoint thêm hoặc xoá có hiệu lực không cần restart; trạng thái của
+endpoint không đổi được giữ; endpoint bị xoá thì bỏ quên. Entry của group bị xoá khỏi config bị **xoá im
+lặng** (không resolved).
+
+## 5. Lỗi config thường gặp
+
+| Thông báo | Nguyên nhân |
+|---|---|
+| `default.interval must be a number (got '30s')` | `interval` là number, không nhận duration |
+| `default.logging.rotate must be one of size, none` | `daily` không được hỗ trợ ở lớp config |
+| `rule 'x': no notify target` | rule bật mà thiếu `notify` và `rule_defaults.notify` rỗng |
+| `notify default 'x' is not a receiver or group in notify.yml` | tên sai chính tả |
+| `datasource_notify 'x' is not a receiver or group` | như trên, cho `datasource_notify` / `healthcheck.notify` |
+| `a `levels` rule needs `unit`` | thiếu `unit` (dùng `unit: ''` nếu không có đơn vị) |
+| `unknown setting default.xxx (typo? it is ignored)` | cảnh báo, không chặn |
+
+Khi hot reload gặp lỗi, engine giữ config cũ và ghi event `config_error` (xem [14](14-van-hanh.md)).

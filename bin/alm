@@ -1,0 +1,9 @@
+#!/bin/sh
+# Launcher: runs `python3 -m alm` from the installation directory (ALM_HOME defaults to it).
+here="$(cd "$(dirname "$0")/.." && pwd)"
+ALM_HOME="${ALM_HOME:-$here}"
+export ALM_HOME
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+if [ -n "$ALM_PYTHON" ]; then py="$ALM_PYTHON"; elif [ -x "$here/venv/bin/python" ]; then py="$here/venv/bin/python"; else py=python3; fi
+exec "$py" -m alm "$@"

@@ -1,0 +1,29 @@
+# --- Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+._*
+.venv/
+
+# --- runtime data (state, logs, build output)
+/db/
+/log/
+/dist/
+/packaging/wheels-*/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.web_secret
+
+# --- real configuration: holds bot tokens, chat ids, passwords, internal IPs. NEVER commit.
+# Samples that are safe to read: tests/fixtures/proj_ok/ (fake token) and `alm config migrate` output of a sanitised project.
+/config/
+/config.local/
+
+# --- local safety nets and measurement output
+/.snapshots/
+/bench/results-lab/
+/bench/results/
+
+# --- legacy helper that did `git add .` + `git push --force` (do not use with the new repo)
+/git.sh

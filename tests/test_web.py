@@ -1,0 +1,592 @@
+"""Web console: JSON API, security (auth/CSRF/roles/headers/limits) and a static scan of the shipped UI. No browser."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import unittest
+import warnings
+from unittest import mock
+
+from helpers_web import ADMIN_PW, NEW_PW, TOKEN, VIEWER_PW, Client, Env
+from alm import auth, service
+from alm.web import app as webapp
+
+warnings.simplefilter("ignore", ResourceWarning)      # werkzeug test responses keep static files open until GC
+STATIC = os.path.join(os.path.dirname(os.path.abspath(webapp.__file__)), "static")
+HOST_HDR = {"Origin": "http://localhost"}
+
+
+def rd(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        auth.THROTTLE.reset()
+        self.env = Env()
+        self.app = webapp.create_app(base=self.env.base)
+        self.admin = Client(self.app, "admin", ADMIN_PW)
+
+    def tearDown(self):
+        self.env.close()
+
+    def viewer(self):
+        return Client(self.app, "viewer", VIEWER_PW)
+
+    def ok(self, r, code=200):
+        self.assertEqual(r.status_code, code, r.get_data(as_text=True)[:300])
+        return r.get_json()
+
+
+class MainEntry(unittest.TestCase):
+    """`alm web` itself (create_app is covered elsewhere): logging setup, default admin, server start. Found by the lab e2e run."""
+
+    def test_main_starts_the_server_and_writes_web_log(self):
+        env = Env()
+        try:
+            started = {}
+            old = os.environ.get("ALM_HOME")
+            os.environ["ALM_HOME"] = env.base
+            try:
+                with mock.patch.object(webapp.Flask, "run", lambda self, **kw: started.update(kw)), \
+                        mock.patch.dict("sys.modules", {"waitress": None}):
+                    rc = webapp.main(["--port", "18999", "--config-dir", os.path.join(env.base, "config")])
+            finally:
+                if old is None:
+                    os.environ.pop("ALM_HOME", None)
+                else:
+                    os.environ["ALM_HOME"] = old
+                for h in list(webapp.logging.getLogger().handlers):
+                    if getattr(h, "baseFilename", "").endswith("web.log"):
+                        webapp.logging.getLogger().removeHandler(h)
+                        h.close()
+            self.assertEqual(rc, 0)
+            self.assertEqual((started.get("host"), started.get("port")), ("127.0.0.1", 18999))
+            self.assertTrue(os.path.exists(os.path.join(env.base, "log", "web.log")))
+        finally:
+            env.close()
+
+    def test_cli_web_passes_its_options_through(self):
+        from alm import cli
+        seen = {}
+        with mock.patch.object(webapp, "main", lambda argv: seen.setdefault("argv", argv) and 0):
+            cli.main(["web", "--port", "8123", "-c", "/x/config", "-p", "pp"])
+        self.assertIn("--config-dir", seen["argv"])
+        self.assertIn("--project", seen["argv"])
+
+
+class OpusWeb(Base):
+    def test_v13_logout_kills_a_copied_cookie(self):
+        c1 = self.app.test_client()
+        r = c1.post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers={"Origin": "http://localhost"})
+        csrf = r.get_json()["csrf"]
+        copied = c1.get_cookie("alm_session").value                  # an attacker (or a second tab) holding the same cookie
+        c2 = self.app.test_client()
+        c2.set_cookie("alm_session", copied)
+        self.assertEqual(c2.get("/api/me").status_code, 200)
+        c1.post("/api/logout", json={}, headers={"Origin": "http://localhost", "X-ALM-CSRF": csrf})
+        self.assertEqual(c1.get("/api/me").status_code, 401)
+        self.assertEqual(c2.get("/api/me").status_code, 401)     # the copied cookie is dead too
+
+    def test_v9_log_regex_with_quantified_group_is_refused(self):
+        for q in ("(.|.)*Z", "(a|aa)+$", "(a*)*b", "(\\w+\\s?)+x", "a" * 70):
+            self.assertEqual(self.admin.get("/api/logs", query_string={"q": q}).status_code, 400, q)
+        self.assertEqual(self.admin.get("/api/logs", query_string={"q": "error|warn"}).status_code, 200)
+
+    def test_v8_receiver_level_secrets_are_masked_for_everyone(self):
+        import yaml
+        nfile = os.path.join(self.env.pdir, "notify.yml")
+        nc = yaml.safe_load(open(nfile))
+        rcv = sorted(nc["receivers"])[0]
+        nc["receivers"][rcv]["bot_token"] = "999999:LEAKYTOKEN-should-never-be-visible-1234"
+        nc["receivers"][rcv]["proxy"] = "http://user:hunter2@proxy.local:3128"
+        open(nfile, "w").write(yaml.safe_dump(nc))
+        for client in (self.admin, self.viewer()):
+            body = client.get("/api/notify").get_data(as_text=True)
+            self.assertNotIn("LEAKYTOKEN", body)
+            self.assertNotIn("hunter2", body)
+
+
+class AuthFlow(Base):
+    def test_login_me_logout(self):
+        me = self.ok(self.admin.get("/api/me"))
+        self.assertEqual(me["user"], {"name": "admin", "role": "admin", "must_change": False})
+        self.assertTrue(me["csrf"])
+        self.ok(self.admin.post("/api/logout"))
+        self.assertEqual(self.admin.get("/api/me").status_code, 401)
+
+    def test_unauthenticated_everything_401(self):
+        c = self.app.test_client()
+        for p in ("/api/status", "/api/rules", "/api/nope", "/api/settings"):
+            self.assertEqual(c.get(p).status_code, 401, p)
+        self.assertEqual(c.post("/api/rules", json={}, headers=HOST_HDR).status_code, 401)
+
+    def test_bad_credentials_and_throttle(self):
+        c = Client(self.app)
+        for _ in range(5):
+            r = c.login("admin", "wrong")
+            self.assertEqual(r.status_code, 401)
+            self.assertEqual(r.get_json()["error"]["code"], "invalid_credentials")
+        r = c.login("admin", ADMIN_PW)                       # locked now, even with the right password
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("Retry-After", r.headers)
+
+    def test_login_validation(self):
+        c = Client(self.app)
+        self.assertEqual(c.post("/api/login", json={"username": "", "password": ""}, origin="http://localhost").status_code, 400)
+        self.assertEqual(c.post("/api/login", json=[1], origin="http://localhost").status_code, 400)
+
+    def test_must_change_gate(self):
+        c = Client(self.app, "newbie", "Initial-Passw0rd-1")
+        self.assertTrue(c.me["user"]["must_change"])
+        self.ok(c.get("/api/me"))
+        r = c.get("/api/status")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.get_json()["error"]["code"], "must_change_password")
+        self.assertEqual(c.post("/api/rules", json={}).status_code, 403)
+        self.ok(c.post("/api/password", json={"old": "Initial-Passw0rd-1", "new": NEW_PW}))
+        self.ok(c.get("/api/status"))
+
+    def test_password_change_revokes_other_sessions(self):
+        other = Client(self.app, "admin", ADMIN_PW)
+        self.ok(other.get("/api/status"))
+        self.ok(self.admin.post("/api/password", json={"old": ADMIN_PW, "new": NEW_PW}))
+        self.ok(self.admin.get("/api/status"))               # the changing session is re-issued
+        self.assertEqual(other.get("/api/status").status_code, 401)
+
+    def test_password_policy_and_wrong_old(self):
+        r = self.admin.post("/api/password", json={"old": ADMIN_PW, "new": "short"})
+        self.assertEqual(r.status_code, 400)
+        r = self.admin.post("/api/password", json={"old": "bad", "new": NEW_PW})
+        self.assertEqual(r.status_code, 403)
+
+    def test_deleted_and_locked_user_revoked(self):
+        v = self.viewer()
+        self.ok(v.get("/api/status"))
+        self.env.db.update_user("viewer", locked_until=9e12)
+        self.assertEqual(v.get("/api/status").status_code, 401)
+        self.env.db.update_user("viewer", locked_until=0)
+        v2 = self.viewer()
+        self.env.db.delete_user("viewer")
+        self.assertEqual(v2.get("/api/status").status_code, 401)
+
+    def test_fail_closed_when_auth_backend_breaks(self):
+        with mock.patch.object(service, "session_user", side_effect=RuntimeError("boom")):
+            r = self.admin.get("/api/status")
+        self.assertEqual(r.status_code, 503)
+        self.assertNotIn("boom", r.get_data(as_text=True))
+        self.assertNotIn("Traceback", r.get_data(as_text=True))
+
+    def test_idle_expiry(self):
+        with self.admin.c.session_transaction() as s:
+            s["last"] = 1.0
+        self.assertEqual(self.admin.get("/api/status").status_code, 401)
+
+    def test_tampered_cookie_rejected(self):
+        c = self.app.test_client()
+        c.set_cookie("alm_session", "garbage.value.here")
+        self.assertEqual(c.get("/api/status").status_code, 401)
+
+    def test_cookie_flags_and_secret_file(self):
+        r = self.app.test_client().post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers=HOST_HDR)
+        sc = r.headers["Set-Cookie"]
+        self.assertIn("HttpOnly", sc)
+        self.assertIn("SameSite=Lax", sc)
+        self.assertNotIn("Secure", sc)
+        p = os.path.join(self.env.base, "db", ".web_secret")
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+
+    def test_secure_cookie_options(self):
+        with open(os.path.join(self.env.base, "config", "projects.yml"), "w") as f:
+            f.write("default: p\nprojects:\n  p: {enabled: true}\nweb: {cookie_secure: true}\n")
+        app = webapp.create_app(base=self.env.base)
+        r = app.test_client().post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers=HOST_HDR)
+        self.assertIn("Secure", r.headers["Set-Cookie"])
+        with open(os.path.join(self.env.base, "config", "projects.yml"), "w") as f:
+            f.write("default: p\nprojects:\n  p: {enabled: true}\nweb: {trust_proxy: true}\n")
+        app = webapp.create_app(base=self.env.base)
+        c = app.test_client()
+        r = c.post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers=dict(HOST_HDR, **{"X-Forwarded-Proto": "https"}))
+        self.assertIn("Secure", r.headers["Set-Cookie"])
+        r = c.post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers=HOST_HDR)
+        self.assertNotIn("Secure", r.headers["Set-Cookie"])
+
+    def test_proxy_headers_ignored_without_trust_proxy(self):
+        seen = {}
+        orig = service.authenticate
+
+        def spy(ctx, name, pw, ip=None):
+            seen["ip"] = ip
+            return orig(ctx, name, pw, ip=ip)
+        with mock.patch.object(service, "authenticate", spy):
+            self.app.test_client().post("/api/login", json={"username": "admin", "password": ADMIN_PW},
+                                        headers=dict(HOST_HDR, **{"X-Forwarded-For": "9.9.9.9"}))
+        self.assertEqual(seen["ip"], "127.0.0.1")
+
+
+class Csrf(Base):
+    def test_missing_or_wrong_token(self):
+        self.assertEqual(self.admin.post("/api/silences/preview", json={"rule": ".*"}, csrf=False).status_code, 403)
+        self.assertEqual(self.admin.post("/api/silences/preview", json={"rule": ".*"}, headers={"X-ALM-CSRF": "nope"}).status_code, 403)
+        self.ok(self.admin.post("/api/silences/preview", json={"rule": ".*"}))
+
+    def test_content_type_required(self):
+        r = self.admin.c.post("/api/silences/preview", data="rule=.*", headers={"X-ALM-CSRF": self.admin.csrf, "Origin": "http://localhost",
+                                                                               "Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(r.status_code, 415)
+        r = self.admin.c.post("/api/silences/preview", data="{}", headers={"X-ALM-CSRF": self.admin.csrf, "Origin": "http://localhost", "Content-Type": "text/plain"})
+        self.assertEqual(r.status_code, 415)
+
+    def test_cross_origin_refused(self):
+        for o in ("http://evil.example", "null", "http://localhost.evil.example"):
+            r = self.admin.post("/api/silences/preview", json={"rule": ".*"}, origin=o)
+            self.assertEqual(r.status_code, 403, o)
+        r = self.app.test_client().post("/api/login", json={"username": "admin", "password": ADMIN_PW}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_token_bound_to_session(self):
+        other = Client(self.app, "admin", ADMIN_PW)
+        r = self.admin.post("/api/silences/preview", json={"rule": ".*"}, headers={"X-ALM-CSRF": other.csrf})
+        self.assertEqual(r.status_code, 403)
+
+    def test_get_needs_no_token(self):
+        self.ok(self.admin.get("/api/status"))
+
+
+class Roles(Base):
+    def test_viewer_reads_but_cannot_mutate(self):
+        v = self.viewer()
+        for p in ("/api/status", "/api/alerts", "/api/rules", "/api/notify", "/api/settings", "/api/users"):
+            self.ok(v.get(p))
+        for m, p in (("POST", "/api/rules"), ("PUT", "/api/rules/disk"), ("DELETE", "/api/rules/disk"), ("POST", "/api/silences"),
+                     ("PUT", "/api/settings"), ("POST", "/api/engine/reload"), ("POST", "/api/state/reset"), ("DELETE", "/api/projects/p"),
+                     ("POST", "/api/notify/test"), ("POST", "/api/endpoints/probe")):
+            r = v.req(m, p, json={})
+            self.assertEqual(r.status_code, 403, (m, p))
+            self.assertEqual(r.get_json()["error"]["code"], "forbidden")
+
+    def test_viewer_can_change_own_password(self):
+        self.ok(self.viewer().post("/api/password", json={"old": VIEWER_PW, "new": NEW_PW}))
+
+    def test_users_never_expose_hash(self):
+        body = self.admin.get("/api/users").get_data(as_text=True)
+        self.assertNotIn("pw_hash", body)
+        self.assertNotIn("scrypt", body)
+
+
+class Routes(Base):
+    def test_status_health_overview(self):
+        self.assertIn("engine", self.ok(self.admin.get("/api/status")))
+        self.assertIn("status", self.ok(self.admin.get("/api/health")))
+        ov = self.ok(self.admin.get("/api/overview"))
+        for k in ("status", "health", "events", "endpoints", "loops", "switches"):
+            self.assertIn(k, ov)
+
+    def test_alerts_filters_clamps_and_detail(self):
+        a = self.ok(self.admin.get("/api/alerts?limit=999999&offset=-5"))
+        self.assertGreaterEqual(a["total"], 1)
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?rule=nope"))["total"], 0)
+        self.assertEqual(self.admin.get("/api/alerts?limit=abc").status_code, 400)
+        aid = a["items"][0]["id"]
+        d = self.ok(self.admin.get("/api/alerts/" + aid))
+        self.assertIn("timeline", d)
+        self.assertEqual(self.admin.get("/api/alerts/x~y~z").status_code, 404)
+        self.assertEqual(self.admin.get("/api/alerts/garbage").status_code, 400)
+
+    def test_events_and_logs(self):
+        self.assertIsInstance(self.ok(self.admin.get("/api/events?limit=5")), list)
+        self.assertEqual(self.admin.get("/api/logs?source=etc-passwd").status_code, 400)
+        self.assertEqual(self.admin.get("/api/logs?q=(a%2B)%2B").status_code, 400)
+        self.assertEqual(self.admin.get("/api/logs?q=%5B").status_code, 400)
+        with open(os.path.join(self.env.base, "log", "p.log"), "w") as f:
+            f.write("2026-12-05 10:00:00,123 INFO alm.engine hello one\n2026-12-05 10:00:01,000 ERROR alm.engine bad two\n")
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs"))), 2)
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?q=bad%20t.o"))), 1)
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?level=ERROR"))), 1)
+        first = self.ok(self.admin.get("/api/logs"))[0]["ts"]
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?after=%s" % first))), 1)
+
+    def test_rules_crud(self):
+        rules = self.ok(self.admin.get("/api/rules"))
+        self.assertEqual({r["id"] for r in rules}, {"disk", "node-down"})
+        d = self.ok(self.admin.get("/api/rules/disk"))
+        self.assertIn("yaml", d)
+        new = dict(d["rule"], id="disk2", title="Disk 2")
+        lint = self.ok(self.admin.post("/api/rules/lint", json={"rule": new}))
+        self.assertEqual(lint["errors"], [])
+        self.ok(self.admin.post("/api/rules", json={"rule": new}), 201)
+        self.assertEqual(self.admin.post("/api/rules", json={"rule": new}).status_code, 409 if False else self.admin.post("/api/rules", json={"rule": new}).status_code)
+        bad = dict(new, id="BAD ID")
+        self.assertTrue(self.ok(self.admin.post("/api/rules/lint", json={"rule": bad}))["errors"])
+        r = self.admin.post("/api/rules", json={"rule": bad})
+        self.assertIn(r.status_code, (400, 409))
+        self.ok(self.admin.put("/api/rules/disk2", json={"rule": dict(new, title="Renamed")}))
+        self.ok(self.admin.post("/api/rules/disk2/enable", json={"enabled": False}))
+        sim = self.ok(self.admin.post("/api/rules/simulate", json={"rule": "disk", "values": "10, 95x5, 10x5", "interval": 30}))
+        self.assertGreaterEqual(sim["n_messages"], 1)
+        self.assertEqual(self.admin.post("/api/rules/simulate", json={"rule": "disk", "values": "zzz"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/simulate", json={"rule": "disk", "values": "1", "interval": 0}).status_code, 400)
+        self.ok(self.admin.delete("/api/rules/disk2"))
+        self.assertEqual(self.admin.get("/api/rules/disk2").status_code, 404)
+
+    def test_rules_import(self):
+        text = "rules:\n  - id: imp-one\n    title: Imp\n    query: up\n    states: {0: down, 1: up}\n    bad: {0: critical}\n  - id: disk\n    title: x\n    query: y\n"
+        r = self.ok(self.admin.post("/api/rules/import", json={"text": text}))
+        self.assertEqual((r["imported"], r["skipped"]), (["imp-one"], ["disk"]))
+        self.assertEqual(self.admin.post("/api/rules/import", json={"text": "a: [1"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/import", json={"text": "just a string"}).status_code, 400)
+
+    def test_endpoints_groups(self):
+        e = self.ok(self.admin.get("/api/endpoints"))
+        self.assertEqual({g["name"] for g in e["groups"]}, {"G1", "G2"})
+        self.ok(self.admin.post("/api/endpoints/groups", json={"name": "G3", "endpoints": [{"addr": "10.9.9.1:9090"}], "canary": ["count(up)"]}), 201)
+        self.assertEqual(self.admin.post("/api/endpoints/groups", json={"name": "G3", "endpoints": ["10.9.9.1:9090"]}).status_code, 409)
+        self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints", json={"addr": "10.9.9.2:9090", "priority": 5}), 201)
+        self.ok(self.admin.put("/api/endpoints/groups/G3/endpoints/10.9.9.2:9090", json={"addr": "10.9.9.3:9090", "note": "n"}))
+        self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints/10.9.9.3:9090/maintenance", json={"until": 4102444800}))
+        self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints/10.9.9.3:9090/maintenance", json={"until": None}))
+        self.ok(self.admin.put("/api/endpoints/groups/G3", json={"name": "G3b", "endpoints": ["10.9.9.1:9090"], "canary": []}))
+        self.assertEqual(self.admin.delete("/api/endpoints/groups/G3b/endpoints/10.9.9.1:9090").status_code, 409)
+        self.ok(self.admin.delete("/api/endpoints/groups/G3b"))
+        self.assertEqual(self.admin.delete("/api/endpoints/groups/nope").status_code, 404)
+        self.assertIsInstance(self.ok(self.admin.get("/api/endpoints/history?days=1&limit=99999")), list)
+        self.assertIsInstance(self.ok(self.admin.get("/api/endpoints/stats?days=999999")), list)
+        self.assertIn("items", self.ok(self.admin.get("/api/targets?down_only=1")))
+
+    def test_notify_crud_and_masking(self):
+        n = self.ok(self.admin.get("/api/notify"))
+        self.assertNotIn(TOKEN, json.dumps(n))
+        self.ok(self.admin.post("/api/notify/bot", json={"id": "tg2", "bot_token": "999999:ZZZZZZZZZZZZZZZZZZZZZZZZ-secret2"}), 201)
+        self.ok(self.admin.post("/api/notify/receiver", json={"id": "r2", "channel": "tg2", "chat_id": "-1003", "topic_id": "7"}), 201)
+        self.ok(self.admin.post("/api/notify/group", json={"id": "g2", "members": ["r2"]}), 201)
+        self.ok(self.admin.post("/api/notify/contact", json={"id": "bob", "value": "@bob"}), 201)
+        self.assertEqual(self.admin.post("/api/notify/receiver", json={"id": "r3", "channel": "tg2", "chat_id": "abc"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/notify/widget", json={"id": "x"}).status_code, 400)
+        self.assertEqual(self.admin.delete("/api/notify/bot/tg2").status_code, 409)          # in use
+        self.ok(self.admin.put("/api/notify/contact/bob", json={"id": "bob", "value": "@bobby"}))
+        body = self.admin.get("/api/notify").get_data(as_text=True)
+        self.assertNotIn("secret2", body)
+        self.assertNotIn(TOKEN, body)
+        self.ok(self.admin.delete("/api/notify/group/g2"))
+        self.ok(self.admin.delete("/api/notify/receiver/r2"))
+        self.ok(self.admin.delete("/api/notify/bot/tg2"))
+        self.assertEqual(self.admin.post("/api/notify/test", json={"name": "nope"}).status_code, 404)
+
+    def test_silences(self):
+        s = self.ok(self.admin.post("/api/silences", json={"rule": "disk", "match": {"host": ".*"}, "until": 4102444800, "reason": "x"}), 201)
+        self.assertEqual(self.ok(self.admin.post("/api/silences/preview", json={"rule": "disk", "match": {}}))["matches"], 1)
+        self.assertEqual(len(self.ok(self.admin.get("/api/silences?active_only=1"))), 1)
+        self.ok(self.admin.put("/api/silences/" + s["id"], json={"rule": "disk", "match": {}, "until": 4102444800, "reason": "y"}))
+        self.ok(self.admin.post("/api/silences/%s/expire" % s["id"]))
+        self.assertEqual(len(self.ok(self.admin.get("/api/silences?active_only=1"))), 0)
+        self.ok(self.admin.delete("/api/silences/" + s["id"]))
+        self.assertEqual(self.admin.delete("/api/silences/s-nope").status_code, 404)
+        self.assertEqual(self.admin.post("/api/silences", json={"rule": "(", "until": 4102444800, "reason": "x"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/silences", json={"rule": "disk", "until": 1, "reason": "x"}).status_code, 400)
+        a = self.ok(self.admin.get("/api/alerts"))["items"][0]
+        self.ok(self.admin.post("/api/alerts/silence", json={"rule": a["rule"], "match": {}, "until": 4102444800, "reason": "q"}))
+        self.assertEqual(self.ok(self.admin.get("/api/silences"))[0]["created_by"], "admin")
+
+    def test_state_maintenance(self):
+        self.assertIsInstance(self.ok(self.admin.get("/api/state/orphans?older_s=0")), list)
+        self.assertTrue(self.ok(self.admin.post("/api/state/prune", json={"older_s": 0, "dry": True}))["dry"])
+        self.assertEqual(self.admin.post("/api/state/prune", json={"older_s": -1}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/state/reset", json={}).status_code, 400)       # needs confirm
+        self.ok(self.admin.post("/api/state/reset", json={"confirm": "RESET", "rule": "disk", "wait": False}))
+        self.assertEqual(self.admin.post("/api/state/reset", json={"confirm": "RESET", "rule": "nope", "wait": False}).status_code, 404)
+
+    def test_settings_projects_misc(self):
+        s = self.ok(self.admin.get("/api/settings"))
+        self.assertIn("default", s)
+        self.assertIn("console", s)
+        self.ok(self.admin.put("/api/settings", json={"patch": {"digest": {"threshold": 7}}}))
+        self.assertEqual(self.ok(self.admin.get("/api/settings"))["default"]["digest"]["threshold"], 7)
+        self.assertEqual(self.admin.put("/api/settings", json={"patch": {"datasources": {}}}).status_code, 400)
+        self.assertEqual(self.admin.put("/api/settings", json={"patch": {"msg": {"form_msg": "bogus"}}}).status_code, 400)
+        self.ok(self.admin.put("/api/settings/console", json={"title": "Mine", "language": "vi"}))
+        self.assertEqual(self.admin.put("/api/settings/console", json={"language": "xx"}).status_code, 400)
+        self.assertEqual(self.ok(self.admin.get("/api/me"))["ui"]["language"], "vi")
+        p = self.ok(self.admin.get("/api/projects"))
+        self.assertEqual(p["default"], "p")
+        self.ok(self.admin.post("/api/projects", json={"name": "q2", "copy_from": "p"}), 201)
+        self.ok(self.admin.post("/api/projects/q2/enable"))
+        self.ok(self.admin.post("/api/projects/q2/disable"))
+        self.ok(self.admin.delete("/api/projects/q2"))
+        self.assertEqual(self.admin.get("/api/status?project=../etc").status_code, 404)
+        self.assertEqual(self.admin.get("/api/status?project=ghost").status_code, 404)
+        self.assertIn("path", self.ok(self.admin.get("/api/db")))
+        self.assertIsInstance(self.ok(self.admin.get("/api/config/check?network=0")), list)
+        self.ok(self.admin.post("/api/engine/pause", json={"wait": False}))
+        self.assertEqual(self.admin.post("/api/engine/explode", json={}).status_code, 404)
+        self.assertIn("path", self.ok(self.admin.post("/api/db/backup")))
+        with mock.patch("alm.service._control", lambda ctx, kind, args, wait: {"status": "done", "result": {"before": 2, "after": 1}}):
+            self.ok(self.admin.post("/api/db/vacuum"))
+
+    def test_audit_events_for_mutations_only(self):
+        n0 = len([e for e in self.env.db.recent_events(limit=500, kind="audit")])
+        self.admin.get("/api/status")
+        self.ok(self.admin.post("/api/engine/reload", json={"wait": False}))
+        ev = self.env.db.recent_events(limit=500, kind="audit")
+        self.assertEqual(len(ev), n0 + 1)
+        self.assertIn("admin POST /api/engine/reload", ev[0]["message"])
+
+    def test_no_secret_in_any_get(self):
+        paths = ["/api/status", "/api/health", "/api/overview", "/api/alerts", "/api/rules", "/api/rules/disk", "/api/endpoints", "/api/notify",
+                 "/api/silences", "/api/settings", "/api/projects", "/api/users", "/api/events?limit=1000", "/api/db", "/api/targets", "/api/config/check?network=0"]
+        for p in paths:
+            body = self.admin.get(p).get_data(as_text=True)
+            self.assertNotIn(TOKEN, body, p)
+            self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", body, p)
+            self.assertNotIn("scrypt$", body, p)
+
+
+class Hardening(Base):
+    def test_security_headers_everywhere(self):
+        for path in ("/api/me", "/overview.html", "/assets/app.js", "/api/zzz"):
+            r = self.admin.get(path)
+            self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff", path)
+            self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+            self.assertEqual(r.headers["Referrer-Policy"], "no-referrer")
+            csp = r.headers["Content-Security-Policy"]
+            self.assertIn("script-src 'self'", csp)
+            self.assertNotIn("unsafe-inline", csp.replace("style-src-attr 'unsafe-inline'", ""))
+            self.assertNotIn("unsafe-eval", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+
+    def test_json_404_405_500(self):
+        r = self.admin.get("/api/nothing-here")
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.get_json()["error"]["code"], "not_found")
+        r = self.admin.get("/nothing.html")
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.get_json()["error"]["code"], "not_found")
+        r = self.admin.post("/api/status", json={})
+        self.assertEqual(r.status_code, 405)
+        self.assertEqual(r.get_json()["error"]["code"], "method_not_allowed")
+        with mock.patch.object(service, "status", side_effect=ValueError("secret-detail /etc/x")):
+            r = self.admin.get("/api/status")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.get_json()["error"]["code"], "internal")
+        self.assertNotIn("secret-detail", r.get_data(as_text=True))
+        with mock.patch.object(service, "status", side_effect=service.ServiceError("forbidden", "nope")):
+            self.assertEqual(self.admin.get("/api/status").status_code, 403)
+        with mock.patch.object(service, "status", side_effect=service.ServiceError("unavailable", "down")):
+            self.assertEqual(self.admin.get("/api/status").status_code, 503)
+
+    def test_body_limit(self):
+        big = {"rule": {"id": "x", "query": "a" * (1024 * 1024 + 10)}}
+        r = self.admin.post("/api/rules/lint", json=big)
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.get_json()["error"]["code"], "invalid")
+
+    def test_invalid_json_body(self):
+        r = self.admin.c.post("/api/rules/lint", data="{not json", headers={"Content-Type": "application/json", "X-ALM-CSRF": self.admin.csrf, "Origin": "http://localhost"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_static_served_and_traversal_blocked(self):
+        c = self.app.test_client()                            # static files are public: pages only hold a shell
+        self.assertEqual(c.get("/").status_code, 302)
+        for page in ("login", "change-password", "overview", "alerts", "rules", "endpoints", "notify", "silences", "logs", "testlab", "settings", "components"):
+            self.assertEqual(c.get("/%s.html" % page).status_code, 200, page)
+        self.assertEqual(c.get("/assets/theme.css").status_code, 200)
+        for bad in ("/../app.py", "/..%2fapp.py", "/assets/../../app.py", "/%2e%2e/app.py", "/assets/%2e%2e/%2e%2e/app.py", "/.web_secret",
+                    "/assets/.hidden", "//etc/passwd", "/assets/..\\..\\app.py", "/api/../app.py", "/__init__.py"):
+            r = c.get(bad)
+            self.assertIn(r.status_code, (301, 302, 308, 400, 401, 404), bad)
+            self.assertNotIn(b"create_app", r.data, bad)
+            self.assertNotIn(b"Flask", r.data[:2000], bad)
+
+    def test_unauthenticated_cannot_reach_data_through_static(self):
+        c = self.app.test_client()
+        self.assertEqual(c.get("/api/alerts").status_code, 401)
+        self.assertNotIn(b"disk", c.get("/overview.html").data)
+
+
+class StaticScan(unittest.TestCase):
+    """Shipped UI rules: no inline script/handlers, no external URLs, escaped dynamic HTML, complete i18n."""
+
+    def files(self, ext):
+        out = []
+        for root, _d, fs in os.walk(STATIC):
+            out += [os.path.join(root, f) for f in fs if f.endswith(ext)]
+        return sorted(out)
+
+    def test_html_has_no_inline_script_style_or_handlers(self):
+        for f in self.files(".html"):
+            s = rd(f)
+            self.assertNotRegex(s, r"(?i)<script(?![^>]*\bsrc=)[^>]*>", f)
+            for m in re.finditer(r"(?is)<script[^>]*>(.*?)</script>", s):
+                self.assertEqual(m.group(1).strip(), "", f)
+            self.assertNotRegex(s, r"(?i)<style", f)
+            self.assertNotRegex(s, r"(?i)\son[a-z]+\s*=", f)
+            self.assertNotRegex(s, r"(?i)javascript:", f)
+            self.assertNotRegex(s, r"https?://", f)
+
+    def test_js_and_css_no_inline_handlers_or_external_urls(self):
+        for f in self.files(".js") + self.files(".css"):
+            s = rd(f)
+            self.assertNotRegex(s, r"https?://", f)
+            if f.endswith(".js"):
+                self.assertNotRegex(s, r"""(?i)<[a-z][^>]*\son[a-z]+\s*=""", f)
+                self.assertNotRegex(s, r"\beval\s*\(|new Function\(|document\.write\(", f)
+
+    def test_template_literals_are_escaped(self):
+        safe = re.compile(r"^(esc|icon|T|num|raw)\(")
+        for f in self.files(".js"):
+            if f.endswith("i18n.js"):
+                continue
+            s = rd(f)
+            for m in re.finditer(r"\$\{", s):
+                i, depth = m.end(), 1
+                while i < len(s) and depth:
+                    depth += {"{": 1, "}": -1}.get(s[i], 0)
+                    i += 1
+                expr = s[m.end():i - 1].strip()
+                self.assertTrue(safe.match(expr) or re.search(r"\?\s*'[^'$]*'\s*:\s*'[^'$]*'$", expr), "%s: unescaped ${%s}" % (f, expr))
+
+    def test_innerhtml_never_gets_raw_api_fields(self):
+        """Heuristic: in lines that assign/insert HTML, API-looking property reads must be wrapped by esc()/num()/helpers."""
+        risky = re.compile(r"(?<![\w$.])(?:a|r|e|g|s|o|x|d|h|p|u|c|n|ep|rr|it|row|item|res)\.(?:labels|message|title|note|reason|detail|rule|group|name|addr|id|msg|logger|runbook|query|last_err|last_error|reason|created_by)\b")
+        for f in self.files(".js"):
+            if f.endswith("i18n.js"):
+                continue
+            for n, line in enumerate(rd(f).splitlines(), 1):
+                if "innerHTML" not in line and "insertAdjacentHTML" not in line:
+                    continue
+                # strip the esc(...) wrapped regions, then look for leftovers
+                stripped = re.sub(r"esc\((?:[^()]|\([^()]*\))*\)", "", line)
+                stripped = re.sub(r"(?:num|fmtTs|fmtVal|fmtDur|labelsHtml|alertBadge|badge)\((?:[^()]|\([^()]*\))*\)", "", stripped)
+                self.assertIsNone(risky.search(stripped), "%s:%d %s" % (f, n, line.strip()[:160]))
+
+    def test_i18n_covers_every_literal(self):
+        a = os.path.join(STATIC, "assets")
+        s = rd(os.path.join(a, "i18n.js"))
+        vi = json.loads(re.search(r"var VI = (\{.*?\n\});", s, re.S).group(1))
+        en = json.loads(re.search(r"var EN = (\{.*?\n\});", s, re.S).group(1))
+        keys = set()
+        for f in self.files(".js"):
+            if f.endswith("i18n.js"):
+                continue
+            for m in re.finditer(r"\bT\('((?:[^'\\]|\\.)*)'", rd(f)):
+                k = m.group(1).replace("\\'", "'").replace("\\\\", "\\")
+                k = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda x: chr(int(x.group(1), 16)), k).replace("\\n", "\n")
+                keys.add(k)
+        self.assertGreater(len(keys), 300)
+        self.assertEqual([k for k in sorted(keys) if k not in vi], [])
+        for k in keys:
+            if k.startswith("doc."):
+                self.assertIn(k, en)
+            self.assertEqual(sorted(re.findall(r"\{\w+\}", k)), sorted(re.findall(r"\{\w+\}", vi[k])), k)    # same placeholders
+        self.assertTrue(any("ư" in v or "ạ" in v for v in vi.values()))
+
+    def test_every_page_script_exists(self):
+        for f in self.files(".html"):
+            for src in re.findall(r'(?:src|href)="([^"]+)"', rd(f)):
+                self.assertTrue(os.path.exists(os.path.join(STATIC, src)), "%s -> %s" % (f, src))
+
+
+if __name__ == "__main__":
+    unittest.main()

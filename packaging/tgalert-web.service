@@ -1,0 +1,23 @@
+[Unit]
+Description=tgalert - web console
+Documentation=file:///opt/tgalert/docs/README.md
+After=network-online.target
+
+[Service]
+Type=simple
+User=tgalert
+Group=tgalert
+WorkingDirectory=/opt/tgalert
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 WEB_HOST=127.0.0.1 WEB_PORT=8080
+EnvironmentFile=-/etc/default/tgalert
+ExecStart=/opt/tgalert/venv/bin/python /opt/tgalert/web.py --host ${WEB_HOST} --port ${WEB_PORT}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/tgalert /var/lib/tgalert /var/log/tgalert
+
+[Install]
+WantedBy=multi-user.target

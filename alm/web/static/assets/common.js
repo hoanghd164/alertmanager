@@ -1,0 +1,72 @@
+/* Helpers shared by several pages: label chips, alert table, alert drawer, silence form. */
+(function () {
+  'use strict';
+  var RE_SPECIAL = new RegExp('[.*+?^' + '$' + '{}()|\\[\\]\\\\]', 'g');
+  window.reEsc = function (s) { return String(s).replace(RE_SPECIAL, '\\$&'); };
+  window.labelsHtml = function (labels, max) {
+    var ks = Object.keys(labels || {}).filter(function (k) { return k !== '__name__'; }); max = max || 3;
+    var out = ks.slice(0, max).map(function (k) { return '<span class="pill">' + esc(k + '=' + labels[k]) + '</span>'; }).join('');
+    return '<div class="kvl">' + out + (ks.length > max ? '<span class="pill">+' + num(ks.length - max) + '</span>' : '') + '</div>';
+  };
+  window.matchToText = function (m) {
+    if (m && typeof m === 'object') return Object.keys(m).map(function (k) { return k + '=' + m[k]; }).join(', ');
+    return String(m == null ? '' : m);
+  };
+  window.textToMatch = function (t) {
+    var out = {}; String(t || '').split(',').forEach(function (p) { var i = p.indexOf('='); if (i > 0) out[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
+    return out;
+  };
+  window.alertsTable = function (items) {
+    if (!items.length) return '<div class="empty"><div class="big">🎉</div>' + T('No alerts match this filter.') + '</div>';
+    return table([T('Severity'), T('Rule'), T('Group'), T('Series'), [T('Value'), 'num'], T('Since'), T('Receivers')], items.map(function (a) {
+      return { a: 'data-id="' + esc(a.id) + '"', c: [alertBadge(a), '<b>' + esc(a.rule) + '</b>', esc(a.group), labelsHtml(a.labels, 2),
+        '<b>' + esc(fmtVal(a.value)) + '</b>', '<span class="muted">' + esc(fmtTs(a.since)) + '</span>',
+        (a.receivers || []).map(function (r) { return '<span class="pill">' + esc(r) + '</span>'; }).join(' ') || '<span class="muted">—</span>'] };
+    }));
+  };
+  window.silenceAlertQuick = function (a, secs) {
+    var match = {}; Object.keys(a.labels || {}).forEach(function (k) { if (k !== '__name__') match[k] = reEsc(a.labels[k]); });
+    return API.post('/api/alerts/silence', { rule: reEsc(a.rule), match: match, until: Math.round(Date.now() / 1000 + secs), reason: 'silenced from the console' });
+  };
+  window.openAlert = function (id) {
+    openDrawer({ title: T('Alert'), details: skeleton(6, 1) });
+    API.get('/api/alerts/' + API.enc(id)).then(function (a) {
+      var d = '<div>' + alertBadge(a) + '</div><dl class="kv"><dt>' + T('Rule') + '</dt><dd>' + esc(a.rule) + '</dd><dt>' + T('Group') + '</dt><dd>' + esc(a.group) + '</dd><dt>' + T('Labels') + '</dt><dd>' + labelsHtml(a.labels, 12) +
+        '</dd><dt>' + T('Value') + '</dt><dd><b>' + esc(fmtVal(a.value)) + '</b></dd><dt>' + T('State') + '</dt><dd>' + esc(a.state) + (a.band != null ? ' · ' + esc(a.band) : '') + '</dd><dt>' + T('Since') + '</dt><dd>' + esc(fmtTs(a.since)) +
+        '</dd><dt>' + T('Notified') + '</dt><dd>' + esc(fmtTs(a.notified_at)) + '</dd><dt>' + T('Receivers') + '</dt><dd>' + esc((a.receivers || []).join(', ') || '—') + '</dd>' +
+        (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') + '</dl>';
+      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
+      d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
+        cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h']);
+      var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
+      var b = document.getElementById('dsil');
+      if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
+    }, function () { closeAll(); });
+  };
+  /* create / edit silence form; `done` runs after a successful save */
+  window.silenceForm = function (s, done, preset) {
+    var ed = !!(s && s.id), v0 = s ? { rule: s.rule, match: matchToText(s.match), until: toLocalInput(s.until), reason: s.reason } :
+      Object.assign({ rule: '.*', match: '', until: toLocalInput(Date.now() / 1000 + 7200), reason: '' }, preset || {});
+    var seq = 0;
+    formModal({ title: ed ? T('Edit silence {id}', { id: s.id }) : T('New silence'), values: v0,
+      banner: T('Preview:') + ' <b id="pv">…</b>',
+      live: debounce(function (m, v) {
+        var el = m.querySelector('#pv'); if (!el) return; var my = ++seq;
+        API.post('/api/silences/preview', { rule: v.rule, match: textToMatch(v.match) }, { quiet: true }).then(function (r) { if (my === seq) el.textContent = T('matches {n} series right now', { n: (r && r.matches) || 0 }); }, function () { if (my === seq) el.textContent = '?'; });
+      }, 350),
+      fields: [{ k: 'rule', label: T('Rule (regex)'), mono: true, req: true, hint: T('<span class="mono">.*</span> = every rule') },
+        { k: 'match', label: T('Labels (label=regex, comma separated)'), mono: true, span: 2, ph: 'hostname=ceph-hcm05-.*, group_name=CEPH-HCM05',
+          validate: function (v) { return v && v.split(',').some(function (p) { return !/^\s*\w+=.+$/.test(p); }) ? T('use label=regex') : ''; } },
+        { k: 'until', label: T('Until'), mono: true, req: true, ph: 'YYYY-MM-DD HH:MM', validate: function (v) { var t = parseLocalInput(v); return t === null ? 'YYYY-MM-DD HH:MM' : t < Date.now() / 1000 && !ed ? T('must be in the future') : ''; } },
+        { k: 'reason', label: T('Reason'), span: 4, req: true, hint: T('Shown in the log and to whoever sees the muted alert.') }],
+      onSave: function (v) {
+        var body = { rule: v.rule, match: textToMatch(v.match), until: parseLocalInput(v.until), reason: v.reason };
+        return act(ed ? API.put('/api/silences/' + API.enc(s.id), body) : API.post('/api/silences', body), T('Silence saved'), function () { closeAll(); if (done) done(); });
+      } });
+  };
+  window.simTable = function (res) {
+    return '<div class="muted" style="margin-bottom:8px">' + T('{l} loops \u00B7 {n} message(s)', { l: num(res.n_loops), n: num(res.n_messages) }) + '</div><div class="tablewrap scroll">' + table([T('Loop'), T('T+'), [T('Value'), 'num'], T('Band'), T('State'), T('Message')], res.rows.map(function (x) {
+      return { c: [num(x.loop), '<span class="mono">' + esc(fmtDur(x.t)) + '</span>', x.value == null ? '\u2013' : esc(fmtVal(x.value)), esc(x.band), esc(x.state), x.messages.length ? x.messages.map(function (t) { return '<b>' + esc(t) + '</b>'; }).join('<br>') : '<span class="muted">\u2014</span>'] };
+    })) + '</div>';
+  };
+})();

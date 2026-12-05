@@ -1,0 +1,807 @@
+"""Flask JSON API for the alm console. Every route is a thin wrapper over alm.service.
+
+Security model (see memory/API.md): fail-closed auth, signed session cookie with idle expiry and password-change
+revocation, CSRF (JSON content type + same-origin + per-session token), viewer = read-only, bounded inputs,
+strict security headers, no stack traces in responses.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
+
+from flask import Flask, g, jsonify, redirect, request, send_from_directory, session
+from flask.sessions import SecureCookieSessionInterface
+
+from alm import paths
+from alm import service
+from alm.service import ServiceError
+
+log = logging.getLogger("alm.web")
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+IDLE_SECONDS = 12 * 3600
+MAX_BODY = 1024 * 1024
+PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "unavailable": 503, "internal": 500,
+          "unauthorized": 401}
+# endpoints a user who still has to change the password may call
+REVOKED = {}          # session ids ended by logout -> expiry (in memory; a web restart forgets them, the 12 h idle limit still applies)
+MUST_CHANGE_OK = ("/api/me", "/api/password", "/api/logout")
+# mutations any logged-in user may call (own account)
+SELF_SERVICE = ("/api/password", "/api/logout")
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
+class ApiError(Exception):
+    def __init__(self, code, message, status=None, details=None):
+        Exception.__init__(self, message)
+        self.code, self.message, self.status, self.details = code, message, status or STATUS.get(code, 400), details
+
+
+def err_response(code, message, status, details=None):
+    r = jsonify({"error": {"code": code, "message": message, "details": details}})
+    r.status_code = status
+    if status == 429 and isinstance(details, dict) and details.get("retry_after"):
+        r.headers["Retry-After"] = str(int(details["retry_after"]))
+    return r
+
+
+class _Session(SecureCookieSessionInterface):
+    """Secure flag decided per request: web.cookie_secure, or HTTPS seen through a trusted proxy."""
+
+    def get_cookie_secure(self, app):
+        try:
+            return bool(app.config["ALM_COOKIE_SECURE"] or (app.config["ALM_TRUST_PROXY"] and request.is_secure))
+        except Exception:
+            return bool(app.config["ALM_COOKIE_SECURE"])
+
+
+def _load_secret(path):
+    """Read (or create, mode 0600) the session signing key stored next to the database."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    except FileExistsError:
+        pass
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    with open(path) as f:
+        key = f.read().strip()
+    if len(key) < 32:
+        raise RuntimeError("web secret file is too short: %s" % path)
+    return key
+
+
+def web_options(base, config_dir):
+    """`web:` section of projects.yml (cookie_secure, trust_proxy, title, language, theme)."""
+    try:
+        from alm import projects
+        w = dict(projects.load(paths.projects_file(base, config_dir), create=False).get("web") or {})
+        return {k: (w[k] if k in w else None) for k in ("cookie_secure", "trust_proxy", "title", "language", "theme")}
+    except Exception:
+        return {}
+
+
+def create_app(base=None, config_dir=None):
+    app = Flask(__name__, static_folder=None)
+    opts = web_options(base, config_dir)
+    app.config.update(MAX_CONTENT_LENGTH=MAX_BODY, SESSION_COOKIE_NAME="alm_session", SESSION_COOKIE_HTTPONLY=True,
+                      SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_PATH="/", JSON_SORT_KEYS=False,
+                      ALM_COOKIE_SECURE=bool(opts.get("cookie_secure")), ALM_TRUST_PROXY=bool(opts.get("trust_proxy")),
+                      PROPAGATE_EXCEPTIONS=False, ALM_BASE=base)
+    app.session_interface = _Session()
+    try:
+        app.json.default = lambda o: str(o)
+        app.json.sort_keys = False
+    except Exception:
+        pass
+    if app.config["ALM_TRUST_PROXY"]:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+    ctxs: Dict[Any, Any] = {}
+    ctx_lock = threading.Lock()
+
+    def get_ctx(project=None):
+        if project is not None and not PROJECT_RE.match(project):
+            raise ApiError("invalid", "invalid project name", 400)
+        with ctx_lock:
+            c = ctxs.get(project)
+            if c is None:
+                c = ctxs[project] = service.Context(project=project, base=base, config_dir=config_dir)
+            return c
+
+    def known_projects():
+        """Registered project names: unknown names never reach (or get cached by) the service layer."""
+        return set(p["name"] for p in service.projects(auth_ctx)["projects"])
+
+    app.extensions["alm_ctx"] = get_ctx
+    auth_ctx = get_ctx(None)                      # users live in the default project's database
+    try:
+        app.secret_key = _load_secret(os.path.join(os.path.dirname(os.path.abspath(auth_ctx.db_rw().path)), ".web_secret"))
+    except Exception:
+        log.exception("cannot initialise the web secret")
+        raise
+
+    # ------------------------------------------------------------------ helpers
+    def body():
+        if request.content_length and request.content_length > MAX_BODY:
+            raise ApiError("invalid", "request body too large", 413)
+        d = request.get_json(silent=True)
+        if d is None:
+            if request.get_data(cache=True) in (b"", None):
+                return {}
+            raise ApiError("invalid", "body must be valid JSON", 400)
+        if not isinstance(d, dict):
+            raise ApiError("invalid", "body must be a JSON object", 400)
+        return d
+
+    def iparam(name, default, lo, hi):
+        v = request.args.get(name)
+        if v is None or v == "":
+            return default
+        try:
+            n = int(v)
+        except ValueError:
+            raise ApiError("invalid", "%s must be an integer" % name, 400)
+        return max(lo, min(hi, n))
+
+    def fparam(name, default=None):
+        v = request.args.get(name)
+        if v is None or v == "":
+            return default
+        try:
+            return float(v)
+        except ValueError:
+            raise ApiError("invalid", "%s must be a number" % name, 400)
+
+    def bparam(name):
+        return str(request.args.get(name, "")).lower() in ("1", "true", "yes", "on")
+
+    def sparam(name, maxlen=256):
+        v = request.args.get(name)
+        return None if v in (None, "") else str(v)[:maxlen]
+
+    def public_user(u):
+        return {"name": u["name"], "role": u.get("role") or "viewer", "must_change": bool(u.get("must_change"))}
+
+    def start_session(u):
+        session.clear()
+        session.permanent = False
+        session.update({"u": u["name"], "fp": u["fp"], "csrf": secrets.token_urlsafe(24), "last": time.time(), "sid": secrets.token_urlsafe(16)})
+
+    def audit(user, extra=""):
+        """Record a mutation as an `audit` event (never the request body: it may carry secrets)."""
+        try:
+            ctx = g.get("ctx") or auth_ctx
+            msg = "%s %s %s" % (user, request.method, request.path)
+            if extra:
+                msg += " " + extra
+            ctx.db_rw().add_events([(time.time(), "audit", None, None, None, "info", "audit", msg, None, None, None)])
+        except Exception:
+            log.warning("audit write failed", exc_info=True)
+
+    # ------------------------------------------------------------------ guards
+    def same_origin():
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return True
+        if origin == "null":
+            return False
+        try:
+            return urlsplit(origin).netloc.lower() == request.host.lower()
+        except Exception:
+            return False
+
+    @app.before_request
+    def guard():
+        g.user = None
+        g.ctx = None
+        p = request.path
+        if not p.startswith("/api/"):
+            return None
+        mutation = request.method not in ("GET", "HEAD", "OPTIONS")
+        if mutation:
+            if request.mimetype != "application/json":
+                return err_response("invalid", "Content-Type must be application/json", 415)
+            if not same_origin():
+                return err_response("forbidden", "cross-origin request refused", 403)
+        if p == "/api/login":
+            return None                                     # throttled by service.authenticate; no session yet
+        try:
+            name = session.get("u")
+            if not name:
+                return err_response("unauthorized", "authentication required", 401)
+            now = time.time()
+            if now - float(session.get("last") or 0) > IDLE_SECONDS:
+                session.clear()
+                return err_response("unauthorized", "session expired", 401)
+            if REVOKED:
+                for k in [k for k, exp in REVOKED.items() if exp < now]:
+                    REVOKED.pop(k, None)
+            if session.get("sid") in REVOKED:
+                session.clear()
+                return err_response("unauthorized", "session ended", 401)
+            row = service.session_user(auth_ctx, name, str(session.get("fp") or ""))
+            if not row:                                     # user deleted/locked or password changed
+                session.clear()
+                return err_response("unauthorized", "session revoked", 401)
+            session["last"] = now
+            g.user = public_user(row)
+        except Exception:
+            log.exception("auth resolution failed (failing closed)")
+            session.clear()
+            return err_response("unavailable", "authentication backend unavailable", 503)
+        if mutation:
+            tok = request.headers.get("X-ALM-CSRF", "")
+            if not tok or not hmac.compare_digest(tok, str(session.get("csrf") or "")):
+                return err_response("forbidden", "missing or invalid CSRF token", 403)
+        if g.user["must_change"] and p not in MUST_CHANGE_OK:
+            return err_response("must_change_password", "password change required", 403)
+        if mutation and g.user["role"] != "admin" and p not in SELF_SERVICE:
+            return err_response("forbidden", "read-only account", 403)
+        try:
+            proj = sparam("project", 64)
+            if proj is not None and proj not in known_projects():
+                return err_response("not_found", "unknown project", 404)
+            g.ctx = get_ctx(proj)
+        except ApiError as e:
+            return err_response(e.code, e.message, e.status)
+        return None
+
+    @app.after_request
+    def headers(resp):
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Content-Security-Policy"] = CSP
+        resp.headers.setdefault("Cache-Control", "no-store" if request.path.startswith("/api/") else "no-cache")
+        return resp
+
+    @app.errorhandler(ApiError)
+    def _apierr(e):
+        return err_response(e.code, e.message, e.status, e.details)
+
+    @app.errorhandler(ServiceError)
+    def _svcerr(e):
+        code = getattr(e, "code", "internal")
+        msg = getattr(e, "message", None) or str(e)
+        if code == "internal":
+            log.error("service internal error: %s", msg)
+            msg = "internal error"
+        return err_response(code, msg, STATUS.get(code, 400), getattr(e, "details", None))
+
+    @app.errorhandler(404)
+    def _404(e):
+        return err_response("not_found", "not found", 404)
+
+    @app.errorhandler(405)
+    def _405(e):
+        return err_response("method_not_allowed", "method not allowed", 405)
+
+    @app.errorhandler(413)
+    def _413(e):
+        return err_response("invalid", "request body too large", 413)
+
+    @app.errorhandler(Exception)
+    def _500(e):
+        from werkzeug.exceptions import HTTPException
+        if isinstance(e, HTTPException):
+            return err_response("invalid", e.description or e.name, e.code or 400)
+        log.exception("unhandled error")
+        return err_response("internal", "internal error", 500)
+
+    # ------------------------------------------------------------------ routes
+    def api(rule, methods=("GET",), audited=None):
+        """Register a route; mutations are audited after success (audited=True/False overrides)."""
+        def deco(fn):
+            def wrapper(**kw):
+                out = fn(g.ctx, **kw)
+                if (audited if audited is not None else request.method != "GET") and g.user:
+                    audit(g.user["name"], "project=%s" % getattr(g.ctx, "name", ""))
+                if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], int):
+                    r = jsonify(out[0])
+                    r.status_code = out[1]
+                    return r
+                return jsonify(out if out is not None else {"ok": True})
+            wrapper.__name__ = "api_" + re.sub(r"\W", "_", rule + "_".join(methods))
+            app.route(rule, methods=list(methods))(wrapper)
+            return fn
+        return deco
+
+    # ---- auth
+    @app.route("/api/login", methods=["POST"])
+    def login():
+        d = body()
+        name, pw = str(d.get("username") or d.get("name") or ""), str(d.get("password") or "")
+        if not name or not pw or len(name) > 128 or len(pw) > 512:
+            raise ApiError("invalid", "username and password are required", 400)
+        try:
+            user = service.authenticate(auth_ctx, name, pw, ip=request.remote_addr)
+        except ServiceError as e:
+            if e.code == "forbidden":
+                raise ApiError("too_many_attempts", e.message, 429, e.details)
+            raise
+        if not user:
+            raise ApiError("invalid_credentials", "invalid username or password", 401)
+        start_session(user)
+        return jsonify(me_payload(public_user(user)))
+
+    @app.route("/api/logout", methods=["POST"])
+    def logout():
+        sid = session.get("sid")
+        if sid:                                       # the cookie is self-contained: remember the id so a copied cookie stops working
+            REVOKED[sid] = time.time() + IDLE_SECONDS
+        session.clear()
+        return jsonify({"ok": True})
+
+    def me_payload(user):
+        ui = web_options(base, config_dir)
+        try:
+            pj = service.projects(auth_ctx)
+            projs = [p["name"] for p in pj["projects"] if p.get("enabled")]
+            default = pj.get("default") or auth_ctx.name
+        except Exception:
+            projs, default = [], None
+        return {"user": user, "csrf": session.get("csrf"), "projects": projs, "default_project": default,
+                "ui": {"title": ui.get("title") or "Alertmanager", "language": ui.get("language") or "en",
+                       "theme": ui.get("theme") or "auto"}}
+
+    @app.route("/api/me")
+    def me():
+        return jsonify(me_payload(g.user))
+
+    @app.route("/api/password", methods=["POST"])
+    def password():
+        d = body()
+        old, new = str(d.get("old") or ""), str(d.get("new") or "")
+        row = service.change_password(auth_ctx, g.user["name"], old, new)
+        start_session(row)                                   # old sessions (other browsers) die with the old fingerprint
+        audit(g.user["name"], "password changed")
+        return jsonify(me_payload(public_user(row)))
+
+    # ---- read-only status
+    @api("/api/status")
+    def r_status(ctx):
+        return service.status(ctx)
+
+    @api("/api/health")
+    def r_health(ctx):
+        return service.health(ctx)
+
+    @api("/api/overview")
+    def r_overview(ctx):
+        out = {"status": service.status(ctx), "health": service.health(ctx), "events": service.events(ctx, limit=15)}
+        try:
+            out["endpoints"] = service.endpoints(ctx)
+        except ServiceError:
+            out["endpoints"] = {"groups": []}
+        try:
+            out["loops"] = [{"ts": r["ts"], "dur": r["dur"], "firing": r["firing"]}
+                            for r in reversed(ctx.db_ro().recent_loops(40))]
+        except Exception:
+            out["loops"] = []
+        try:
+            out["switches"] = service.endpoint_history(ctx, since=time.time() - 7 * 86400, limit=10)
+        except Exception:
+            out["switches"] = []
+        return out
+
+    @api("/api/alerts")
+    def r_alerts(ctx):
+        return service.alerts(ctx, state=sparam("state"), severity=sparam("severity"), rule=sparam("rule"),
+                              group=sparam("group"), q=sparam("q"), limit=iparam("limit", 200, 1, 500),
+                              offset=iparam("offset", 0, 0, 1000000))
+
+    @api("/api/alerts/silence", ("POST",))
+    def r_alert_silence(ctx):
+        d = body()
+        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+                                    reason=d.get("reason") or "", by=g.user["name"])
+
+    @api("/api/alerts/<alert_id>")
+    def r_alert(ctx, alert_id):
+        try:
+            alert_id = int(alert_id)
+        except ValueError:
+            pass
+        return service.alert(ctx, alert_id)
+
+    @api("/api/events")
+    def r_events(ctx):
+        return service.events(ctx, limit=iparam("limit", 100, 1, 1000), kind=sparam("kind"), rule=sparam("rule"),
+                              group=sparam("group"), before_id=iparam("before_id", None, 1, 2 ** 62))
+
+    # ---- rules
+    @api("/api/rules")
+    def r_rules(ctx):
+        return service.rules(ctx)
+
+    @api("/api/rules", ("POST",))
+    def r_rule_new(ctx):
+        d = body()
+        return service.rule_save(ctx, d.get("rule", d), orig_id=None), 201
+
+    @api("/api/rules/lint", ("POST",), audited=False)
+    def r_rule_lint(ctx):
+        d = body()
+        return service.rule_lint(ctx, d.get("rule", {}), orig_id=d.get("orig_id"))
+
+    @api("/api/rules/simulate", ("POST",), audited=False)
+    def r_rule_sim(ctx):
+        d = body()
+        iv = d.get("interval", 30)
+        if not isinstance(iv, (int, float)) or iv < 1 or iv > 86400:
+            raise ApiError("invalid", "interval must be 1..86400 seconds", 400)
+        vals = str(d.get("values") or "")
+        if len(vals) > 20000:
+            raise ApiError("invalid", "values too long", 400)
+        return service.rule_simulate(ctx, d.get("rule") or d.get("id"), vals, interval=iv, hold=d.get("hold"))
+
+    @api("/api/rules/import", ("POST",))
+    def r_rule_import(ctx):
+        """Import rules from YAML text ({rules: [...]} or a bare list). Each rule goes through service.rule_save."""
+        import yaml
+        d = body()
+        text = str(d.get("text") or "")
+        if not text.strip() or len(text) > 500000:
+            raise ApiError("invalid", "text is empty or too large", 400)
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ApiError("invalid", "YAML error: %s" % str(e).splitlines()[0][:200], 400)
+        items = doc.get("rules") if isinstance(doc, dict) else doc
+        if not isinstance(items, list) or not items or len(items) > 500 or not all(isinstance(x, dict) for x in items):
+            raise ApiError("invalid", "expected a list of rules (or a `rules:` key)", 400)
+        have = set(r["id"] for r in service.rules(ctx))
+        out = {"imported": [], "skipped": [], "errors": []}
+        for it in items:
+            rid = str(it.get("id") or "")
+            try:
+                if rid in have and not d.get("overwrite"):
+                    out["skipped"].append(rid)
+                    continue
+                service.rule_save(ctx, it, orig_id=rid if rid in have else None)
+                out["imported"].append(rid)
+            except ServiceError as e:
+                out["errors"].append({"id": rid, "error": e.message})
+        return out
+
+    @api("/api/rules/<rule_id>")
+    def r_rule(ctx, rule_id):
+        return service.rule(ctx, rule_id)
+
+    @api("/api/rules/<rule_id>", ("PUT",))
+    def r_rule_put(ctx, rule_id):
+        d = body()
+        return service.rule_save(ctx, d.get("rule", d), orig_id=rule_id)
+
+    @api("/api/rules/<rule_id>", ("DELETE",))
+    def r_rule_del(ctx, rule_id):
+        return service.rule_delete(ctx, rule_id)
+
+    @api("/api/rules/<rule_id>/enable", ("POST",))
+    def r_rule_en(ctx, rule_id):
+        d = body()
+        return service.rule_set_enabled(ctx, rule_id, bool(d.get("enabled")))
+
+    @api("/api/rules/<rule_id>/test", ("POST",), audited=False)
+    def r_rule_test(ctx, rule_id):
+        d = body()
+        lim = d.get("limit", 50)
+        lim = max(1, min(500, lim)) if isinstance(lim, int) else 50
+        return service.rule_test(ctx, rule_id, group=d.get("group"), limit=lim)
+
+    # ---- endpoints
+    @api("/api/endpoints")
+    def r_eps(ctx):
+        return service.endpoints(ctx)
+
+    @api("/api/endpoints/history")
+    def r_ep_hist(ctx):
+        return service.endpoint_history(ctx, since=fparam("since"), group=sparam("group"),
+                                        limit=iparam("limit", 200, 1, 2000))
+
+    @api("/api/endpoints/stats")
+    def r_ep_stats(ctx):
+        return service.endpoint_stats(ctx, days=iparam("days", 30, 1, 365))
+
+    @api("/api/endpoints/probe", ("POST",), audited=False)
+    def r_ep_probe(ctx):
+        return service.endpoint_probe(ctx, group=body().get("group"))
+
+    @api("/api/endpoints/groups", ("POST",))
+    def r_grp_new(ctx):
+        d = body()
+        return service.group_save(ctx, d.get("name"), d.get("endpoints") or [], d.get("canary") or [], orig_name=None), 201
+
+    @api("/api/endpoints/groups/<name>", ("PUT",))
+    def r_grp_put(ctx, name):
+        d = body()
+        return service.group_save(ctx, d.get("name") or name, d.get("endpoints") or [], d.get("canary") or [], orig_name=name)
+
+    @api("/api/endpoints/groups/<name>", ("DELETE",))
+    def r_grp_del(ctx, name):
+        return service.group_delete(ctx, name)
+
+    @api("/api/endpoints/groups/<grp>/endpoints", ("POST",))
+    def r_ep_new(ctx, grp):
+        d = body()
+        return service.endpoint_save(ctx, grp, d.get("endpoint", d), orig_addr=None), 201
+
+    @api("/api/endpoints/groups/<grp>/endpoints/<addr>", ("PUT",))
+    def r_ep_put(ctx, grp, addr):
+        d = body()
+        return service.endpoint_save(ctx, grp, d.get("endpoint", d), orig_addr=addr)
+
+    @api("/api/endpoints/groups/<grp>/endpoints/<addr>", ("DELETE",))
+    def r_ep_del(ctx, grp, addr):
+        return service.endpoint_delete(ctx, grp, addr)
+
+    @api("/api/endpoints/groups/<grp>/endpoints/<addr>/maintenance", ("POST",))
+    def r_ep_maint(ctx, grp, addr):
+        return service.endpoint_maintenance(ctx, grp, addr, until=body().get("until"))
+
+    @api("/api/targets")
+    def r_targets(ctx):
+        live = bparam("refresh") and g.user["role"] == "admin"      # a live fetch hits Prometheus: admins only
+        return service.targets(ctx, group=sparam("group"), down_only=bparam("down_only"), host=sparam("host"),
+                               refresh=live, job=sparam("job"))
+
+    # ---- notify
+    @api("/api/notify")
+    def r_notify(ctx):
+        return service.notify_get(ctx)
+
+    @api("/api/notify/test", ("POST",), audited=False)
+    def r_notify_test(ctx):
+        d = body()
+        return service.notify_test(ctx, d.get("name"), text=d.get("text"))
+
+    @api("/api/notify/check", ("POST",), audited=False)
+    def r_bot_check(ctx):
+        return service.bot_check(ctx, body().get("id"))
+
+    @api("/api/notify/<kind>", ("POST",))
+    def r_notify_new(ctx, kind):
+        d = body()
+        return service.notify_save(ctx, kind, d.get("item", d), orig_id=None), 201
+
+    @api("/api/notify/<kind>/<item_id>", ("PUT",))
+    def r_notify_put(ctx, kind, item_id):
+        d = body()
+        return service.notify_save(ctx, kind, d.get("item", d), orig_id=item_id)
+
+    @api("/api/notify/<kind>/<item_id>", ("DELETE",))
+    def r_notify_del(ctx, kind, item_id):
+        return service.notify_delete(ctx, kind, item_id)
+
+    # ---- silences
+    @api("/api/silences")
+    def r_sil(ctx):
+        return service.silences(ctx, active_only=bparam("active_only"))
+
+    @api("/api/silences", ("POST",))
+    def r_sil_new(ctx):
+        d = body()
+        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+                                    reason=d.get("reason") or "", by=g.user["name"]), 201
+
+    @api("/api/silences/preview", ("POST",), audited=False)
+    def r_sil_prev(ctx):
+        d = body()
+        return service.silence_preview(ctx, d.get("rule"), d.get("match") or {})
+
+    @api("/api/silences/<sid>", ("PUT",))
+    def r_sil_put(ctx, sid):
+        d = body()
+        return service.silence_save(ctx, id=sid, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+                                    reason=d.get("reason") or "", by=g.user["name"])
+
+    @api("/api/silences/<sid>", ("DELETE",))
+    def r_sil_del(ctx, sid):
+        return service.silence_delete(ctx, sid)
+
+    @api("/api/silences/<sid>/expire", ("POST",))
+    def r_sil_exp(ctx, sid):
+        return service.silence_expire(ctx, sid)
+
+    # ---- state maintenance
+    @api("/api/state/orphans")
+    def r_orph(ctx):
+        return service.state_orphans(ctx, older_s=iparam("older_s", 0, 0, 10 * 365 * 86400))
+
+    @api("/api/state/prune", ("POST",))
+    def r_prune(ctx):
+        d = body()
+        older = d.get("older_s", 0)
+        if not isinstance(older, int) or older < 0:
+            raise ApiError("invalid", "older_s must be a non-negative integer", 400)
+        return service.state_prune(ctx, older, dry=bool(d.get("dry", True)), wait=bool(d.get("wait", True)))
+
+    @api("/api/state/reset", ("POST",))
+    def r_reset(ctx):
+        d = body()
+        if d.get("confirm") != "RESET":
+            raise ApiError("invalid", "type RESET in `confirm` to reset state", 400)
+        return service.state_reset(ctx, rule=d.get("rule") or None, wait=bool(d.get("wait", True)))
+
+    # ---- settings / projects / users
+    @api("/api/settings")
+    def r_settings(ctx):
+        out = service.settings_get(ctx)
+        try:
+            out["console"] = service.projects(ctx)["web"]
+        except Exception:
+            out["console"] = {}
+        return out
+
+    @api("/api/settings/console", ("PUT",))
+    def r_settings_console(ctx):
+        """Console options (title/language/theme) live in projects.yml, not in a project: no service wrapper exists."""
+        d = body()
+        from alm import projects as projmod
+        try:
+            projmod.set_web(title=d.get("title"), language=d.get("language"), theme=d.get("theme"), path=ctx.projects_file)
+        except ValueError as e:
+            raise ApiError("invalid", str(e), 400)
+        return service.projects(ctx)["web"]
+
+    @api("/api/settings", ("PUT",))
+    def r_settings_put(ctx):
+        d = body()
+        return service.settings_save(ctx, d.get("patch", d))
+
+    @api("/api/projects")
+    def r_projects(ctx):
+        return service.projects(ctx)
+
+    @api("/api/projects", ("POST",))
+    def r_proj_new(ctx):
+        d = body()
+        return service.project_create(ctx, d.get("name"), d.get("copy_from")), 201
+
+    @api("/api/projects/<name>/enable", ("POST",))
+    def r_proj_en(ctx, name):
+        return service.project_enable(ctx, name)
+
+    @api("/api/projects/<name>/disable", ("POST",))
+    def r_proj_dis(ctx, name):
+        return service.project_disable(ctx, name)
+
+    @api("/api/projects/<name>/default", ("POST",))
+    def r_proj_def(ctx, name):
+        return service.project_set_default(ctx, name)
+
+    @api("/api/projects/<name>", ("DELETE",))
+    def r_proj_del(ctx, name):
+        return service.project_delete(ctx, name)
+
+    @api("/api/users")
+    def r_users(ctx):
+        keep = ("name", "role", "must_change", "locked_until", "locked", "last_login", "created")
+        return [{k: u.get(k) for k in keep if k in u} for u in service.users(auth_ctx)]   # never pw_hash / fails
+
+    # ---- logs / engine / config / db
+    @api("/api/logs")
+    def r_logs(ctx):
+        src = sparam("source", 32) or "engine"
+        if src not in ("engine", "supervisor", "web"):
+            raise ApiError("invalid", "source must be engine, supervisor or web", 400)
+        lim = iparam("limit", 300, 1, 2000)
+        q = sparam("q", 100)
+        rx = None
+        if q:
+            if len(q) > 64 or re.search(r"\)\s*[*+?{]", q) or re.search(r"\\[1-9]|\(\?[<P=]", q):
+                # a quantified group or a backreference can take exponential time (e.g. (.|.)*Z): not allowed in log search
+                raise ApiError("invalid", "regex too complex for log search (no quantified groups or backreferences; max 64 chars)", 400)
+            try:
+                rx = re.compile(q, re.I)
+            except re.error as e:
+                raise ApiError("invalid", "bad regex: %s" % e, 400)
+        lines = service.logs(ctx, source=src, level=sparam("level", 16), q=None, limit=2000 if rx else lim,
+                             before=sparam("before", 64))
+        if rx:
+            lines = [x for x in lines if rx.search(str(x.get("msg", ""))[:2000]) or rx.search(str(x.get("logger", "")))][-lim:]
+        after = sparam("after", 64)
+        if after:
+            lines = [x for x in lines if _after(x, after)]
+        return lines
+
+    def _after(line, cursor):
+        """Keep lines newer than the cursor (cursor = the `id` or `ts` of the newest line the client has)."""
+        for key in ("id", "ts", "t"):
+            if isinstance(line, dict) and key in line:
+                try:
+                    return float(line[key]) > float(cursor)
+                except (TypeError, ValueError):
+                    return False
+        return True
+
+    @api("/api/engine/<kind>", ("POST",))
+    def r_engine(ctx, kind):
+        if kind not in ("reload", "pause", "resume", "probe_now"):
+            raise ApiError("not_found", "unknown engine command", 404)
+        return service.engine_control(ctx, kind, wait=bool(body().get("wait", True)))
+
+    @api("/api/config/check")
+    def r_cfgcheck(ctx):
+        return service.config_check(ctx, network=bparam("network"))
+
+    @api("/api/db")
+    def r_db(ctx):
+        return service.db_info(ctx)
+
+    @api("/api/db/backup", ("POST",))
+    def r_db_backup(ctx):
+        return service.db_backup(ctx, dest=None)              # destination is never client-controlled
+
+    @api("/api/db/vacuum", ("POST",))
+    def r_db_vacuum(ctx):
+        return service.db_vacuum(ctx)
+
+    # ------------------------------------------------------------------ static files
+    @app.route("/")
+    def index():
+        return redirect("/overview.html")
+
+    @app.route("/<path:filename>")
+    def static_files(filename):
+        if filename.startswith("api/") or any(part.startswith(".") for part in filename.split("/")):
+            raise ApiError("not_found", "not found", 404)
+        return send_from_directory(STATIC_DIR, filename)
+
+    return app
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="alm web", description="alm web console")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--project", default=None)
+    ap.add_argument("--config-dir", default=None)
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:                                              # the console's Logs page reads log/web.log
+        ld = paths.log_dir()
+        os.makedirs(ld, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(os.path.join(ld, "web.log"), maxBytes=10 * 1048576, backupCount=5, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(fh)
+    except Exception:
+        log.exception("cannot open log/web.log")
+    if a.project:
+        os.environ["ALM_PROJECT"] = a.project
+    app = create_app(config_dir=a.config_dir)
+    try:
+        if service.ensure_admin(app.extensions["alm_ctx"](None)):
+            log.warning("created the default admin account: its password must be changed at the first login (see the documentation)")
+    except Exception:
+        log.exception("cannot ensure the default admin")
+    try:
+        from waitress import serve
+        log.info("serving on http://%s:%d (waitress)", a.host, a.port)
+        serve(app, host=a.host, port=a.port, threads=8)
+    except ImportError:
+        log.warning("waitress is not installed: using werkzeug's threaded server (fine for light use only)")
+        app.run(host=a.host, port=a.port, threaded=True, use_reloader=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

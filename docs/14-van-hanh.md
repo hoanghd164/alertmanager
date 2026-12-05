@@ -1,0 +1,170 @@
+# 14 · Vận hành và xử lý sự cố
+
+## 1. Giám sát engine
+
+Engine ghi mỗi tick vào bảng `meta`: `status` (JSON) và `heartbeat` (epoch). Đọc bằng SQLite read-only (an toàn khi engine chạy):
+
+```bash
+sqlite3 -readonly db/vng.sqlite "select strftime('%s','now') - value as heartbeat_age_s from meta where key='heartbeat';"
+sqlite3 -readonly db/vng.sqlite "select value from meta where key='status';" | python3 -m json.tool
+```
+
+- "Engine còn sống" = `heartbeat_age_s` < 3 × `interval`.
+- `status` gồm: `ts`, `pid`, `started`, `version`, `project`, `interval`, `paused`, `cfg_error`, `rules`, `loop{dur, rules, queries, series,
+  failed_q, lag, firing, sent}`, `loop_n`, `notifier{sent, failed, queued, dropped, rate_limited, last_error}`, `alerts{firing, pending,
+  nodata, closed, critical, warning, quiet}`, `rule_errors{rule: số lần}`, `rule_capped[rule id]` (rule có query bị cắt vì `max_series`), `rule_times{rule: giây EWMA}` (top 25 rule tốn thời gian), `ds{group: {leader, leader_since, endpoints[]}}`.
+- `loop.lag` > 0: rule chạy trễ hơn lịch `every`; `loop.dur` gần hoặc lớn hơn `interval`: tick quá tải (§5).
+
+Mã health do `service.health()` (`alm/service.py`) tính, dùng chung cho `alm health`/`alm status` và web. Trạng thái tổng: `HEALTH_ERR` nếu có mục ERR, `HEALTH_WARN` nếu có WRN, còn lại `HEALTH_OK`
+(mục `INF` không làm đổi trạng thái; `alm health` ẩn chúng, `alm health detail` hiện). **Exit code** của `alm health` và `alm status`: `HEALTH_OK` 0, `HEALTH_WARN` 1, `HEALTH_ERR` 2
+([17 §3](17-cli-alm.md#3-trạng-thái)). Engine "còn sống" khi heartbeat < 3 × `interval`.
+
+```bash
+alm status                # tổng quan: engine, loop, sender, data, rules, alerts, health
+alm health detail         # từng mã kèm dòng gợi ý xử lý
+alm --json status | jq .health
+```
+
+| Mã | Mức | Khi nào | Làm gì |
+|---|---|---|---|
+| `ENGINE_DOWN` | ERR | không có DB/heartbeat: engine chưa từng chạy hoặc đã dừng | `alm engine run` hoặc `alm supervisor`; xem log |
+| `ENGINE_STALLED` | ERR | heartbeat cũ hơn 3 × `interval` | pid có thể bị treo; supervisor tự dựng lại; tick bị treo thường do DB khoá hoặc DNS/proxy |
+| `STATE_DB_ERROR` | ERR | không mở/đọc được SQLite | quyền file, đĩa đầy; log `persist failed` |
+| `LOOP_OVERRUN` | WRN | `loop.dur` > `interval` | §5; tăng `max_workers`, giảm số query, tăng `every` cho rule nặng |
+| `ENGINE_PAUSED` | WRN | `paused` = true | `alm engine resume` |
+| `CONFIG_RELOAD_FAILED` | WRN | `cfg_error` khác rỗng, hoặc config trên đĩa không nạp được | sửa file; engine đang chạy config cũ (`alm config check`) |
+| `DS_GROUP_DOWN` | ERR | group không có endpoint nào dùng được (không leader) | kiểm Prometheus, mạng; [09](09-nguon-du-lieu.md) |
+| `DS_GROUP_DEGRADED` | WRN | group có endpoint down (không tính endpoint đang bảo trì) | xử lý replica hỏng |
+| `DS_MAINTENANCE` | INF | có endpoint đang bảo trì | nhớ gỡ khi xong (hết hạn tự quay lại) |
+| `RULE_QUERY_FAILING` | WRN | `rule_errors[rule]` đạt ngưỡng số loop liên tiếp: Prometheus từ chối query | sửa PromQL (`rule_error` trong `events`), `alm rule lint` |
+| `TG_QUEUE_BACKLOG` | WRN | `notifier.queued` > 50 % `queue_max_size` | Telegram chậm/bị 429; tăng `per_chat_rate` chỉ khi Telegram cho phép |
+| `TG_SEND_FAILING` | ERR / WRN | ERR: ≥ 5 lần gửi lỗi và số lỗi ≥ số đã gửi, có `last_error`; WRN: ≥ 10 lần 429 | xem `last_error`: token, chat, mạng/proxy; giảm `per_chat_rate` |
+| `ALERTS_NODATA` | INF | có alert ở trạng thái No data | kiểm exporter; `alm alert list --nodata`; dọn entry mồ côi bằng `alm state prune` |
+| `TARGETS_DOWN` | INF | có scrape target down (theo cache/live target) | `alm target list --down` |
+| `TARGET_JOB_UNWATCHED` | WRN | có job scrape không có rule cha | `alm target coverage` |
+
+Hai mã bổ sung: `DS_DATA_MISSING` (leader của group không đạt đủ canary: không replica nào có đủ metric, dùng replica tốt nhất) và `RULE_SERIES_CAPPED` (query vượt `max_series`: series thừa bị bỏ qua; xem `meta.status.rule_capped`).
+
+## 2. Quy trình thường ngày
+
+| Việc | Cách | Ghi chú |
+|---|---|---|
+| sửa rule / notify / main | sửa file hoặc web; engine hot reload trong ≤ 1 tick | lỗi: giữ config cũ, event `config_error`; xem [04](04-cau-hinh.md) cột "Nóng" |
+| sửa `datasource_policy`, `telegram_workers`, `logging`, `database` | sửa file rồi **restart** engine | không hot reload |
+| ngừng gửi tạm thời | control `pause` (vẫn đánh giá; tin bị nuốt, alert bị nuốt không gửi lại — [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine)) | hoặc silence có giới hạn |
+| bảo trì một Prometheus | `maintenance_until` / control `endpoint_maintenance` | [09](09-nguon-du-lieu.md) |
+| thử nghiệm không gửi Telegram | `msg.send_msg: false` | |
+| xoá rule | xoá khỏi file | entry và baseline của rule bị xoá **im lặng**, không Resolved |
+| đổi `id` rule | = xoá rule cũ + thêm rule mới | alert đang mở biến mất không Resolved; rule mới là "lần đầu" (baseline) |
+| đổi tên group | = xoá group cũ + thêm group mới | tương tự |
+
+Chẩn đoán bằng SQL (read-only):
+
+```bash
+# 20 quyết định gần nhất
+sqlite3 -readonly db/vng.sqlite "select datetime(ts,'unixepoch','localtime') t, kind, rule_id, grp, severity, message from events order by id desc limit 20;"
+# alert đang mở / đang đếm
+sqlite3 -readonly db/vng.sqlite "select rule_id, grp, state, band, sev, value, quiet, announced, datetime(since,'unixepoch','localtime') since, labels from series where state != 'closed' order by since;"
+# endpoint
+sqlite3 -readonly db/vng.sqlite "select grp, ep, state, fails, round(ewma_ms) ms, canary_ok||'/'||canary_total canary from endpoint_state order by grp, ep;"
+# lịch sử đổi leader
+sqlite3 -readonly db/vng.sqlite "select datetime(ts,'unixepoch','localtime'), grp, from_ep, to_ep, reason from endpoint_events order by id desc limit 20;"
+```
+
+## 3. Bảng sự cố thường gặp
+
+| Triệu chứng | Nguyên nhân thường gặp | Cách kiểm | Cách xử lý |
+|---|---|---|---|
+| Không có tin nào cả, mới chạy lần đầu | baseline: series đã xấu sẵn được ghi im lặng | `series.quiet = 1` | đúng thiết kế; tắt `startup.silence_existing` nếu muốn báo hết |
+| Alert tới Prometheus có nhưng không tin | silence khớp / pause / `announced = 0` | event `silenced`, `meta.status.paused`, bảng `silences` | gỡ silence; sau khi hết silence chỉ `band_up` mới báo ([07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine)) |
+| Không có tin, `series` thấy `pending` mãi | chưa đủ N mẫu liên tiếp (mẫu OK chen vào reset); `for`/`every` lớn | cột `pend_n` so N | giảm `for`, hoặc xem query có nhấp nháy |
+| Alert chậm hơn `for` | N tính theo mẫu: gửi sau `(N − 1) × every` kể từ mẫu xấu đầu; `every` < `interval` thì còn chậm hơn | | [05 §6](05-viet-rule.md#6-thời-gian-for-every-repeat) |
+| Có `Resolved` mà không có alert trước | chưa xảy ra bình thường; có thể Resolved của entry cũ sau restore DB | `events` | |
+| Không có `Resolved` | alert bị silence/pause/quiet (chưa announced); hoặc flapping đang mute (Resolved hoãn); hoặc `nodata` hết `expire` (đóng im lặng) | `series.announced`, `flap_until`, event `nodata_closed` | |
+| Nhiều tin "No data" cùng lúc | exporter chết hàng loạt / Prometheus replica sai (cephadm) | `endpoint_state.canary_ok`, `ds_*` event | thêm canary; rule cha `depends_on` cho node chết |
+| Tin "No data" ngay sau khi đổi leader | grace quá ngắn hoặc leader mới thiếu data | `endpoint_events`, `failover_grace_loops` | tăng grace; thêm canary |
+| Alert mồ côi sau khi đổi leader | label khác nhau giữa replica không nằm trong `drop_labels` | `series.labels` có `prometheus_replica`... | thêm label vào `drop_labels` của rule |
+| Một series gộp mất series khác | `drop_labels` mặc định bỏ `instance`/`job`; hai series chỉ khác `instance` gộp lại | `series.labels` | query nên `by (hostname)`; xem [05 §11](05-viet-rule.md#11-drop_labels-rename_labels-max_series) |
+| Rule `states` không báo `down` dù có node chết | series bị gộp và chọn giá trị lớn nhất (`1`) | như trên | bug đã biết, §7 mục 3 |
+| `rule_error: query rejected` | PromQL sai/Prometheus từ chối | `meta.status.rule_errors`, event `rule_error` | sửa query |
+| Tin trùng | hai engine cho cùng project/cùng chat; hoặc cả rule cha lẫn con báo | process list | một engine/project; `depends_on` |
+| `telegram 400: chat not found` | `chat_id` sai / bot chưa vào nhóm | log | [10 §3](10-notify.md#3-telegram-cụ-thể) |
+| `400: message thread not found` | `topic_id` sai | log | lấy lại từ link topic |
+| `429` nhiều | vượt giới hạn Telegram | `notifier.rate_limited` | giữ `per_chat_rate` ≤ 20; bớt rule ồn; digest |
+| Tin mất (`dropped` tăng) | queue đầy hoặc hết `queue_max_age_seconds` | `notifier.dropped`, `last_error` | tìm nguyên nhân Telegram chậm; chỉnh ngưỡng |
+| Healthcheck không tới | lịch theo giờ máy chủ; `notify` rỗng; engine tắt đúng phút | `healthcheck.*`, khoá `hc:` trong `meta` | |
+| `config reload failed` | lỗi cú pháp/lint | log + `meta.status.cfg_error` | sửa; cảnh báo lint không chặn, lỗi mới chặn |
+| DB không mở được / `schema newer` | chạy bản cũ trên DB của bản mới | log | dùng đúng phiên bản; khôi phục bản sao lưu |
+| Loop chạy chậm (`lag` tăng) | quá nhiều query/series, Prometheus chậm | `loops` | §5 |
+
+## 4. Nâng cấp
+
+1. Đọc ghi chú phát hành; sao lưu `config/` và DB ([12 §5](12-log-va-luu-tru.md#5-sao-lưu-và-khôi-phục)).
+2. Dừng engine (SIGTERM: engine flush state và chờ queue gửi xong tối đa 10 s).
+3. Thay mã nguồn. DB có `PRAGMA user_version`; bản mới sẽ chấp nhận DB cũ hơn, bản cũ **từ chối** DB mới hơn.
+4. Chạy kiểm tra cấu hình ([02 §3](02-cai-dat-va-chay.md#3-kiểm-tra-cấu-hình-trước-khi-chạy)), rồi khởi động.
+5. Sau khởi động: state được nạp lại từ DB; `baseline` còn nguyên nên series xấu mới vẫn báo; entry `pending` tiếp tục đếm.
+6. Đổi kiểu schema chưa có công cụ migrate (schema hiện tại là phiên bản 1).
+
+Nâng cấp hiện làm thủ công (chưa có gói `.deb`: [15](15-goi-deb.md)): `alm db backup` + sao chép `config/` trước, dừng dịch vụ, thay mã, `alm config check`, khởi động lại; giữ nguyên `config/` và `db/`.
+
+Chuyển từ engine cũ (`run.py`): `alm config migrate --from <thư mục project cũ> --to <thư mục mới>` chuyển config (rule cũ dạng `compare`/`values` phải viết lại); state cũ **không** được chuyển,
+engine mới dựng lại state và dùng baseline để không báo lại sự cố đang có. Quy trình cutover, danh sách không chuyển được và rollback: [18](18-migrate-tu-ban-cu.md).
+
+## 5. Năng lực
+
+Số đo thật từ `bench/run_bench.py` (engine thật, Prometheus/Telegram giả; điều kiện đầy đủ và cách đọc ở [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
+**Chỉ là chỉ báo**: chỉ 3-4 loop ổn định ở quy mô lớn, máy lab dùng chung và ồn; không ngoại suy ra ngoài các cấu hình dưới đây.
+
+| Đại lượng | Mac (Py 3.12, load 4-6) | Lab OPENSTACK-NODE-001 (Py 3.10, load ~7, nice + CPUQuota 8 core) |
+|---|---|---|
+| 10 group × 3 replica, 60 rule, ~50k series, `interval` 10 s: loop | p50 0,52 s / p95 0,76 s | trung bình 1,92 s / p95 2,07 s |
+| cùng cấu hình: các pha mỗi loop | fetch 0,37 s, evaluate 0,15 s, persist 0,003 s | fetch 1,45 s, evaluate 0,40 s, SQLite 0,02 s |
+| cùng cấu hình: CPU engine / RSS | 7 % một core / 44-95 MB | (chưa ghi) / 95 MB; 56 tin, 0 lỗi |
+| 20 group × 3, 200 rule, ~199k series: loop | `interval` 15 s: p50 2,23 s / p95 3,56 s (3 loop ổn định) | `interval` 30 s: trung bình 9,9 s / p95 11,5 s (4 loop ổn định) |
+| cùng cấu hình: các pha / query | (chưa tách) | 2 960 query/loop, ~158k series/loop (tối đa 187k); fetch 8,3 s, evaluate 1,3 s, SQLite 0,03 s |
+| cùng cấu hình: CPU / RSS | (chưa ghi) / tới 259 MB (~1,2 KB mỗi series) | 42 % một core / 284 MB; `lag` 0,24 s; GC pause tệ nhất 0,95 s mỗi loop (đo khi chưa `gc.freeze`); DB 2 MB; 0 query lỗi |
+
+Ghi chú: ở 100k series / 100 rule (cấu hình đặt trong bảng cũ) **chưa có số đo riêng**; chỉ có hai quy mô trên. Chưa đo: số request Prometheus/phút, thông lượng tin Telegram thật
+(giới hạn bởi `per_chat_rate`, 20/phút/chat), số series xấu đồng thời tối đa an toàn (RAM entry ≈ 900 B/series đo bằng `tracemalloc`, [12 §4](12-log-va-luu-tru.md#4-kích-thước-đo-bằng-code-không-phải-benchmark-engine)).
+
+Diễn giải: `fetch` (HTTP + parse JSON bằng Python) chiếm phần lớn thời gian loop; `evaluate` chạy một luồng và tăng tuyến tính theo số series; SQLite không đáng kể. Máy lab ồn nên không so tuyệt đối với Mac.
+
+Biết chắc từ code (không cần benchmark):
+
+- Một query được chạy **một lần** cho mỗi (group, query), dù nhiều rule dùng chung; rule chỉ chạy trên group khớp `groups`.
+- Số request nền: mỗi endpoint mỗi `probe_interval` ≈ `2 + số canary` request.
+- Tick chạy tuần tự trong một luồng quyết định; một tick quá `interval` làm tick sau chạy ngay (engine ngủ `max(0.2, interval − đã chạy)`).
+- Giới hạn: `max_series` (200 000 mỗi query), pool `max_workers` (16).
+- Chưa có chia shard nhiều process theo group trong repo.
+
+Khi tick chậm: giảm số query (gom rule dùng chung query), tăng `every` cho rule nặng/ít cần nhanh, thu hẹp `groups`, tăng
+`max_workers` nếu Prometheus chịu được, kiểm replica chậm ([09 §6](09-nguon-du-lieu.md#6-bảng-policy)).
+
+## 6. Bảo mật
+
+- `notify.yml` chứa bot token: quyền `0600`, chủ là user chạy dịch vụ; không đưa vào git công khai; token không xuất hiện trong log/API/tin.
+- Kênh Telegram đi ra internet (hoặc proxy): cấp quyền mạng tối thiểu.
+- Web: mặc định bind `127.0.0.1`; đặt sau reverse proxy HTTPS khi mở ra ngoài ([11](11-giao-dien-web.md)).
+- SQLite: user chạy dịch vụ mới được ghi; CLI/web chỉ cần quyền đọc (và ghi `control`/`silences`/`users`).
+
+## 7. Hạn chế đã biết của code hiện tại
+
+Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết tài liệu. Chưa sửa; tài liệu mô tả đúng hành vi thật.
+
+| # | Vị trí | Mô tả | Cách tái hiện |
+|---|---|---|---|
+| 1 | `alm/statemachine.py:194` (`is_worse`), gọi ở `:345` | `is_worse` xếp hạng band theo `rule.levels` của rule, **không** theo `levels` của override. Với series dùng override có ngưỡng khác, leo thang giữa các band của override có thể bị coi là giảm (im lặng nếu `up_only`) | rule levels `{75: warning, 90: critical}` + override `{90: warning, 97: critical}`: `simulate([91,91,98,98,98])` không có tin Critical ở 98 |
+| 2 | `alm/engine.py:486-492` | các series gộp thành một khoá sau `drop_labels` được giữ theo "giá trị lớn nhất" cho mọi rule `states` (`is_ge = True`), nên `1` (up) che `0` (down) | rule `states {0: down, 1: up}, bad {0: critical}` + `drop_labels [job, instance]`, query trả `{instance:a}=0` và `{instance:b}=1` ⇒ không có entry, không tin |
+| 3 | `alm/config.py` (`RULE_KEYS`) / `alm/engine.py` | `rename_labels` được đọc, lưu, ghi lại nhưng engine/notify không bao giờ dùng | khai `rename_labels: {a: b}`; tin vẫn hiện label `a` |
+| 4 | `alm/engine.py` (gọi `fetch_all`) | `max_series` theo rule được parse nhưng engine chỉ dùng `datasource_policy.max_series` chung (trần là của cả tick, không theo rule) | đặt `max_series: 10` ở rule: không có tác dụng |
+| 5 | `alm/config.py:59` vs `alm/notify.py:36-57` | lint coi `title`, `severity`, `duration`, `flaps`, `band`, `endpoint` là placeholder hợp lệ nhưng `render_template` trả chuỗi rỗng cho chúng | `message: "{{ severity }}|{{ title }}"` ⇒ tin chỉ có `Message: \|` (hai giá trị rỗng) |
+| 6 | `alm/notify.py:183` | tiêu đề `Improving` đọc `vars["when"]` không bao giờ được `statemachine` đặt, nên luôn dùng `≥` và mũi tên ⬇️, kể cả rule `when: '<'` | rule `when: '<'`, band_change `improving` |
+| 7 | `alm/runtime.py:63-73`, `alm/datasource.py:524` | `DatasourceManager(group_policy=...)` hỗ trợ override policy theo group nhưng `build_engine` không truyền và `main.yml` không có khoá tương ứng | không cấu hình được |
+| 8 | `alm/runtime.py:39` vs `alm/config.py:1197` | nhánh `rotate: daily` của logging không đến được vì validate chỉ nhận `size`/`none` | |
+| 9 | `alm/channels/telegram.py:60` vs `alm/config.py:1005` | `TelegramChannel.validate` cho phép `chat_id: @channelname`; lớp config chỉ nhận số | `chat_id: "@news"` bị lint từ chối |
+| 10 | `alm/statemachine.py:507` | dòng "No data" của `simulate` hiện `last 80.0%`, tin thật hiện `last value 80 %` (chỉ khác hiển thị trong mô phỏng) | |
+| 11 | `alm/engine.py` (PLAN) | override theo rule cho `flapping.window_seconds` (PLAN lượt 4) chưa có; `flapping` chỉ ở `main.yml` | |
+| 12 | `alm/engine.py:64,264` | `_skey_cache` cache cho **mọi** series được đánh giá; chỉ cắt khi > 3 000 000 mục; chưa đo riêng RAM của cache | RSS tổng đã đo ở bench: 259-284 MB với ~199k series ([19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)) |
+| 13 | thiết kế | alert bị silence/pause nuốt không được gửi lại khi hết silence nếu band không đổi (có chủ đích trong code, nhưng có thể gây bất ngờ) | [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine) |
+| 14 | `alm/engine.py:482` | `N` tính theo `every` của rule, trong khi thực tế đánh giá mỗi `interval`: rule `every: 10s` với `interval: 30` tính `N` theo 10 s nhưng mẫu đến mỗi 30 s ⇒ báo chậm gấp ba (lint chỉ cảnh báo) | |

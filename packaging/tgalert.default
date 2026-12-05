@@ -1,0 +1,6 @@
+# /etc/default/tgalert - settings of the tgalert services (restart them after editing:  tgalert restart)
+
+# Address of the web console. Keep 127.0.0.1 and put Nginx with HTTPS in front,
+# or use 0.0.0.0 to reach it directly (then set a login in the console: Projects -> Console).
+WEB_HOST=127.0.0.1
+WEB_PORT=8080

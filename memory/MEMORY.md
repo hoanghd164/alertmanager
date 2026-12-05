@@ -1,0 +1,79 @@
+# MEMORY — Alertmanager (Prometheus → Telegram)
+
+## 1. Dự án là gì
+- Engine cảnh báo tự viết, **thay cho Prometheus Alertmanager**: tự poll Prometheus `/api/v1/query` (instant query) theo rule YAML, giữ state từng series, gửi Telegram. Không dùng rule file / Alertmanager của Prometheus.
+- Đường dẫn: `~/Library/CloudStorage/Dropbox/infra/alertmanager` (Mac, KHÔNG phải git repo local; `git.sh` push lên GitHub `hoanghd164/PrometheusAlertManager`).
+- Phiên bản: `VERSION` = 1.0.0. Gói `.deb` tên `tgalert` (Ubuntu 22.04, đã test cài/nâng cấp/gỡ trên VPS thật 2026-10-07).
+
+## 2. File chính
+| File | Vai trò |
+|---|---|
+| `run.py` (~2400 dòng) | Engine. Không tham số = **supervisor** (1 process con/ project enabled, restart backoff 5→60s, heartbeat `db/supervisor.json`). `--project X` = 1 engine |
+| `rulefmt.py` | Rule format **v2** (`when/levels/unit`, `states/bad`, `overrides`, `notify`, `repeat`) → đổi sang format cũ nội bộ; `lint()`; `endpoint_specs()`; `parse_duration()` |
+| `web.py` | Flask console + JSON API (Alpine.js vendored, `web/`), song ngữ EN/VI |
+| `store.py` | Events (jsonl, trim ~10k) + loop heartbeat, backend file hoặc MongoDB |
+| `projects.py` | Registry `config/projects.yml` (default, enabled, web console options, auth) |
+| `demo/mock_prometheus.py`, `demo/test_rules.py` (65 case), `demo/testlab_runner.py`, `demo/run_demo.sh` | Test không cần Prometheus |
+| `deploy.sh` | Cài/cập nhật trên server (systemd, chạy root, Werkzeug dev server) |
+| `packaging/` + `build-deb.sh` | Gói .deb: /opt/tgalert, user `tgalert`, CLI bash `packaging/tgalert` |
+| `docs/01..16` | Tài liệu quản trị tiếng Việt; `docs/16-flow-compare.md` = flow mermaid theo compare |
+
+Project: `config/vng` (prod), `config/demo` (sân chơi, include ../vng/*.yml), `config/test` (cố định cho test).
+State: `db/db.<project>.json` (file) hoặc Mongo; health `db/health.<p>.json`; events `db/events.<p>.jsonl`; log `log/`.
+
+## 3. Môi trường
+- Mac: venv `~/.venvs/alertmanager-demo` (Python 3.12). Test: `~/.venvs/alertmanager-demo/bin/python demo/test_rules.py` → 65 passed (2026-12-05).
+- Người dùng từng chạy demo bằng root → `db/`, `log/`, `__pycache__` thuộc root trên Mac (có thể lỗi quyền ghi).
+- Prod `config/vng/main.yml`: `active_per_group: 1`, `timeout_seconds: 5`, `max_workers: 16`, `telegram_workers: 8`, proxy Telegram 10.10.16.199:3128.
+
+## 4. Quy mô hạ tầng thật (người dùng cho biết 2026-12-05)
+- **10 cluster Ceph**, mỗi cluster ~**40 node**; mỗi node có node_exporter + ceph exporter.
+- Mỗi cluster **3 Prometheus chạy song song** (replica, cùng metric) → 1 datasource group / cluster, 3 endpoint.
+- Ngoài Ceph còn OpenStack, Swift, K8s… (người dùng nói tới ~20 cluster các loại).
+- Ước lượng để benchmark: 10–20 group × 3 endpoint, ~60–200 rule, 50k–200k series/loop.
+
+## 5. Quyết định đã chốt
+| Ngày | Quyết định |
+|---|---|
+| 2026-10-06 | `notify_band_change: up_only` mặc định (hạ band im lặng) |
+| 2026-10-07 | State tồn tại qua restart; Resolved chỉ gửi khi alert đã được announce (pairing rule) |
+| 2026-12-05 | Ưu tiên: **ổn định + performance trước**, rồi mới web mới + tính năng |
+| 2026-12-05 | Đổi storage sang **SQLite** (thay file JSON; người dùng muốn bỏ vấn đề Mongo URI) |
+| 2026-12-05 | `!=` giá trị lạ (không có trong warn/info) **giữ hành vi OK**; chỉ thêm WARNING ở lint để người vận hành tự lường |
+| 2026-12-05 | Mục B (lỗi trung bình/thấp engine) được phép sửa; C (web/bảo mật) và D (đóng gói) ghi lại, làm sau cùng với web mới |
+| 2026-12-05 | Web mới: menu ngang trên + panel phải ẩn/hiện (docs, chi tiết…), đổi theme; login, user mặc định admin/admin, user thêm bằng CLI riêng kiểu `dbk` (dailybackup `new/dailybackup_ver1/cli.py`) |
+| 2026-12-05 | Mô hình gửi tin mở rộng được (channel/receiver/group, plugin theo type) — hiện chỉ Telegram |
+
+## 6. Trạng thái hiện tại (2026-12-05, đang làm lượt đầu "100%")
+Người dùng bảo "bắt đầu" (2026-12-05). Quy trình: Sonnet (code+test) → Opus verify → Codex review → lặp. Xem PLAN.md Lượt 7.
+**Kiến trúc mới `alm/`** (spec: ARCH.md, API.md). Legacy (`run.py web.py store.py rulefmt.py projects.py`) giữ nguyên, sẽ loại khỏi gói release khi chuyển xong. Snapshot trước khi viết lại: `.snapshots/pre-rewrite-20261205.tgz`.
+Đã xong + test pass (183 test, `~/.venvs/alertmanager-demo/bin/python -m unittest discover -s tests`):
+- `alm/util.py events.py statemachine.py (32 test) db.py engine.py (20 test) runtime.py`
+- `alm/config.py projects.py` (58 test) · `alm/datasource.py` (31 test; bầu leader health+latency+canary) · `alm/notify.py channels/` (42 test; fake Telegram)
+Đang chạy (agent nền): SERVICE+CLI (`alm/service.py auth.py paths.py cli.py supervisor.py`), WEB (`alm/web/`), BENCH (`bench/`).
+Còn lại: chạy benchmark trên server lab, tối ưu theo kết quả, docs tiếng Việt + README, đóng gói .deb (alm, wheels py3.8–3.12), deploy.sh/systemd, loại legacy khỏi release, Opus verify, Codex review lặp.
+Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có image Prometheus → dùng fake Prometheus của bench.
+
+## 7. Bẫy đã biết
+- Một series = một entry (id = hash title+query+labels sau `remove_label`, KHÔNG chứa value/endpoint). Bỏ nhầm label phân biệt → nhiều series đè nhau.
+- Query kết thúc bằng filter (`> 90`) → series biến mất khi OK → đường "absent" (Resolved kèm Note). Lint đã cảnh báo.
+- Format v2 chỉ có **1 notify/rule**; format cũ có nhiều mục `alerts` (`compare: true` gửi tất cả, không chọn theo giá trị).
+- Alpine tự gọi method `init()` — không thêm `x-init="init()"`.
+- Thư mục `Docs/` vs `docs/` phân biệt hoa thường trên Linux.
+
+## 8. Nhật ký
+- 2026-10-06/07: engine v2, web, projects, supervisor, anti-spam, deb (xem memory Claude `project_alertmanager.md` để biết chi tiết lịch sử).
+- 2026-12-05: Đọc + giải thích logic compare (docs/16). Review toàn bộ code (engine tự đọc; web/packaging qua subagent, đã xác minh C1/C2/C4). Tạo `CLAUDE.md` + `memory/`. Lên phương án 7 giai đoạn (PLAN.md). Người dùng chốt: SQLite, ổn định/performance trước, giữ `!=` + lint warning, web layout mới, notify model, CLI kiểu dbk.
+- 2026-12-05 (tiếp): chốt thêm — chỉ phát triển v2 (người dùng viết lại rule), bỏ Mongo, No data + `depends_on` rule cha + `match_on`, verify "liên tục xấu", baseline lưu DB theo rule, `nodata_expire` đóng im lặng (thời gian chỉnh được), hysteresis (mặc định 0), benchmark tối ưu tới giới hạn rồi dừng báo số. Chưa code.
+- 2026-12-05: thiết kế CLI (tên chốt `alm`) (memory/CLI_DESIGN.md: status/-s, health detail, watch/-w, rule list/show/find/test/simulate, sim scenario, alert, ds, notify, silence, state, engine, user, db), chờ người dùng duyệt. Chưa code.
+- 2026-12-05: chốt tên CLI `alm`; chọn endpoint kiểu leader (health+latency+canary query, sticky, anti-flap, override config); đổi endpoint báo ngay + lịch sử lưu DB vĩnh viễn (PLAN Lượt 6, CLI_DESIGN bổ sung). Chưa code.
+- 2026-12-05: mock-up web v1 (login, đổi mật khẩu, overview, logs, components, index) trong `web-mockup/` + ảnh `web-mockup/shots/` (desktop/dark/tablet/mobile); ghi chú thiết kế `memory/WEB_DESIGN.md`. Chờ người dùng duyệt từng phần; chưa nối engine.
+- 2026-12-05: mock-up web batch 2 — thêm rules/notify/endpoints/silences/alerts/testlab/settings với CRUD bấm được + lint + simulator (xem WEB_DESIGN.md). Hệ thống chặn một lần ghi vì lỡ chép bot token thật vào dữ liệu mẫu → đã thay token giả; rule: không đưa secret thật vào mock-up/docs.
+- 2026-12-05: người dùng chốt: chưa làm .deb; chạy test/benchmark trực tiếp trên 248. 303 test pass trên Mac khi 4 agent (service+CLI, web, bench, docs-A) còn đang chạy.
+- 2026-12-05 (tối): 4 agent xong (service+CLI, web, bench, docs-A). Engine tối ưu theo bench (trust_env=False, skey cache, N tính 1 lần/rule, gc.freeze trong run_engine), sửa 14 điểm lệch docs-A tìm ra (override escalation, states collapse, rename_labels, max_series, placeholders, improving, group_policy, rotate daily, chat_id @channel, every<interval...). Thêm: engine ghi targets_cache + rule_times + rule_capped; service.endpoints fallback leader từ DB. **376 test pass trên Mac (py3.12) VÀ trên server 248 (py3.10)**; `bench/e2e_lab.py` 21/21 trên cả Mac và 248 (supervisor thật + web thật + kill -9 engine). Bench lab 248: 50k series/loop ≈ 2.0 s; 200k series (20 group, 200 rule, interval 30) ≈ 9.9 s/loop, RSS 284 MB.
+- Server 248: ghi mã bằng `rsync` (không `--delete`) vào /opt/alm-test/src chạy được sau khi người dùng nói rõ cho phép; hai lần đầu bị harness từ chối (không rõ lý do).
+- Đang chạy: Opus verify (review/OPUS_REPORT_1.md) + docs-B. Tiếp theo: sửa lỗi Opus → gửi Codex (review/run_codex.sh 1, cần REVIEW_PROMPT.md).
+- 2026-12-05 (khuya): Opus verify xong → sửa hết V1–V16 (+UTF-16, web.log, `alm web` crash found by e2e) → 401 test pass Mac + lab py3.10, e2e 21/21 cả hai. Codex review: vòng 1 VOID (script gửi bị lỗi exclude làm mất alm/projects.py & alm/web/ — đã sửa, thêm kiểm tra file bắt buộc), vòng 2: 1 finding (log in `admin/admin` → sửa), vòng 3 (venv đầy đủ /tmp/alm-venv): **không còn finding**, nhưng phần cần socket (datasource/notify/web live/e2e/supervisor) NOT VERIFIED vì sandbox Codex chặn bind localhost. Muốn review sâu hơn phải cho Codex `-c sandbox_workspace_write.network_access=true` — việc này bị harness chặn khi mình tự làm → CẦN NGƯỜI DÙNG DUYỆT.
+- Bảo mật khi gửi Codex: review/run_codex.sh KHÔNG gửi config/ thật (token Telegram), bỏ lab/IP/tên user, che token/chat id/IP, tự ABORT nếu còn nội dung nhạy cảm, bản sao ở /tmp/alm-review (đường dẫn trung tính), không dùng rm.
+- Việc còn lại: (1) người dùng duyệt network_access cho Codex rồi chạy vòng sâu; (2) đóng gói .deb khi người dùng bảo; (3) dọn thư mục tạm: /tmp/alm-review, /tmp/alm-venv, ~/alm-review-dry, lab /opt/alm-test.
+- 2026-12-05 (cuối): Codex vòng 4 (socket bật, user duyệt network_access): 0 finding, e2e 21/21. Vòng 5 (danh sách tấn công): 0 finding. Mình tự kiểm tải: web với 30k alert → tìm ra API chậm → cache snapshot SQLite theo fingerprint + single-flight + alerts() phân trang trên dòng thô (2000 req: 121 s → 37 s, RAM 265 → 142 MB); kiểm tra kill giữa flush và persist → có test. Vòng 6: 1 finding MINOR (throttle O(n²), trần không cứng) → viết lại Throttle (trần 50k/kind, sweep định kỳ). Vòng 7: 0 finding. **405 test pass (Mac py3.12 + lab py3.10), e2e 21/21 cả hai. DỰ ÁN XONG phần phạm vi đã chốt; chưa .deb.**

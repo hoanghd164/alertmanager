@@ -1,0 +1,29 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Silences · Alertmanager</title><link rel="stylesheet" href="assets/theme.css"><script src="assets/app.js"></script><script src="assets/crud.js"></script></head>
+<body data-page="silences" data-title="Silences" data-sub="Mute matching alerts for a while · they are still tracked, just not sent"
+ data-docs="<div class='sec-title'>Silences</div><p>A silence matches by <b>rule</b> (regex) and <b>labels</b> (regex). Matching alerts keep their state but send nothing, and no Resolved is sent for alerts that were never announced.</p><div class='code'>alm silence add --rule disk-used --match hostname=ceph-hcm05-.* --for 4h --reason 'disk swap'\nalm silence list</div>">
+<main id="content" class="content">
+  <div class="page-actions"><div class="chips" id="chips"></div><span class="grow"></span><button class="btn primary" id="add"><i data-i="mute"></i> New silence</button></div>
+  <div class="card"><div class="card-head"><h3>Silences</h3><span class="badge b-gray" id="cnt"></span></div><div class="tablewrap" id="tbl"></div></div>
+</main>
+<script>
+let F = 'active';
+const exp = s => s.until < '2026-12-05 14:32'; const rows = () => DB.silences.filter(s => F === 'all' || (F === 'active') === !exp(s));
+const chips = () => [['active', 'Active'], ['expired', 'Expired'], ['all', 'All']].map(c => `<button class="chip ${F === c[0] ? 'on' : ''}" data-f="${c[0]}">${c[1]}</button>`).join('');
+function table() { const r = rows(); document.getElementById('cnt').textContent = r.length;
+  if (!r.length) return '<div class="empty"><div class="big">🔔</div>No silences here.</div>';
+  return `<table class="t"><thead><tr><th>Id</th><th>Rule</th><th>Labels</th><th>Until</th><th>Reason</th><th class="num">Muted</th><th>By</th><th class="act">Actions</th></tr></thead><tbody>${r.map(s => `<tr data-id="${s.id}"><td data-label="Id" class="mono">${s.id}</td><td data-label="Rule" class="mono">${esc(s.rule)}</td><td data-label="Labels" class="mono">${esc(s.match) || '—'}</td><td data-label="Until">${exp(s) ? '<span class="badge b-gray">expired</span>' : s.until}</td><td data-label="Reason">${esc(s.reason)}</td><td data-label="Muted" class="num">${s.hits}</td><td data-label="By">${s.by}</td><td data-label="Actions" class="act">${rowMenu([['Expire now', 'exp', '', 'clock'], ['Edit', 'edit', '', 'rule'], ['Delete', 'del', 'del', 'x']])}</td></tr>`).join('')}</tbody></table>`; }
+const rr = () => { document.getElementById('chips').innerHTML = chips(); reload('#tbl', table, 300); };
+function form(s) { const ed = !!s; formModal({ title: ed ? 'Edit silence ' + s.id : 'New silence', values: ed ? s : { rule: '.*', match: '', until: '2026-12-05 18:00', reason: '' },
+  banner: 'Preview: <b id="pv">…</b>', live: (m, v) => { const n = v.rule === 'disk-used' ? 14 : v.rule === '.*' || !v.rule ? (v.match ? 58 : 7) : 3; const el = m.querySelector('#pv'); if (el) el.textContent = 'matches ' + n + ' series right now'; },
+  fields: [{ k: 'rule', label: 'Rule (regex)', mono: true, req: true, hint: '<span class="mono">.*</span> = every rule' }, { k: 'match', label: 'Labels (label=regex, comma separated)', mono: true, span: 2, ph: 'hostname=ceph-hcm05-.*, group_name=CEPH-HCM05', validate: v => v && v.split(',').some(p => !/^\s*\w+=.+$/.test(p)) ? 'use label=regex' : '' },
+    { k: 'until', label: 'Until', mono: true, req: true, ph: 'YYYY-MM-DD HH:MM', validate: v => !/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(v || '') ? 'YYYY-MM-DD HH:MM' : '' },
+    { k: 'reason', label: 'Reason', span: 4, req: true, hint: 'Shown in the log and to whoever sees the muted alert.' }],
+  onSave: v => { if (ed) Object.assign(s, v); else DB.silences.unshift({ id: 's-' + (103 + DB.silences.length), by: 'admin', hits: 0, rule: v.rule, match: v.match, until: v.until, reason: v.reason }); save(); closeAll(); rr(); toast('Silence saved'); } }); }
+function pageInit() { document.getElementById('chips').innerHTML = chips(); document.getElementById('tbl').innerHTML = table(); hydrate();
+  document.getElementById('chips').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { F = b.dataset.f; rr(); } }; document.getElementById('add').onclick = () => form(null);
+  document.getElementById('tbl').onclick = e => { const tr = e.target.closest('tr[data-id]'); if (!tr) return; const s = DB.silences.find(x => x.id === tr.dataset.id), a = e.target.closest('[data-act]'), act = a ? a.dataset.act : 'edit';
+    if (act === 'edit') return form(s); if (act === 'exp') { s.until = '2026-12-05 14:00'; save(); rr(); return toast('Silence expired · alerts resume'); }
+    confirmDelete('Delete silence ' + s.id + '?', 'Muted alerts resume sending on the next loop.', () => { DB.silences.splice(DB.silences.indexOf(s), 1); save(); rr(); toast('Silence deleted'); }); }; }
+window.demos = { add: () => form(null) };
+</script></body></html>

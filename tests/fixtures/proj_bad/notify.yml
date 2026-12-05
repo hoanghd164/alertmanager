@@ -1,0 +1,5 @@
+channels: {tg: {type: telegram, bot_token: x}}
+receivers:
+  r1: {channel: missing, chat_id: abc}
+  r2: {channel: tg, chat_id: 1, topic_id: -100123}
+groups: {g1: [g2], g2: [g1]}

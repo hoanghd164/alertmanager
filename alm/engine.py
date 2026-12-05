@@ -1,0 +1,733 @@
+"""The evaluation loop. Single decision thread; HTTP fetch/probe/send run in worker threads inside the datasource/notify modules.
+
+tick(): control queue -> hot reload -> probe -> due rules -> fetch (leader of each group) -> state machine per series -> events
+-> silences/pause -> notifier -> persist (one transaction) -> loop stats.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import math
+import re
+import signal
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import config as cfgmod
+from .db import Db
+from .events import Event
+from .statemachine import Ctx, Entry, Settings, step, classify, kind_of, _n_loops, SEV_ORDER as SEV_RANK
+from .util import Clock, fmt_duration, fmt_ts, parse_duration, skey as make_skey
+
+LOG = logging.getLogger("alm.engine")
+
+REARM = ("alert", "flapping", "flap_muted")        # events that open an episode
+SENDABLE_SILENCEABLE = ("alert", "band_up", "band_down", "improving", "nodata", "reminder", "flapping", "flap_muted")
+
+
+def _rank_state(entry):
+    return 2 if entry.state == "firing" else (1 if entry.state == "pending" else 0)
+
+
+class Engine(object):
+    def __init__(self, project_dir, db, clock=None, ds=None, notifier=None, project=None, ds_factory=None, notifier_factory=None):
+        self.dir = project_dir
+        self.db = db
+        self.clock = clock or Clock()
+        self.project = project or cfgmod.load_project(project_dir)
+        self.ds_factory, self.notifier_factory = ds_factory, notifier_factory
+        self.ds = ds
+        self.notifier = notifier
+        self.sig = cfgmod.signature(project_dir)
+        self.entries: Dict[Tuple[str, str], Dict[str, Entry]] = defaultdict(dict)     # (rule, grp) -> skey -> Entry
+        self.dirty: Dict[Tuple[str, str, str], Entry] = {}
+        self.deleted: set = set()
+        self.baselines = set()
+        self.next_due: Dict[str, float] = {}
+        self.paused = False
+        self.stopping = False
+        self.loop_n = 0
+        self._last_t0 = 0.0
+        self.value_refresh_s = 300.0
+        self.started = self.clock.now()
+        self._force_probe = False
+        self._probe_thread = None
+        self.async_probe = type(self.clock) is Clock
+        self.rule_errors: Dict[str, int] = {}
+        self.rule_capped: Dict[Tuple[str, str], float] = {}
+        self.rule_times: Dict[str, float] = {}
+        self._targets_at = 0.0
+        self._targets_thread = None
+        self.cfg_error: Optional[str] = None
+        self._skey_cache: Dict[tuple, str] = {}
+        self._sil_cache: List[tuple] = []
+        self._sil_loaded = 0.0
+        self._pending_events: List[tuple] = []
+        self.last_stats: Dict[str, Any] = {}
+        self._apply_project(self.project, first=True)
+
+    # ------------------------------------------------------------------ setup / reload
+    def _apply_project(self, project, first=False):
+        s = project.settings
+        d = s
+        fl = d.get("flapping") or {}
+        self.sm_settings = Settings(int(fl.get("window_seconds", 600)), int(fl.get("max_reopens", 3)), int(fl.get("mute_seconds", 1800)),
+                                    str(d.get("notify_band_change", "up_only")))
+        self.interval = max(1, int(parse_duration(d.get("interval", 30), 30)))
+        self.silence_existing = bool((d.get("startup") or {}).get("silence_existing", True))
+        self.rules = [r for r in project.rules if r.enable]
+        self.rules_by_id = {r.id: r for r in project.rules}
+        self.order = self._topo(self.rules)
+        self._rx = {r.id: re.compile(r.groups or ".*") for r in self.rules}
+        self.drop = {r.id: set(r.drop_labels or []) | {"__name__"} for r in self.rules}
+        if self.ds_factory:
+            if self.ds is None:
+                self.ds = self.ds_factory(project, self.db, self.clock)
+            else:
+                self.ds.update_groups(project.datasources, project.canary)
+        elif self.ds is not None and hasattr(self.ds, "update_groups"):
+            self.ds.update_groups(project.datasources, project.canary)
+        if self.notifier_factory:
+            if self.notifier is None:
+                self.notifier = self.notifier_factory(project, self.db, self.clock)
+            elif hasattr(self.notifier, "update_config"):
+                self.notifier.update_config(project.notify, project.settings)
+        if first:
+            self.baselines = self.db.baselines()
+            for (rid, grp, sk), e in self.db.load_series().items():
+                self.entries[(rid, grp)][sk] = e
+        self.db.prune_baseline([r.id for r in project.rules])
+        self._prune_stale()
+        for r in self.rules:
+            self.next_due.setdefault(r.id, 0.0)
+        for rid in list(self.next_due):
+            if rid not in self.rules_by_id:
+                del self.next_due[rid]
+
+    def _topo(self, rules):
+        by = {r.id: r for r in rules}
+        out, seen = [], set()
+
+        def visit(r, stack=()):
+            if r.id in seen or r.id in stack:
+                return
+            for p in (r.depends_on or []):
+                if p in by:
+                    visit(by[p], stack + (r.id,))
+            seen.add(r.id)
+            out.append(r)
+        for r in rules:
+            visit(r)
+        return out
+
+    def _prune_stale(self):
+        """Entries of removed rules or removed datasource groups are dropped (no messages); baselines of removed rules too."""
+        groups = set(self.project.datasources.keys())
+        for (rid, grp), m in list(self.entries.items()):
+            rule = self.rules_by_id.get(rid)
+            rx = self._rx.get(rid)
+            if rule is None or not rule.enable or rx is None or not rx.fullmatch(grp) or grp not in groups:
+                for sk in list(m):
+                    self.deleted.add((rid, grp, sk))
+                    self.dirty.pop((rid, grp, sk), None)
+                del self.entries[(rid, grp)]
+        if self.deleted:
+            self.db.flush_series([], self.deleted)
+            self.deleted = set()
+        self.baselines = {b for b in self.baselines if b[0] in self.rules_by_id}
+
+    def reload_if_changed(self, force=False):
+        sig = cfgmod.signature(self.dir)
+        if sig == self.sig and not force:
+            return False
+        self.sig = sig
+        try:
+            project = cfgmod.load_project(self.dir)
+            errors, warnings = cfgmod.lint(project)
+            if errors:
+                raise cfgmod.ConfigError(errors)
+        except Exception as e:
+            msg = "; ".join(getattr(e, "problems", None) or [str(e)])[:500]
+            if msg != self.cfg_error:
+                LOG.error("config reload failed, keeping the previous config: %s", msg)
+                self._record("config_error", "", "", "", "", "Config reload failed", msg)
+            self.cfg_error = msg
+            return False
+        self.cfg_error = None
+        self.project = project
+        self._skey_cache.clear()
+        self._apply_project(project)
+        self._record("config", "", "", "", "", "Config reloaded", "%d rules" % len(project.rules))
+        LOG.info("config reloaded: %d rules", len(project.rules))
+        return True
+
+    # ------------------------------------------------------------------ control queue
+    def handle_control(self):
+        try:
+            queue = self.db.control_poll()
+        except sqlite3.Error as e:
+            LOG.warning("control queue unreadable this tick (%s)", e)
+            return
+        for c in queue:
+            kind, args = c["kind"], c["args"]
+            try:
+                if kind == "reload":
+                    res = {"reloaded": self.reload_if_changed(force=True), "error": self.cfg_error}
+                elif kind == "pause":
+                    self.paused = True
+                    res = {"paused": True}
+                elif kind == "resume":
+                    self.paused = False
+                    res = {"paused": False}
+                elif kind == "state_prune":
+                    res = self._state_prune(float(args.get("older_s", 86400)), bool(args.get("dry")), args.get("state", "nodata"))
+                elif kind == "state_reset":
+                    res = self._state_reset(args.get("rule"))
+                elif kind == "silence_changed":
+                    self._sil_loaded = 0
+                    res = {"ok": True}
+                elif kind == "probe_now":
+                    self._force_probe = True
+                    res = {"ok": True}
+                elif kind == "endpoint_maintenance":
+                    self.ds.set_maintenance(args["group"], args["endpoint"], args.get("until"))
+                    res = {"ok": True}
+                elif kind == "db_vacuum":
+                    import os as _os
+                    before = _os.path.getsize(self.db.path)
+                    self.db.vacuum()
+                    res = {"before": before, "after": _os.path.getsize(self.db.path)}
+                elif kind == "db_backup":
+                    dest = args.get("path")
+                    self.db.backup(dest)
+                    res = {"path": dest}
+                else:
+                    self.db.control_done(c["id"], {"error": "unknown kind %s" % kind}, "error")
+                    continue
+                self.db.control_done(c["id"], res, "done")
+            except Exception as e:
+                LOG.exception("control %s failed", kind)
+                self.db.control_done(c["id"], {"error": str(e)}, "error")
+        try:
+            self.db.control_trim()
+        except sqlite3.Error as e:
+            LOG.warning("control_trim skipped (%s)", e)
+
+    def _state_prune(self, older_s, dry, state):
+        now = self.clock.now()
+        hit = []
+        for (rid, grp), m in list(self.entries.items()):
+            for sk, e in list(m.items()):
+                since = e.nodata_since if e.state == "nodata" else e.since
+                if (state in (None, "", "any") or e.state == state) and now - (since or now) >= older_s:
+                    hit.append({"rule": rid, "group": grp, "labels": e.labels, "state": e.state, "since": since})
+                    if not dry:
+                        del m[sk]
+                        self.dirty.pop((rid, grp, sk), None)
+                        self.deleted.add((rid, grp, sk))
+        return {"count": len(hit), "dry": dry, "entries": hit[:500]}
+
+    def _state_reset(self, rule):
+        n = 0
+        for (rid, grp), m in list(self.entries.items()):
+            if rule and rid != rule:
+                continue
+            n += len(m)
+            for sk in list(m):
+                self.deleted.add((rid, grp, sk))
+                self.dirty.pop((rid, grp, sk), None)
+            del self.entries[(rid, grp)]
+        self.baselines = {b for b in self.baselines if rule and b[0] != rule} if rule else set()
+        self.db.x("DELETE FROM baseline" + (" WHERE rule_id=?" if rule else ""), (rule,) if rule else ())
+        return {"cleared": n}
+
+    # ------------------------------------------------------------------ silences
+    def _silences(self, now):
+        if now - self._sil_loaded >= 5:
+            self._sil_loaded = now
+            out = []
+            try:
+                rows = self.db.silences(active_only=True, now=now)
+            except sqlite3.Error as e:
+                LOG.warning("silences unreadable (%s); keeping the previous list", e)
+                return self._sil_cache
+            for s in rows:
+                try:
+                    out.append((s["id"], re.compile(s["rule"] or ".*"), {k: re.compile(v) for k, v in (s["match"] or {}).items()}, s["until"]))
+                except re.error:
+                    continue
+            self._sil_cache = out
+        return self._sil_cache
+
+    def _silence_for(self, rule_id, labels, grp, now):
+        lab = dict(labels)
+        lab.setdefault("group_name", grp)
+        lab.setdefault("group", grp)
+        for sid, rrx, mrx, until in self._silences(now):
+            if until and until <= now:
+                continue
+            if not rrx.fullmatch(rule_id):
+                continue
+            if all(rx.fullmatch(str(lab.get(k, ""))) for k, rx in mrx.items()):
+                return sid
+        return None
+
+    # ------------------------------------------------------------------ helpers
+    def _record(self, kind, rule_id, grp, skey, severity, title, message, labels=None, value=None, receivers=None):
+        self._pending_events.append((self.clock.now(), kind, rule_id, grp, skey, severity, title, message, json.dumps(labels or {}, sort_keys=True), value,
+                                     json.dumps(receivers or [])))
+
+    def _skey(self, rule_id, grp, labels):
+        k = (rule_id, grp) + tuple(labels.items())          # Prometheus returns labels in a stable order; a different order only costs a cache miss
+        v = self._skey_cache.get(k)
+        if v is None:
+            if len(self._skey_cache) > 250_000:
+                self._skey_cache.clear()
+            v = self._skey_cache[k] = make_skey(rule_id, grp, labels)
+        return v
+
+    def _route(self, rule, severity):
+        try:
+            return list(self.notifier.route(rule, severity)) if self.notifier else []
+        except Exception:
+            LOG.exception("route failed for %s", rule.id)
+            return []
+
+    def _probe(self, t0):
+        """Probe due endpoints. With the real clock this runs in a worker thread so a slow replica never delays rule evaluation;
+        tests (fake clock) run it inline."""
+        force, self._force_probe = self._force_probe, False
+        if not self.async_probe:
+            try:
+                self.ds.probe_all(t0, force=force)
+            except Exception:
+                LOG.exception("probe failed")
+            return
+        th = self._probe_thread
+        if th is not None and th.is_alive():
+            return
+
+        def run():
+            try:
+                self.ds.probe_all(self.clock.now(), force=force)
+            except Exception:
+                LOG.exception("probe failed")
+        self._probe_thread = threading.Thread(target=run, name="alm-probe", daemon=True)
+        self._probe_thread.start()
+
+    def _refresh_targets(self, now):
+        """Cache /api/v1/targets of every group's leader (for `alm target ...` and the web). Off when targets_refresh is 0."""
+        every = parse_duration((self.project.settings.get("datasource_policy") or {}).get("targets_refresh", 300), 300)
+        if not every or self.ds is None or not hasattr(self.ds, "targets") or now - self._targets_at < every:
+            return
+        th = self._targets_thread
+        if th is not None and th.is_alive():
+            return
+        self._targets_at = now
+
+        def run():
+            keep = ("scrapePool", "scrapeUrl", "health", "lastError", "lastScrape", "labels", "discoveredLabels")
+            for g in list(self.project.datasources):
+                try:
+                    if not self.ds.leader(g):
+                        continue
+                    lst = self.ds.targets(g)
+                    slim = [{k: t.get(k) for k in keep if k in t and k != "discoveredLabels"} for t in lst]
+                    self.db.put_targets(g, slim, self.clock.now())
+                except Exception:
+                    LOG.exception("targets refresh failed for %s", g)
+        if self.async_probe:
+            self._targets_thread = threading.Thread(target=run, name="alm-targets", daemon=True)
+            self._targets_thread.start()
+        else:
+            run()
+
+    # ------------------------------------------------------------------ one tick
+    def tick(self):
+        t0 = self.clock.now()
+        self.loop_n += 1
+        self.handle_control()
+        self.reload_if_changed()
+        ds = self.ds
+        if ds is not None:
+            self._probe(t0)
+        if t0 < self._last_t0 - 2:                      # the wall clock jumped backwards: never freeze the schedule
+            LOG.warning("clock moved back by %.0fs; rescheduling every rule now", self._last_t0 - t0)
+            self.next_due = {}
+        self._last_t0 = t0
+        for r in self.rules:                            # a due time far in the future can only come from a clock step
+            if self.next_due.get(r.id, 0) > t0 + 2 * max(r.every_s, self.interval):
+                self.next_due[r.id] = 0
+        due = [r for r in self.order if self.next_due.get(r.id, 0) <= t0]
+        stats = {"rules": len(due), "queries": 0, "series": 0, "failed_q": 0}
+        lag = 0.0
+        for r in due:
+            nd = self.next_due.get(r.id, 0)
+            if nd:
+                lag = max(lag, t0 - nd)
+            self.next_due[r.id] = (nd + r.every_s) if nd and (nd + r.every_s) > t0 else t0 + r.every_s
+        groups = list(self.project.datasources.keys())
+        usable = [g for g in groups if ds is not None and ds.leader(g) and not ds.in_grace(g)]
+        tasks, want = [], {}
+        for r in due:
+            for g in usable:
+                if self._rx[r.id].fullmatch(g):
+                    want.setdefault((r.id, g), None)
+                    tasks.append((g, r.query))
+        tasks = list(dict.fromkeys(tasks))
+        results = {}
+        if tasks and ds is not None:
+            try:
+                results = ds.fetch_all(tasks, max_series=int((self.project.settings.get("datasource_policy") or {}).get("max_series", 200000)))
+            except Exception:
+                LOG.exception("fetch_all failed")
+        stats["queries"] = len(tasks)
+        usable = [g for g in usable if not ds.in_grace(g)]      # failover can happen INSIDE fetch_all: such a group is in grace now (ARCH rule 8)
+        self._parent_idx = {}
+        sent_before = self.notifier.stats().get("sent", 0) if self.notifier and hasattr(self.notifier, "stats") else 0
+        now = self.clock.now()
+        for r in due:
+            for g in usable:
+                if not self._rx[r.id].fullmatch(g):
+                    continue
+                res = results.get((g, r.query))
+                if res is None:
+                    continue
+                if res.ok is None:
+                    stats["failed_q"] += 1
+                    self.rule_errors[r.id] = self.rule_errors.get(r.id, 0) + 1
+                    if self.rule_errors[r.id] in (1, 10, 100):
+                        self._record("rule_error", r.id, g, "", "warning", r.title, "query rejected: %s" % (res.err or "")[:300])
+                    continue
+                if res.ok is False:
+                    stats["failed_q"] += 1
+                    continue
+                self.rule_errors.pop(r.id, None)
+                if getattr(res, "truncated", False):
+                    self.rule_capped[(r.id, g)] = now
+                else:
+                    self.rule_capped.pop((r.id, g), None)
+                _t = time.perf_counter()
+                try:
+                    complete = not getattr(res, "truncated", False) and (not hasattr(ds, "data_ok") or ds.data_ok(g))
+                    stats["series"] += self._evaluate(r, g, res, now, complete)
+                except Exception:
+                    LOG.exception("evaluation of rule %s on %s failed", r.id, g)
+                    self._record("rule_error", r.id, g, "", "warning", r.title, "internal error (see log)")
+                self.rule_times[r.id] = self.rule_times.get(r.id, 0.0) * 0.7 + (time.perf_counter() - _t) * 0.3
+        self._ds_events()
+        self._refresh_targets(now)
+        try:                                            # messages are queued (and written to the outbox) BEFORE the state is saved:
+            if self.notifier:                           # a crash in between repeats a message instead of losing it
+                self.notifier.flush()
+        except Exception:
+            LOG.exception("notifier flush failed")
+        self._persist()
+        if ds is not None and hasattr(ds, "end_loop"):
+            ds.end_loop()
+        self._purge_old(now)
+        self._maybe_healthcheck(now)
+        dur = self.clock.now() - t0
+        firing = sum(1 for m in self.entries.values() for e in m.values() if e.state == "firing")
+        sent = (self.notifier.stats().get("sent", 0) - sent_before) if self.notifier and hasattr(self.notifier, "stats") else 0
+        stats.update(dur=dur, firing=firing, sent=sent, lag=lag)
+        self.last_stats = stats
+        try:
+            self.db.add_loop(t0, dur, stats["rules"], stats["queries"], stats["series"], firing, sent, stats["failed_q"], lag)
+            self._publish_status(stats)
+        except Exception:
+            LOG.exception("loop stats failed")
+        return stats
+
+    def _publish_status(self, stats):
+        """One JSON blob in meta['status'] for `alm status` / the web console (they never talk to the engine directly)."""
+        from . import __version__
+        ns = {}
+        if self.notifier and hasattr(self.notifier, "stats"):
+            try:
+                ns = self.notifier.stats()
+            except Exception:
+                ns = {}
+        by = {"firing": 0, "pending": 0, "nodata": 0, "closed": 0, "critical": 0, "warning": 0, "quiet": 0}
+        for m in self.entries.values():
+            for e in m.values():
+                if e.state in by:
+                    by[e.state] += 1
+                if e.state == "firing" and e.sev in by:
+                    by[e.sev] += 1
+                if e.quiet:
+                    by["quiet"] += 1
+        snap = {}
+        if self.ds is not None and hasattr(self.ds, "snapshot"):
+            try:
+                snap = self.ds.snapshot()
+            except Exception:
+                snap = {}
+        doc = {"ts": self.clock.now(), "pid": os.getpid(), "started": self.started, "version": __version__, "project": self.project.name,
+               "interval": self.interval, "paused": self.paused, "cfg_error": self.cfg_error, "rules": len(self.rules),
+               "rules_total": len(self.project.rules), "loop": stats, "loop_n": self.loop_n, "notifier": ns, "alerts": by,
+               "rule_errors": dict(self.rule_errors), "rule_capped": sorted({k[0] for k in self.rule_capped}),
+               "rule_times": {k: round(v, 4) for k, v in sorted(self.rule_times.items(), key=lambda kv: -kv[1])[:25]}, "ds": snap}
+        self.db.set_meta("status", json.dumps(doc, default=str))
+        self.db.set_meta("heartbeat", "%f" % self.clock.now())
+
+    # ------------------------------------------------------------------ evaluation of one (rule, group)
+    def _parents_hold(self, rule, grp, labels):
+        if not rule.depends_on:
+            return None
+        vals = tuple(str(labels.get(m, "")) for m in rule.match_on)
+        if rule.match_on and not all(vals):
+            return None
+        best = 0
+        for pid in rule.depends_on:
+            r = self._parent_index(pid, tuple(rule.match_on)).get((grp, vals), 0)
+            if r > best:
+                best = r
+        return "inhibited" if best == 2 else ("parent_pending" if best == 1 else None)
+
+    def _parent_index(self, pid, match_on):
+        """(group, match_on values) -> 2 if a parent series is firing, 1 if pending. Built once per tick per (parent, match_on)."""
+        ck = (pid, match_on)
+        idx = self._parent_idx.get(ck)
+        if idx is None:
+            idx = self._parent_idx[ck] = {}
+            for (rid, grp), m in self.entries.items():
+                if rid != pid:
+                    continue
+                for e in m.values():
+                    rk = _rank_state(e)
+                    if rk:
+                        vals = tuple(str(e.labels.get(k, "")) for k in match_on)
+                        if rk > idx.get((grp, vals), 0):
+                            idx[(grp, vals)] = rk
+        return idx
+
+    def _evaluate(self, rule, grp, res, now, complete=True):
+        key = (rule.id, grp)
+        store = self.entries[key]
+        drop = self.drop[rule.id]
+        loop_s = max(rule.every_s, self.interval, 1)       # samples arrive at most once per engine tick
+        baseline = self.silence_existing and key not in self.baselines
+        seen = set()
+        worst = {}
+        is_ge = (rule.when in (">", ">=")) if kind_of(rule) == "levels" else True
+        is_levels = kind_of(rule) == "levels"
+        cap = getattr(rule, "max_series", None)
+        series = res.series
+        if cap and len(series) > cap:
+            series = series[:cap]
+            self.rule_capped[(rule.id, grp)] = now
+            complete = False                            # cut-off series are NOT absent
+        for labels, value in series:
+            lab = {k: v for k, v in labels.items() if k not in drop} if drop else labels
+            sk = self._skey(rule.id, grp, lab)
+            old = worst.get(sk)
+            if old is not None:                         # several series collapsed into one by drop_labels: keep the worst
+                if is_levels:
+                    if (is_ge and value <= old[1]) or (not is_ge and value >= old[1]):
+                        continue
+                else:
+                    nb, ob = classify(rule, lab, value), classify(rule, lab, old[1])
+                    if (SEV_RANK.get(nb.sev, 0) if nb else -1) <= (SEV_RANK.get(ob.sev, 0) if ob else -1):
+                        continue
+            worst[sk] = (lab, value)
+        n = 0
+        ctx = Ctx(now, loop_s, self.sm_settings, baseline, None, _n_loops(rule, loop_s))
+        for sk, (lab, value) in worst.items():
+            seen.add(sk)
+            ctx.hold = self._parents_hold(rule, grp, lab) if rule.depends_on else None
+            self._step_one(rule, grp, sk, lab, value, ctx, store)
+            n += 1
+        for sk in ([k for k in store if k not in seen] if complete else []):    # absence only counts when the answer is complete
+            e = store[sk]
+            ctx.hold = self._parents_hold(rule, grp, e.labels) if rule.depends_on else None
+            self._step_one(rule, grp, sk, e.labels, None, ctx, store)
+        if baseline:
+            self.baselines.add(key)
+            try:
+                self.db.set_baseline(rule.id, grp, now)
+            except sqlite3.Error as e:
+                LOG.warning("baseline row not saved (%s); the first run of %s/%s will be repeated after a restart", e, rule.id, grp)
+        return n
+
+    def _step_one(self, rule, grp, sk, lab, value, ctx, store):
+        entry = store.get(sk)
+        before = entry.sig() if entry is not None else None
+        new, events = step(rule, entry, value, ctx, lab, grp, sk)
+        k3 = (rule.id, grp, sk)
+        if new is None or new.state == "gone":
+            if entry is not None:
+                del store[sk]
+                self.dirty.pop(k3, None)
+                self.deleted.add(k3)
+        else:
+            store[sk] = new
+            # steady entries (e.g. a long-firing alert) are NOT rewritten every loop; value/last_seen are refreshed every few minutes
+            if before is None or new.sig() != before or events or ctx.now - new.persisted_at >= self.value_refresh_s:
+                new.persisted_at = ctx.now
+                self.dirty[k3] = new
+                self.deleted.discard(k3)
+        if events and new is not None:
+            self._dispatch(rule, grp, new, events, ctx.now)
+        elif events:
+            self._dispatch(rule, grp, Entry(rule.id, grp, sk, lab), events, ctx.now)
+
+    def _dispatch(self, rule, grp, entry, events, now):
+        out = []
+        for ev in events:
+            ev.ts = ev.ts or now
+            if ev.kind in ("alert", "band_up", "improving", "flapping", "flap_muted") and not ev.quiet:
+                recv = self._route(rule, ev.severity or "warning")
+                ev.receivers = recv
+                merged = list(entry.receivers)
+                for r in recv:
+                    if r not in merged:
+                        merged.append(r)
+                entry.receivers = merged
+            elif ev.kind in ("nodata", "resolved", "reminder"):
+                ev.receivers = list(entry.receivers) or self._route(rule, ev.severity or "warning")
+            if not ev.quiet and ev.kind in SENDABLE_SILENCEABLE:
+                sid = self._silence_for(rule.id, ev.labels, grp, now)
+                if sid or self.paused:
+                    ev.quiet = True
+                    if sid:
+                        try:
+                            self.db.bump_silence(sid)
+                        except Exception:
+                            pass
+                    if ev.kind in REARM:
+                        entry.announced = False
+                    self._record("silenced", rule.id, grp, ev.skey, ev.severity, rule.title, "%s muted by %s" % (ev.kind, sid or "pause"), ev.labels, ev.value)
+            self._record(ev.kind, rule.id, grp, ev.skey, ev.severity, rule.title, self._summary(rule, ev), ev.labels, ev.value, ev.receivers)
+            out.append(ev)
+        send = [e for e in out if not e.quiet and e.kind not in ("silenced", "nodata_closed")]
+        if send and self.notifier:
+            try:
+                self.notifier.submit(send, rule)
+            except Exception:
+                LOG.exception("notifier.submit failed")
+
+    def _summary(self, rule, ev):
+        v = ev.value
+        if v is not None and float(v).is_integer():
+            v = int(v)
+        unit = getattr(rule, "unit", "") or ""
+        base = ("%s%s" % (v, unit)) if kind_of(rule) == "levels" else ev.vars.get("state", "")
+        return "%s %s" % (ev.kind, base)
+
+    # ------------------------------------------------------------------ datasource events, persistence, upkeep
+    def _ds_events(self):
+        if self.ds is None:
+            return
+        try:
+            evs = self.ds.drain_events()
+        except Exception:
+            LOG.exception("drain_events failed")
+            return
+        if not evs:
+            return
+        for e in evs:
+            self._record("ds_" + e.kind, "", e.grp, "", "warning" if e.kind != "group_down" else "critical", "Datasource",
+                         "%s %s -> %s (%s)" % (e.kind, e.from_ep or "-", e.to_ep or "-", e.reason))
+        name = (self.project.settings.get("datasource_notify") or "").strip()
+        if name and self.notifier:
+            lines = ["---- Datasource ----"]
+            for e in evs[:20]:
+                icon = {"switch": "🔀", "down": "🔴", "group_down": "🔥", "group_up": "✅", "nodata": "❓"}.get(e.kind, "•")
+                lines.append("%s %s: %s -> %s · %s" % (icon, e.grp, e.from_ep or "-", e.to_ep or "-", e.reason + (" (" + e.detail + ")" if getattr(e, "detail", "") else "")))
+            if len(evs) > 20:
+                lines.append("... and %d more" % (len(evs) - 20))
+            try:
+                self.notifier.submit_text("\n".join(lines), self.notifier_receivers(name), "datasource")
+            except Exception:
+                LOG.exception("datasource notice failed")
+
+    def notifier_receivers(self, name):
+        try:
+            return self.project.notify.resolve(name)
+        except Exception:
+            return []
+
+    def _persist(self):
+        ups = list(self.dirty.values())
+        dels = list(self.deleted)
+        self.dirty = {}
+        self.deleted = set()
+        try:
+            self.db.flush_series(ups, dels)
+            if self._pending_events:
+                self.db.add_events(self._pending_events)
+                self._pending_events = []
+        except Exception:
+            LOG.exception("persist failed (state kept in memory, will retry)")
+            for e in ups:
+                self.dirty[(e.rule_id, e.grp, e.skey)] = e
+            self.deleted |= set(dels)
+
+    def _purge_old(self, now):
+        # closed entries are removed by the state machine when stepped; this only trims events of long-gone groups
+        pass
+
+    def _maybe_healthcheck(self, now):
+        hc = self.project.settings.get("healthcheck") or {}
+        if not hc.get("enable") or not self.notifier:
+            return
+        lt = time.localtime(now)
+        for sch in hc.get("schedules") or []:
+            at = sch if isinstance(sch, str) else (sch.get("at") if isinstance(sch, dict) else None)
+            try:
+                hh, mm = [int(x) for x in str(at).split(":")]
+            except (TypeError, ValueError):
+                continue
+            sched_ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
+            if not (0 <= now - sched_ts < 3600):          # due within the hour after its time (an engine tick may skip the exact minute)
+                continue
+            occ = "%s:%s" % (time.strftime("%Y-%m-%d", lt), at)
+            mk = "hc:%s" % at
+            if self.db.get_meta(mk) == occ:
+                continue
+            self.db.set_meta(mk, occ)
+            firing = sum(1 for m in self.entries.values() for e in m.values() if e.state == "firing")
+            nodata = sum(1 for m in self.entries.values() for e in m.values() if e.state == "nodata")
+            leaders = self.ds.leaders() if self.ds else {}
+            down = sorted(g for g, l in leaders.items() if not l)
+            text = ("---- Alertmanager Health Check ----\nProject: %s\nTime: %s\nRules: %d enabled\nAlerts: %d firing, %d no data\n"
+                    "Datasources: %d/%d groups with a leader%s\nStatus: RUNNING ✅" % (self.project.name, fmt_ts(now), len(self.rules), firing, nodata,
+                                                                                   len(leaders) - len(down), len(leaders), (" · DOWN: " + ", ".join(down)) if down else ""))
+            name = hc.get("notify") or self.project.settings.get("datasource_notify")
+            if name:
+                self.notifier.submit_text(text, self.notifier_receivers(name), "healthcheck")
+
+    # ------------------------------------------------------------------ run loop
+    def run_forever(self, sleep=None):
+        def stop(signum, frame):
+            self.stopping = True
+        try:
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
+        except ValueError:
+            pass                                        # not in the main thread (tests)
+        err_streak = 0
+        while not self.stopping:
+            t0 = self.clock.now()
+            try:
+                self.tick()
+                err_streak = 0
+            except Exception:
+                err_streak += 1
+                LOG.exception("loop failed (%dx in a row)", err_streak)
+            wait = min(max(self.interval, 1) * (1 + min(err_streak, 9)), 300) if err_streak else self.interval
+            remaining = max(0.2, wait - (self.clock.now() - t0))
+            end = self.clock.now() + remaining
+            while not self.stopping and self.clock.now() < end:
+                self.clock.sleep(min(0.5, end - self.clock.now()))
+        self.shutdown()
+
+    def shutdown(self):
+        self._persist()
+        if self.notifier and hasattr(self.notifier, "stop"):
+            self.notifier.stop()

@@ -1,0 +1,114 @@
+#!/bin/bash
+# tgalert - control command of the tgalert package (installed as /usr/bin/tgalert)
+set -u
+APP=/opt/tgalert
+PY="$APP/venv/bin/python"
+ETC=/etc/tgalert
+SVC_ENGINE=tgalert.service
+SVC_WEB=tgalert-web.service
+
+need_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo tgalert $*" >&2; exit 1; }; }
+as_svc() { (cd "$APP" && runuser -u tgalert -- "$@"); }
+registry() { (cd "$APP" && runuser -u tgalert -- "$PY" projects.py "$@"); }
+
+usage() {
+cat <<'EOF'
+tgalert - Prometheus to Telegram alert engine
+
+  tgalert status                 services and projects
+  tgalert start|stop|restart     both services (engine + web)
+  tgalert logs [web|engine]      follow the service journal
+  tgalert projects               list projects (enabled, default)
+  tgalert enable  NAME           start the engine of a project   (no restart needed)
+  tgalert disable NAME           stop it
+  tgalert default NAME           project the console opens first
+  tgalert create  NAME [FROM]    new project (blank, or a copy of FROM), created disabled
+  tgalert lint [NAME]            check the rules of a project (default: every enabled one)
+  tgalert password USER [PASS]   set the console login (random password if PASS is omitted)
+  tgalert url                    address of the web console
+  tgalert version
+  tgalert uninstall [--purge]    remove the package; --purge also deletes config, data, logs and user
+                                 (the configuration is backed up to /root first)
+
+Files:  config /etc/tgalert    data /var/lib/tgalert    logs /var/log/tgalert    docs /opt/tgalert/docs
+EOF
+}
+
+web_url() {
+    local h p
+    h=$(grep -E '^WEB_HOST=' /etc/default/tgalert 2>/dev/null | tail -1 | cut -d= -f2)
+    p=$(grep -E '^WEB_PORT=' /etc/default/tgalert 2>/dev/null | tail -1 | cut -d= -f2)
+    echo "http://${h:-127.0.0.1}:${p:-8080}/"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+    status)
+        systemctl --no-pager --lines=0 status "$SVC_ENGINE" "$SVC_WEB" 2>&1 | grep -E "●|Active:" || true
+        echo; registry; echo
+        echo "web: $(web_url)"
+        ;;
+    start|stop|restart)
+        need_root "$cmd"
+        systemctl "$cmd" "$SVC_ENGINE" "$SVC_WEB"
+        ;;
+    logs)
+        case "${1:-engine}" in
+            web) journalctl -u "$SVC_WEB" -f -n 100 ;;
+            *)   journalctl -u "$SVC_ENGINE" -f -n 100 ;;
+        esac
+        ;;
+    projects)
+        registry
+        ;;
+    enable|disable|default)
+        [ -n "${1:-}" ] || { usage; exit 1; }
+        need_root "$cmd" "$@"
+        registry "$cmd" "$1" && echo "$cmd $1: ok (the supervisor applies it within a few seconds)"
+        ;;
+    create)
+        [ -n "${1:-}" ] || { usage; exit 1; }
+        need_root "$cmd" "$@"
+        registry create "$@" && echo "project '$1' created (disabled). Edit it in the console, then: tgalert enable $1"
+        ;;
+    lint)
+        if [ -n "${1:-}" ]; then names="$1"
+        else names=$(cd "$APP" && runuser -u tgalert -- "$PY" -c "import projects; print(' '.join(projects.enabled()))"); fi
+        rc=0
+        for n in $names; do
+            echo "== $n"; (cd "$APP" && runuser -u tgalert -- "$PY" rulefmt.py "config/$n") || rc=1
+        done
+        exit $rc
+        ;;
+    password)
+        need_root "$cmd" "$@"
+        [ -n "${1:-}" ] || { usage; exit 1; }
+        pass="${2:-$("$PY" -c 'import secrets; print(secrets.token_urlsafe(12))')}"
+        registry set-auth "$1" "$pass" && echo "console login: $1 / $pass"
+        ;;
+    url)
+        web_url
+        ;;
+    version)
+        cat "$APP/VERSION" 2>/dev/null || echo unknown
+        ;;
+    uninstall)
+        need_root "$cmd" "$@"
+        if [ "${1:-}" = "--purge" ]; then
+            echo "This removes tgalert AND its configuration, state and logs."
+            echo "A backup of /etc/tgalert goes to /root first."
+            read -r -p "Type 'purge' to continue: " a; [ "$a" = "purge" ] || { echo "cancelled"; exit 1; }
+            apt-get purge -y tgalert
+        else
+            echo "This removes the program; configuration, state and logs are kept (tgalert uninstall --purge removes them too)."
+            read -r -p "Continue? [y/N] " a; case "$a" in y|Y|yes) ;; *) echo "cancelled"; exit 1 ;; esac
+            apt-get remove -y tgalert
+        fi
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        echo "unknown command: $cmd" >&2; usage; exit 1
+        ;;
+esac

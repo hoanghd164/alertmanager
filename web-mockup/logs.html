@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Logs · Alertmanager</title><link rel="stylesheet" href="assets/theme.css"><script src="assets/app.js"></script></head>
+<body data-page="logs" data-title="Logs" data-sub="Engine, supervisor and web logs · read only"
+ data-docs="<div class='sec-title'>Logs</div><p>Filter by level, source or text. <b>Live tail</b> appends new lines without reloading the page. Click a line for its context.</p><div class='code'>alm logs engine -f\nalm logs --level warn --since 1h</div>">
+<main id="content" class="content">
+  <div class="card">
+    <div class="card-head" style="margin-bottom:12px">
+      <div class="chips" id="lv"></div><span class="sp"></span>
+      <select class="select" id="src"><option value="">All sources</option><option>engine</option><option>engine.err</option><option>supervisor</option><option>web</option></select>
+      <select class="select"><option>Last 15 min</option><option>Last 1 hour</option><option>Last 24 hours</option></select>
+      <label class="search" style="width:240px;height:40px"><i data-i="search"></i><input id="q" placeholder="Search text (regex ok)"></label>
+    </div>
+    <div class="row" style="margin-bottom:12px;flex-wrap:wrap">
+      <label class="row" style="gap:8px"><button class="switch" id="tail" aria-label="Live tail"></button><b>Live tail</b></label>
+      <span class="live" id="liveind" hidden><i></i>streaming</span>
+      <span class="sp grow"></span><span class="muted" id="count"></span>
+      <button class="btn sm" onclick="toast('Download started: engine-2026-12-05.log')"><i data-i="dl"></i> Download</button>
+      <button class="btn sm" id="wrap"><i data-i="logs"></i> Wrap</button>
+    </div>
+    <div class="logbox" id="box"></div>
+  </div>
+</main>
+<script>
+let S = { lv: 'ALL', src: '', q: '' }, rows = LOGS.slice();
+const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+function view() { let re = null; try { re = S.q ? new RegExp('(' + S.q + ')', 'ig') : null; } catch (e) {}
+  return rows.filter(r => (S.lv === 'ALL' || r.lv === S.lv) && (!S.src || r.src === S.src) && (!S.q || (re && (re.lastIndex = 0, re.test(r.msg))))).slice(-60).reverse(); }
+function line(r, isNew) { let m = esc(r.msg); if (S.q) { try { m = m.replace(new RegExp('(' + S.q + ')', 'ig'), '<mark>$1</mark>'); } catch (e) {} }
+  return `<div class="logline ${isNew ? 'new' : ''}" data-t="${r.t}"><span class="t muted">${r.t.slice(5)}</span><span class="lv ${r.lv}">${r.lv}</span><span class="src muted">${r.src}</span><span class="msg">${m}</span></div>`; }
+function render() { const v = view(); document.getElementById('count').textContent = v.length + ' lines shown';
+  return v.length ? v.map(r => line(r)).join('') : '<div class="empty"><div class="big">🔍</div>No log lines match.</div>'; }
+function lvChips() { return ['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'].map(l => `<button class="chip ${S.lv === l ? 'on' : ''}" data-l="${l}">${l === 'ALL' ? 'All levels' : l} <span class="n">${l === 'ALL' ? rows.length : rows.filter(r => r.lv === l).length}</span></button>`).join(''); }
+function pageInit() {
+  const box = document.getElementById('box'), lv = document.getElementById('lv'); lv.innerHTML = lvChips(); box.innerHTML = render();
+  const go = () => { lv.innerHTML = lvChips(); reload(box, render, 320); };
+  lv.onclick = e => { const b = e.target.closest('[data-l]'); if (b) { S.lv = b.dataset.l; go(); } };
+  document.getElementById('src').onchange = e => { S.src = e.target.value; go(); };
+  document.getElementById('q').oninput = e => { S.q = e.target.value; clearTimeout(window._d); window._d = setTimeout(go, 280); };
+  document.getElementById('wrap').onclick = () => document.querySelectorAll('.logline .msg').forEach(m => m.style.whiteSpace = m.style.whiteSpace === 'nowrap' ? 'pre-wrap' : 'nowrap');
+  let timer; const tail = document.getElementById('tail');
+  tail.onclick = () => { tail.classList.toggle('on'); document.getElementById('liveind').hidden = !tail.classList.contains('on'); clearInterval(timer);
+    if (tail.classList.contains('on')) timer = setInterval(() => { const n = { t: '2026-12-05 14:' + new Date().toTimeString().slice(3, 8), lv: ['INFO', 'INFO', 'WARN'][Math.floor(Math.random() * 3)], src: 'engine', msg: '-> Finished loop ' + (8813 + rows.length - 60) + ' (1.9s): 64 rules, 30 endpoints, 412 queries, 86410 series, 7 open alerts, 0 msgs sent' };
+      rows.push(n); box.insertAdjacentHTML('afterbegin', line(n, true)); document.getElementById('count').textContent = view().length + ' lines shown'; }, 1800); };
+  box.onclick = e => { const l = e.target.closest('.logline'); if (!l) return; const r = rows.find(x => x.t === l.dataset.t && l.textContent.includes(x.msg.slice(0, 20))) || rows[0];
+    openDrawer({ title: 'Log line', details: `<span class="badge ${r.lv === 'ERROR' ? 'b-crit' : r.lv === 'WARN' ? 'b-warn' : 'b-info'}">${r.lv}</span><dl class="kv"><dt>Time</dt><dd class="mono">${r.t}</dd><dt>Source</dt><dd>${r.src}</dd><dt>Project</dt><dd>vng</dd></dl><div class="sec-title">Message</div><div class="code" style="white-space:pre-wrap">${esc(r.msg)}</div><div class="row"><button class="btn sm" onclick="toast('Copied')"><i data-i="copy"></i> Copy</button><button class="btn sm" onclick="toast('Filtered by this rule')"><i data-i="filter"></i> Filter similar</button></div>` }); };
+}
+</script></body></html>

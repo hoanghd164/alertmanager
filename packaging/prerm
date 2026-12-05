@@ -1,0 +1,14 @@
+#!/bin/sh
+# tgalert prerm - stop the services before files are removed or replaced
+set -e
+case "$1" in
+remove|upgrade|deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl stop tgalert-web.service tgalert.service >/dev/null 2>&1 || true
+        if [ "$1" = "remove" ]; then
+            systemctl disable tgalert.service tgalert-web.service >/dev/null 2>&1 || true
+        fi
+    fi
+    ;;
+esac
+exit 0

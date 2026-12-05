@@ -1,0 +1,231 @@
+(function () {
+  'use strict';
+  var F = 'all', Q = '', LIST = [], NOTIFY = { groups: {}, receivers: {}, contacts: {} };
+  var SEVS = ['info', 'warning', 'error', 'critical'];
+  var clone = function (o) { return JSON.parse(JSON.stringify(o)); };
+  var zero = function (v) { return v === 0 || v === '0' || v == null ? '' : String(v); };
+
+  /* ---------------- list ---------------- */
+  function chipsHtml() {
+    var n = function (f) { return LIST.filter(f).length; };
+    return [['all', 'All', LIST.length], ['on', 'Enabled', n(function (r) { return r.enable; })], ['off', 'Disabled', n(function (r) { return !r.enable; })], ['levels', 'Levels', n(function (r) { return r.kind === 'levels'; })],
+      ['states', 'States', n(function (r) { return r.kind === 'states'; })], ['bad', 'Problems', n(function (r) { return r.lint.length || r.failing; })]]
+      .map(function (c) { return '<button class="chip ' + (F === c[0] ? 'on' : '') + '" data-f="' + c[0] + '">' + esc(T(c[1])) + ' <span class="n">' + num(c[2]) + '</span></button>'; }).join('');
+  }
+  function visible() {
+    return LIST.filter(function (r) {
+      var ok = F === 'all' || (F === 'on' && r.enable) || (F === 'off' && !r.enable) || F === r.kind || (F === 'bad' && (r.lint.length || r.failing));
+      return ok && (!Q || (r.id + ' ' + r.title + ' ' + r.query).toLowerCase().indexOf(Q) >= 0);
+    });
+  }
+  function listHtml() {
+    var rows = visible(); document.getElementById('cnt').textContent = T('{n} rules', { n: rows.length });
+    if (!rows.length) return '<div class="empty"><div class="big">🗂️</div>' + T('No rules match.') + (isAdmin() ? ' <a href="#" id="emptynew">' + T('Create one') + '</a>' : '') + '</div>';
+    var admin = isAdmin();
+    return table([admin ? '' : T('On'), T('Rule'), T('Type'), T('Query'), T('Groups'), T('Every / for'), T('State')].concat([[T('Actions'), 'act']]), rows.map(function (r) {
+      var state = r.failing ? '<span class="badge b-warn">' + T('query failing') + '</span>' : r.firing ? '<span class="badge b-crit">' + T('{n} firing', { n: num(r.firing) }) + '</span>' : r.pending ? '<span class="badge b-info">' + T('{n} pending', { n: num(r.pending) }) + '</span>' : r.lint.length ? '<span class="badge b-warn">' + T('lint') + '</span>' : r.enable ? '<span class="badge b-ok">' + T('ok') + '</span>' : '<span class="badge b-gray">' + T('disabled') + '</span>';
+      return { a: 'data-id="' + esc(r.id) + '"', s: r.enable ? '' : 'opacity:.6', c: [
+        admin ? '<button class="switch ' + (r.enable ? 'on' : '') + '" data-sw="' + esc(r.id) + '" title="' + esc(T('Enable / disable')) + '" aria-label="' + esc(T('Enable / disable')) + '"></button>' : (r.enable ? '✔' : '—'),
+        '<b>' + esc(r.title) + '</b><div class="muted mono" style="font-size:12px">' + esc(r.id) + (r.depends_on.length ? ' · ⛓ ' + esc(r.depends_on.join(',')) : '') + '</div>',
+        '<span class="badge b-gray">' + esc(r.kind) + '</span>', '<span class="mono" style="display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(r.query) + '</span>',
+        '<span class="mono">' + esc(r.groups) + '</span>', esc(r.every + ' / ' + r['for']), state,
+        rowMenu([[T('Edit'), 'edit', '', 'rule'], [T('Simulate'), 'sim', '', 'zap']].concat(admin ? [[T('Duplicate'), 'dup', '', 'copy'], [T('Delete'), 'del', 'del', 'x']] : []))] };
+    }));
+  }
+  function load() { return API.get('/api/rules').then(function (r) { LIST = r; document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); }
+  var rerender = function () { return reload('#tbl', load); };
+
+  /* ---------------- editor ---------------- */
+  function blank() {
+    return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
+      depends_on: [], match_on: [], notify: { 'default': Object.keys(NOTIFY.groups)[0] || '' }, contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: ['job', 'instance'] };
+  }
+  function toModel(d) {
+    var isStates = !!d.states && !d.levels;
+    var m = { id: d.id, title: d.title, enable: d.enable !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
+      'for': d['for'] || '2m', repeat: zero(d.repeat), every: d.every || '30s', groups: d.groups || '.*', on_absent: (d.on_absent && d.on_absent.mode) || 'nodata', expire: (d.on_absent && d.on_absent.expire) || '1d',
+      drop: (d.drop_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && (d.notify['default'] || d.notify.warning)) || '',
+      notify_crit: (d.notify && d.notify.critical) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
+    if (typeof d.notify === 'string') m.notify = d.notify;
+    if (d.levels) Object.keys(d.levels).forEach(function (t) { m.levels.push({ t: t, s: d.levels[t] }); });
+    if (d.states && typeof d.states === 'object') Object.keys(d.states).forEach(function (v) { m.states.push({ v: v, name: d.states[v], bad: (d.bad && d.bad[v]) || '' }); });
+    return m;
+  }
+  function toDict(m, base) {
+    var d = Object.assign({}, base || {});
+    d.id = m.id.trim(); d.title = m.title; d.enable = !!m.enable; d.query = m.query;
+    if (m.type === 'levels') {
+      d.levels = {}; m.levels.forEach(function (l) { if (String(l.t).trim() !== '') d.levels[String(l.t).trim()] = l.s; });
+      d.when = m.when || '>='; d.unit = m.unit; d.hysteresis = Number(m.hysteresis) || 0; delete d.states; delete d.bad;
+    } else {
+      d.states = {}; d.bad = {}; m.states.forEach(function (s) { var v = String(s.v).trim(); if (v === '') return; d.states[v] = s.name || v; if (s.bad) d.bad[v] = s.bad; });
+      delete d.levels; delete d.unit; delete d.hysteresis; delete d.when;
+    }
+    d['for'] = m['for']; d.repeat = String(m.repeat).trim() === '' ? 0 : m.repeat; d.every = m.every; d.groups = m.groups;
+    d.on_absent = { mode: m.on_absent, expire: m.expire };
+    d.depends_on = m.depends_on.slice(); d.match_on = String(m.match_on).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    d.notify = m.notify_crit ? { 'default': m.notify, critical: m.notify_crit } : { 'default': m.notify };
+    d.contacts = m.contacts.slice(); d.runbook = m.runbook; d.message = m.message;
+    d.drop_labels = String(m.drop).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    return d;
+  }
+
+  function openEditor(src, mode, tab0) {                  // mode: new | edit | dup
+    var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'yaml', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
+    var admin = isAdmin(), ro = !admin;
+    if (mode === 'dup') { m.id = m.id + '-copy'; m.title = m.title + ' (copy)'; }
+    var others = LIST.filter(function (x) { return x.id !== orig; }).map(function (x) { return [x.id, x.id]; });
+    var routes = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
+    var dis = ro ? ' disabled' : '';
+    var sel = function (f, opts, val, attr) { return '<select data-f="' + f + '"' + dis + (attr || '') + '>' + opts.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>'; };
+    var field = function (label, html, span, hint) { return '<div class="field" style="grid-column:span ' + num(span || 2) + '"><label>' + label + '</label>' + html + (hint ? '<div class="hint">' + hint + '</div>' : '') + '</div>'; };
+    var inp = function (f, ph, mono) { return '<input data-f="' + f + '" type="text" value="' + esc(m[f]) + '" placeholder="' + esc(ph || '') + '" ' + (mono ? 'class="mono"' : '') + dis + ' autocomplete="off">'; };
+    var chipsOf = function (k, opts) { return '<div class="chips" data-multi="' + k + '">' + (opts.map(function (p) { return '<button type="button" class="chip ' + (m[k].indexOf(p[0]) >= 0 ? 'on' : '') + '" data-v="' + esc(p[0]) + '"' + dis + '>' + esc(p[1]) + '</button>'; }).join('') || '<span class="muted">' + T('none') + '</span>') + '</div>'; };
+    var sevOpts = SEVS.map(function (s) { return [s, s]; });
+
+    function right() {
+      if (tab === 'yaml') return (L.errors.length ? '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('The rule has {n} error(s): see the Lint tab.', { n: num(L.errors.length) }) + '</div></div>' : '') + yamlBlock(L.yaml || T('(nothing to show yet)'));
+      if (tab === 'lint') {
+        var h = L.errors.map(function (x) { return '<div class="it e">' + icon('alert') + '<div><b>' + T('Error') + '</b> ' + esc(x) + '</div></div>'; }).join('') + L.warnings.map(function (x) { return '<div class="it w">' + icon('alert') + '<div><b>' + T('Warning') + '</b> ' + esc(x) + '</div></div>'; }).join('');
+        return '<div class="lint">' + (h || '<div class="it o">' + icon('check') + '<div>' + T('No problems found.') + '</div></div>') + '</div>';
+      }
+      var lv = m.levels.map(function (l) { return Number(l.t); }).filter(function (x) { return !isNaN(x); }).sort(function (a, b) { return a - b; });
+      var def = m.type === 'levels' ? ((lv[0] || 70) - 10) + ', ' + ((lv[0] || 70) + 2) + 'x4, ' + ((lv[0] || 70) - 1) + ', ' + ((lv[lv.length - 1] || 90) + 1) + 'x4, -x4, ' + ((lv[0] || 70) - 10) + 'x4' : '1, 0x6, -x4, 1x4';
+      return '<div class="row" style="margin-bottom:10px;flex-wrap:wrap"><input id="simv" class="mono grow" style="height:38px;border:1px solid var(--line);border-radius:10px;padding:0 10px;background:var(--card);min-width:200px" value="' + esc(simTxt || def) + '"><button class="btn primary sm" id="simgo">' + icon('zap') + ' ' + T('Run') + '</button></div>' +
+        '<div class="hint muted" style="font-size:12px;margin-bottom:10px">' + T('Numbers, <span class="mono">NxK</span> = repeat K times, <span class="mono">-</span> = series missing, <span class="mono">DOWN</span> = datasource down. No Prometheus needed.') + '</div><div id="simout">' + simHtml + '</div>';
+    }
+    function simTable(res) {
+      return '<div class="muted" style="margin-bottom:8px">' + T('{l} loops · {n} message(s)', { l: num(res.n_loops), n: num(res.n_messages) }) + '</div><div class="tablewrap scroll">' + table([T('Loop'), T('T+'), [T('Value'), 'num'], T('Band'), T('State'), T('Message')], res.rows.map(function (x) {
+        return { c: [num(x.loop), '<span class="mono">' + esc(fmtDur(x.t)) + '</span>', x.value == null ? '–' : esc(fmtVal(x.value)), esc(x.band), esc(x.state), x.messages.length ? x.messages.map(function (t) { return '<b>' + esc(t) + '</b>'; }).join('<br>') : '<span class="muted">—</span>'] };
+      })) + '</div>';
+    }
+    function lint() {
+      var my = ++seq;
+      return API.post('/api/rules/lint', { rule: toDict(m, base), orig_id: orig }, { quiet: true }).then(function (r) { if (my !== seq) return; L = r; upd(); }, function () { /* server down: keep old result */ });
+    }
+    var lintSoon = debounce(lint, 400);
+    function upd() { var p = document.getElementById('rp'); if (!p) return; p.innerHTML = right(); hydrate(p); wireRight(); var n = L.errors.length + L.warnings.length, b = document.getElementById('lintn'); if (b) { b.textContent = n || ''; b.hidden = !n; } }
+
+    function draw() {
+      var lvRows = m.levels.map(function (l, i) {
+        return '<div class="erow" style="grid-template-columns:110px 1fr 36px"><input type="text" data-lv="' + i + ':t" class="mono" value="' + esc(l.t) + '" placeholder="75"' + dis + '>' + sel('', sevOpts, l.s, ' data-lvs="' + i + '"').replace('data-f=""', '') + '<button class="iconbtn del" style="width:36px;height:36px" data-rm="lv:' + i + '"' + dis + ' aria-label="' + esc(T('Remove')) + '">' + icon('x') + '</button></div>';
+      }).join('');
+      var stRows = m.states.map(function (l, i) {
+        return '<div class="erow" style="grid-template-columns:90px 1fr 140px 36px"><input type="text" data-st="' + i + ':v" class="mono" value="' + esc(l.v) + '" placeholder="1 or 5xx"' + dis + '><input type="text" data-st="' + i + ':name" value="' + esc(l.name) + '" placeholder="' + esc(T('name')) + '"' + dis + '>' +
+          '<select data-st="' + i + ':bad"' + dis + '><option value="">' + T('ok (not bad)') + '</option>' + sevOpts.map(function (o) { return '<option' + (o[0] === l.bad ? ' selected' : '') + '>' + o[0] + '</option>'; }).join('') + '</select><button class="iconbtn del" style="width:36px;height:36px" data-rm="st:' + i + '"' + dis + ' aria-label="' + esc(T('Remove')) + '">' + icon('x') + '</button></div>';
+      }).join('');
+      var title = mode === 'new' ? T('New rule') : mode === 'dup' ? T('Duplicate rule') : (ro ? T('Rule') : T('Edit rule')) + ' · ' + orig;
+      var mm = openModal('<div class="row" style="margin-bottom:14px"><h3 class="grow">' + esc(title) + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+        '<div class="split"><div><div class="formgrid">' +
+        field(T('Rule id') + ' *', inp('id', 'disk-used', true), 2, T('Stable id: state follows it, not the title')) + field(T('Title') + ' *', inp('title', 'Disk used'), 2) +
+        field(T('Type'), sel('type', [['levels', T('levels — numbers vs thresholds')], ['states', T('states — codes / status values')]], m.type), 2) +
+        field(T('Enabled'), '<div class="row" style="height:40px"><button type="button" class="switch ' + (m.enable ? 'on' : '') + '" data-swf="enable"' + dis + ' aria-label="' + esc(T('Enabled')) + '"></button><span class="muted">' + (m.enable ? T('evaluated every loop') : T('ignored')) + '</span></div>', 2) +
+        field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button><span class="muted" style="font-size:12px" id="tq"></span></div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
+        (m.type === 'levels' ? field(T('Levels (threshold → severity)'), lvRows + (ro ? '' : '<button type="button" class="btn sm" data-add="lv">' + icon('rule') + ' ' + T('Add level') + '</button>'), 2) +
+          field(T('Unit & hysteresis'), '<div class="row"><input type="text" data-f="unit" style="width:90px" value="' + esc(m.unit) + '" placeholder="%"' + dis + '><input type="text" data-f="hysteresis" style="width:110px" value="' + esc(m.hysteresis) + '" placeholder="' + esc(T('hysteresis')) + '"' + dis + '></div>', 2, T('Hysteresis: leave a band only below (threshold − h)'))
+          : field(T('States (value → name → severity)'), stRows + (ro ? '' : '<button type="button" class="btn sm" data-add="st">' + icon('rule') + ' ' + T('Add state') + '</button>'), 4, T('Values may be ranges like <span class="mono">4xx</span>, <span class="mono">5xx</span>.'))) +
+        field('for', inp('for', '2m', true), 1, T('= N loops')) + field('repeat', inp('repeat', T('6h (empty = off)'), true), 1) + field('every', inp('every', '30s', true), 1) + field('groups', inp('groups', '.*', true), 1, T('Datasource group regex')) +
+        field(T('When series disappear (on_absent)'), sel('on_absent', [['nodata', T('nodata — keep alert open, send "No data"')], ['resolve', T('resolve — treat as recovered')]], m.on_absent), 2) + field(T('Close No data after'), inp('expire', '1d', true), 1, T('Silent close')) + field(T('Drop labels'), inp('drop', 'job, instance'), 1) +
+        field(T('Depends on (parent rules)'), chipsOf('depends_on', others), 3, T('While a parent is firing for the same target, this rule stays quiet.')) + field(T('match_on labels'), inp('match_on', 'hostname', true), 1) +
+        field(T('Notify (warning / default)'), sel('notify', routes.length ? routes : [['', '—']], m.notify), 2) + field(T('Notify critical (optional)'), sel('notify_crit', [['', T('— same as above —')]].concat(routes), m.notify_crit), 2) +
+        field(T('Contacts (shown in message)'), chipsOf('contacts', Object.keys(NOTIFY.contacts).map(function (c) { return [c, c]; })), 4) +
+        field(T('Message'), '<textarea data-f="message" rows="2" class="mono"' + dis + '>' + esc(m.message) + '</textarea>', 3, T('Placeholders: <span class="mono">{{ value }} {{ unit }} {{ state }} {{ labels.x }}</span>')) + field(T('Runbook URL'), inp('runbook', 'URL'), 1) +
+        '</div></div><div style="position:sticky;top:0"><div class="tabs" id="rt" style="margin-bottom:12px"><button data-t="yaml" class="' + (tab === 'yaml' ? 'on' : '') + '">YAML</button><button data-t="lint" class="' + (tab === 'lint' ? 'on' : '') + '">' + T('Lint') + ' <span class="badge b-warn" id="lintn" hidden></span></button><button data-t="sim" class="' + (tab === 'sim' ? 'on' : '') + '">' + T('Simulate') + '</button></div><div id="rp"></div></div></div>' +
+        '<div class="row" style="margin-top:18px;justify-content:flex-end;flex-wrap:wrap"><span class="muted grow" style="font-size:12.5px">' + T('Saved to the rules file with an automatic backup, then hot reloaded.') + '</span><button class="btn" data-x>' + T('Close') + '</button>' + (ro ? '' : '<button class="btn primary" data-save>' + (mode === 'edit' ? T('Save changes') : T('Create rule')) + '</button>') + '</div>', true);
+      wire(mm); upd();
+    }
+    function wire(mm) {
+      mm.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
+      var changed = function () { lintSoon(); };
+      mm.querySelectorAll('[data-f]').forEach(function (i) {
+        i.oninput = function () { m[i.dataset.f] = i.value; changed(); };
+        if (i.tagName === 'SELECT') i.onchange = function () {
+          m[i.dataset.f] = i.value;
+          if (i.dataset.f === 'type') { if (m.type === 'states' && !m.states.length) m.states = [{ v: '1', name: 'ok', bad: '' }, { v: '0', name: 'down', bad: 'warning' }]; if (m.type === 'levels' && !m.levels.length) m.levels = [{ t: '80', s: 'warning' }]; draw(); }
+          changed();
+        };
+      });
+      mm.querySelectorAll('[data-lv]').forEach(function (i) { i.oninput = function () { var p = i.dataset.lv.split(':'); m.levels[+p[0]][p[1]] = i.value; changed(); }; });
+      mm.querySelectorAll('[data-lvs]').forEach(function (i) { i.onchange = function () { m.levels[+i.dataset.lvs].s = i.value; changed(); }; });
+      mm.querySelectorAll('[data-st]').forEach(function (i) { i.oninput = i.onchange = function () { var p = i.dataset.st.split(':'); m.states[+p[0]][p[1]] = i.value; changed(); }; });
+      mm.querySelectorAll('[data-rm]').forEach(function (b) { b.onclick = function () { var p = b.dataset.rm.split(':'); (p[0] === 'lv' ? m.levels : m.states).splice(+p[1], 1); draw(); lint(); }; });
+      mm.querySelectorAll('[data-add]').forEach(function (b) { b.onclick = function () { if (b.dataset.add === 'lv') m.levels.push({ t: '', s: 'warning' }); else m.states.push({ v: '', name: '', bad: 'warning' }); draw(); }; });
+      mm.querySelectorAll('[data-swf]').forEach(function (b) { b.onclick = function () { m.enable = !m.enable; draw(); lint(); }; });
+      mm.querySelectorAll('[data-multi]').forEach(function (w) { w.onclick = function (e) { var c = e.target.closest('[data-v]'); if (!c || ro) return; var a = m[w.dataset.multi], i = a.indexOf(c.dataset.v); if (i < 0) a.push(c.dataset.v); else a.splice(i, 1); c.classList.toggle('on'); changed(); }; });
+      mm.querySelector('[data-testq]').onclick = function () {
+        var out = document.getElementById('tq');
+        if (!orig) { out.textContent = T('Save the rule first: the test runs the saved query.'); return; }
+        out.textContent = '…';
+        API.post('/api/rules/' + API.enc(orig) + '/test', {}, { quiet: true }).then(function (r) { out.textContent = '✔ ' + T('{n} series · {ms} ms via {g} ({e})', { n: num(r.series_count), ms: num(Math.round(r.took_ms || 0)), g: r.group, e: r.endpoint }) + (m.query !== base.query ? ' · ' + T('saved version tested') : ''); },
+          function (e) { out.textContent = '✘ ' + e.message; });
+      };
+      mm.querySelectorAll('#rt button').forEach(function (b) { b.onclick = function () { tab = b.dataset.t; mm.querySelectorAll('#rt button').forEach(function (x) { x.classList.toggle('on', x === b); }); upd(); }; });
+      var sv = mm.querySelector('[data-save]');
+      if (sv) sv.onclick = function () {
+        sv.disabled = true;
+        API.post('/api/rules/lint', { rule: toDict(m, base), orig_id: orig }, { quiet: true }).then(function (r) {
+          L = r; if (r.errors.length) { tab = 'lint'; draw(); toast(T('{n} error(s): fix them before saving', { n: num(r.errors.length) }), 'err'); sv.disabled = false; return; }
+          var body = { rule: toDict(m, base), orig_id: orig };
+          return (mode === 'edit' ? API.put('/api/rules/' + API.enc(orig), body) : API.post('/api/rules', body)).then(function (res) {
+            closeAll(); rerender(); toast(T('Rule “{id}” saved · {n} warning(s) · hot reloaded', { id: res.id, n: num((res.warnings || []).length) }));
+          });
+        }).then(null, function () { sv.disabled = false; });
+      };
+    }
+    function wireRight() {
+      var g = document.getElementById('simgo'); if (!g) return;
+      g.onclick = function () {
+        simTxt = document.getElementById('simv').value; g.disabled = true;
+        API.post('/api/rules/simulate', { rule: toDict(m, base), values: simTxt, interval: 30 }).then(function (res) { simHtml = simTable(res); document.getElementById('simout').innerHTML = simHtml; hydrate(document.getElementById('simout')); g.disabled = false; }, function () { g.disabled = false; });
+      };
+    }
+    draw(); lint();
+  }
+
+  function openByIdThen(id, mode, tab) {
+    return API.get('/api/rules/' + API.enc(id)).then(function (r) { openEditor(r.rule, mode, tab); });
+  }
+
+  ALM.start({ page: 'rules', title: T('Rules'), sub: T('Create, edit, test and delete alert rules · hot reloaded, nothing to restart'), doc: T('doc.rules'), init: function () {
+    var admin = isAdmin(), c = document.getElementById('content');
+    c.innerHTML = '<div class="page-actions"><div class="chips" id="chips"></div><span class="grow"></span>' +
+      '<label class="search" style="width:240px;height:40px">' + icon('search') + '<input id="q" placeholder="' + esc(T('Search id, title, query')) + '"></label>' +
+      '<button class="btn" id="exp">' + icon('copy') + ' ' + T('Export') + '</button>' + (admin ? '<button class="btn" id="imp">' + icon('dl') + ' ' + T('Import YAML') + '</button><button class="btn primary" id="new">' + icon('rule') + ' ' + T('New rule') + '</button>' : '') + '</div>' +
+      '<div class="card"><div class="card-head"><h3>' + T('Rules') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span><span class="muted" style="font-size:12.5px">' + T('Click a row to edit') + '</span></div><div class="tablewrap" id="tbl">' + skeleton(6, 7) + '</div></div>';
+    hydrate(c);
+    API.get('/api/notify', null, { quiet: true }).then(function (n) { NOTIFY = n; }, function () { /* editor still works without the lists */ }).then(function () {
+      return load().then(function (html) { document.getElementById('tbl').innerHTML = html; hydrate(document.getElementById('tbl')); });
+    }).then(function () { var e = new URLSearchParams(location.search).get('edit'); if (e) openByIdThen(e, 'edit'); });
+    document.getElementById('chips').onclick = function (e) { var b = e.target.closest('[data-f]'); if (b) { F = b.dataset.f; reload('#tbl', function () { document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); } };
+    document.getElementById('q').oninput = debounce(function (e) { Q = e.target.value.toLowerCase(); reload('#tbl', listHtml); }, 250);
+    document.getElementById('exp').onclick = function () {
+      Promise.all(LIST.map(function (r) { return API.get('/api/rules/' + API.enc(r.id)).then(function (x) { return x.yaml; }); })).then(function (ys) {
+        var blob = new Blob(['rules:\n' + ys.join('')], { type: 'text/yaml' }), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'rules-' + (ME().default_project || 'export') + '.yml'; document.body.appendChild(a); a.click(); a.remove(); toast(T('Exported {n} rules', { n: ys.length }));
+      }, function () { /* toasted */ });
+    };
+    if (admin) {
+      document.getElementById('new').onclick = function () { openEditor(null, 'new'); };
+      document.getElementById('imp').onclick = function () {
+        formModal({ title: T('Import rules from YAML'), banner: T('Rules are linted first. Existing ids are skipped unless you tick overwrite.'), okLabel: T('Validate & import'),
+          fields: [{ k: 'text', label: 'YAML', type: 'textarea', rows: 9, span: 4, ph: 'rules:\n  - id: my-rule\n    title: My rule\n    query: up\n    states: {0: down, 1: up}\n    bad: {0: critical}', req: true }, { k: 'ow', label: T('Overwrite'), type: 'switch', swLabel: T('replace rules with the same id'), span: 4 }],
+          onSave: function (v) { return act(API.post('/api/rules/import', { text: v.text, overwrite: !!v.ow }), null, function (r) { closeAll(); toast(T('{a} imported, {b} skipped, {c} failed', { a: num(r.imported.length), b: num(r.skipped.length), c: num(r.errors.length) }), r.errors.length ? 'err' : ''); rerender(); }); } });
+      };
+    }
+    document.getElementById('tbl').onclick = function (e) {
+      var t = e.target.closest('tr[data-id]');
+      if (!t) { if (e.target.id === 'emptynew') { e.preventDefault(); openEditor(null, 'new'); } return; }
+      var id = t.dataset.id, r = LIST.filter(function (x) { return x.id === id; })[0], sw = e.target.closest('[data-sw]'), a = e.target.closest('[data-act]');
+      if (sw) { act(API.post('/api/rules/' + API.enc(id) + '/enable', { enabled: !r.enable }), T('Rule “{id}” {s} · hot reloaded', { id: id, s: r.enable ? T('disabled') : T('enabled') }), rerender); return; }
+      if (a && a.dataset.act === 'del') {
+        var kids = LIST.filter(function (x) { return x.depends_on.indexOf(id) >= 0; }).map(function (x) { return x.id; });
+        confirmBox(T('Delete rule “{id}”?', { id: id }), T('{n} open alert(s) of this rule will be closed <b>silently</b>. The rules file is backed up first.', { n: num(r.firing + r.pending + r.nodata) }) +
+          (kids.length ? '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Used by <b>{k}</b> via depends_on — they will lose their parent.', { k: esc(kids.join(', ')) }) + '</div></div>' : ''),
+          function () { act(API.del('/api/rules/' + API.enc(id)), T('Rule deleted · backup saved'), rerender); });
+        return;
+      }
+      if (a && a.dataset.act === 'dup') { openByIdThen(id, 'dup'); return; }
+      if (a && a.dataset.act === 'sim') { openByIdThen(id, 'edit', 'sim'); return; }
+      openByIdThen(id, 'edit');
+    };
+  } });
+})();

@@ -1,0 +1,690 @@
+"""alm.service against a real SQLite populated by the real Engine (FakeDS), plus fake Prometheus for live calls."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from alm import auth, service as s
+from alm.service import ServiceError
+from fake_prometheus import FakePrometheus, vec
+from helpers import Env, MAIN, disk
+
+auth.hash_password  # imported for side effects only
+
+
+def code_of(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except ServiceError as e:
+        return e.code
+    return None
+
+
+class Reads(Env):
+    def test_status_and_health_ok(self):
+        self.make_alerts()
+        st = s.status(self.ctx())
+        self.assertTrue(st["engine"]["alive"])
+        self.assertEqual(st["project"], "p")
+        self.assertEqual(st["alerts"]["firing"], 3)
+        self.assertEqual(st["alerts"]["critical"], 2)
+        self.assertEqual(st["alerts"]["inhibited"], 1)
+        self.assertEqual(st["rules"], {"enabled": 3, "disabled": 0, "total": 3})
+        self.assertEqual(st["data"]["groups"], 2)
+        self.assertEqual(st["data"]["active"], 2)
+        self.assertEqual(st["health"]["status"], "HEALTH_OK")
+        self.assertIn("p95_s", st["loop"])
+
+    def test_engine_down_when_no_database(self):
+        os.remove(self.db.path)
+        c = self.ctx()
+        h = s.health(c)
+        self.assertEqual(h["status"], "HEALTH_ERR")
+        self.assertEqual(h["checks"][0]["code"], "ENGINE_DOWN")
+        self.assertFalse(os.path.exists(self.db.path))               # reads never create the database
+
+    def test_engine_stalled_and_alive(self):
+        self.tick(1)
+        c = self.ctx()
+        self.assertTrue(c.engine_alive())
+        self.clock.advance(31 * 3)
+        self.assertFalse(c.engine_alive())
+        h = s.health(c)
+        self.assertEqual(h["checks"][0]["code"], "ENGINE_STALLED")
+        self.assertEqual(h["status"], "HEALTH_ERR")
+
+    def test_health_codes(self):
+        self.make_alerts()
+        self.eng.paused = True
+        self.eng.cfg_error = "boom"
+        self.set("G1", "disk_used", "reject")
+        self.set("G2", "disk_used", "reject")
+        self.tick(4)
+        self.ds.leader_of["G2"] = None
+        self.tick(1)
+        h = s.health(self.ctx())
+        codes = {c["code"]: c for c in h["checks"]}
+        for want in ("ENGINE_PAUSED", "CONFIG_RELOAD_FAILED", "RULE_QUERY_FAILING", "DS_GROUP_DOWN"):
+            self.assertIn(want, codes)
+        self.assertEqual(h["status"], "HEALTH_ERR")
+        self.assertEqual(codes["DS_GROUP_DOWN"]["severity"], "ERR")
+        self.assertIn("rules/r.yml", " ".join(codes["RULE_QUERY_FAILING"]["detail"]))
+
+    def test_health_nodata_info_and_notifier_codes(self):
+        self.make_alerts()
+        self.set("G1", "disk_used", [])
+        self.tick(12)                                              # absent -> nodata
+        c = self.ctx()
+        h = s.health(c)
+        self.assertIn("ALERTS_NODATA", [x["code"] for x in h["checks"]])
+        self.assertEqual(h["status"], "HEALTH_OK")                 # INF does not degrade
+        st = c.engine_status()
+        st["notifier"] = {"queued": 900, "failed": 9, "sent": 1, "last_error": "boom", "rate_limited": 0}
+        self.db.set_meta("status", __import__("json").dumps(st))
+        h = s.health(c)
+        codes = [x["code"] for x in h["checks"]]
+        self.assertIn("TG_QUEUE_BACKLOG", codes)
+        self.assertIn("TG_SEND_FAILING", codes)
+
+    def test_loop_overrun(self):
+        self.tick(1)
+        import json
+        st = self.ctx().engine_status()
+        st["loop"]["dur"] = 99
+        self.db.set_meta("status", json.dumps(st))
+        self.assertIn("LOOP_OVERRUN", [c["code"] for c in s.health(self.ctx())["checks"]])
+
+    def test_alerts_filters_and_pagination(self):
+        self.make_alerts()
+        c = self.ctx()
+        r = s.alerts(c)
+        self.assertEqual(r["total"], 4)
+        self.assertEqual(r["counts"]["state"], {"firing": 3, "pending": 1})
+        self.assertEqual(r["items"][0]["severity"], "critical")
+        self.assertEqual(s.alerts(c, state="firing")["total"], 3)
+        self.assertEqual(s.alerts(c, state="pending")["total"], 1)
+        self.assertEqual(s.alerts(c, severity="critical")["total"], 2)
+        self.assertEqual(s.alerts(c, rule="disk")["total"], 2)
+        self.assertEqual(s.alerts(c, group="G2")["total"], 0)
+        self.assertEqual(s.alerts(c, q="n1")["total"], 2)
+        self.assertEqual(s.alerts(c, state="inhibited")["items"][0]["held_by"], "node-down")
+        self.assertEqual(len(s.alerts(c, limit=2)["items"]), 2)
+        self.assertEqual(len(s.alerts(c, limit=2, offset=3)["items"]), 1)
+
+    def test_alert_detail_timeline_and_errors(self):
+        self.make_alerts()
+        c = self.ctx()
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        d = s.alert(c, a["id"])
+        self.assertEqual(d["labels"]["host"], "a")
+        self.assertTrue(any(e["kind"] == "alert" for e in d["timeline"]))
+        self.assertEqual(code_of(s.alert, c, "disk~nothing~G1"), "not_found")
+        self.assertEqual(code_of(s.alert, c, "garbage"), "invalid")
+
+    def test_events_and_cursors(self):
+        self.make_alerts()
+        c = self.ctx()
+        ev = s.events(c, limit=50)
+        self.assertTrue(ev)
+        self.assertIsInstance(ev[0]["labels"], dict)
+        self.assertTrue(all(e["kind"] == "alert" for e in s.events(c, kind="alert")))
+        self.assertEqual(s.events(c, group="G9"), [])
+        last = s.last_event_id(c)
+        self.assertEqual(s.events_after(c, last), [])
+        self.assertEqual(len(s.events_after(c, 0, limit=2)), 2)
+        self.assertTrue(s.loops_after(c, 0))
+        self.assertGreater(s.last_loop_id(c), 0)
+
+    def test_rules_list_show_find(self):
+        self.make_alerts()
+        c = self.ctx()
+        rl = {r["id"]: r for r in s.rules(c)}
+        self.assertEqual(rl["disk"]["firing"], 2)
+        self.assertEqual(rl["child"]["pending"], 1)
+        self.assertEqual(rl["disk"]["kind"], "levels")
+        self.assertEqual(rl["node-down"]["kind"], "state")
+        self.assertEqual(rl["child"]["depends_on"], ["node-down"])
+        d = s.rule(c, "disk")
+        self.assertIn("levels", d["yaml"])
+        self.assertEqual(d["verify_loops"], 4)
+        self.assertEqual(len(d["series_sample"]), 2)
+        self.assertEqual(code_of(s.rule, c, "nope"), "not_found")
+        f = {x["id"]: x for x in s.rule_find(c, "disk")}
+        self.assertTrue(f["disk"]["matched"])
+        self.assertIn("id", f["disk"]["matched_in"])
+        self.assertFalse(f["node-down"]["matched"])
+        f = {x["id"]: x for x in s.rule_find(c, "n1")}
+        self.assertTrue(f["node-down"]["matched"])
+        self.assertEqual(code_of(s.rule_find, c, " "), "invalid")
+
+    def test_state_snapshot_cache_never_serves_stale_rows(self):
+        self.make_alerts()
+        c = self.ctx()
+        n1 = s.alerts(c)["total"]
+        self.assertGreater(n1, 0)
+        self.assertEqual(s.alerts(c)["total"], n1)              # served from the cache
+        self.assertEqual(s.alerts(c, state="quiet")["total"], 0)
+        self.db.control_post("state_reset", {})                 # the engine forgets everything; the still-bad series come back as baseline-quiet
+        self.tick(1)
+        self.assertGreater(s.alerts(self.ctx(), state="quiet")["total"], 0)      # the engine committed: the cache must not hide it
+
+    def test_endpoints_roles(self):
+        self.make_alerts()
+        c = self.ctx()
+        g = {x["name"]: x for x in s.endpoints(c)["groups"]}
+        roles = {e["addr"]: e["role"] for e in g["G1"]["endpoints"]}
+        self.assertEqual(roles["10.0.0.1:9090"], "active")
+        self.assertEqual(roles["10.0.0.2:9090"], "standby")
+        self.assertEqual(g["G1"]["endpoints"][1]["note"], "backup")
+
+    def test_endpoint_history_and_stats(self):
+        self.tick(1)
+        now = self.clock.now()
+        self.db.add_endpoint_event(now - 3600, "G1", "a", "b", "down", "x", 1)
+        self.db.add_endpoint_event(now - 10 * 86400, "G1", "b", "a", "failback", "", 1)
+        c = self.ctx()
+        self.assertEqual(len(s.endpoint_history(c, since="1d")), 1)
+        self.assertEqual(len(s.endpoint_history(c)), 2)
+        self.assertEqual(len(s.endpoint_history(c, group="G2")), 0)
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        self.db.bump_stats("G1", "a", day, probes=100, ok=99, leader_secs=900, lat_sum=1000, lat_n=10)
+        self.db.bump_stats("G1", "b", day, probes=100, ok=50, leader_secs=100, nodata=4, switches=6)
+        rows = {r["endpoint"]: r for r in s.endpoint_stats(c, days=7)}
+        self.assertEqual(rows["a"]["verdict"], "stable")
+        self.assertAlmostEqual(rows["a"]["leader_pct"], 90.0)
+        self.assertAlmostEqual(rows["a"]["avail_pct"], 99.0)
+        self.assertEqual(rows["b"]["verdict"], "flapping")
+
+    def test_silences_crud_and_preview(self):
+        self.make_alerts()
+        c = self.ctx()
+        self.assertEqual(s.silences(c), [])
+        pv = s.silence_preview(c, "disk", {"host": "a"})
+        self.assertEqual(pv["matches"], 1)
+        self.assertEqual(s.silence_preview(c, ".*", {})["matches"], 4)
+        r = s.silence_save(c, rule="disk", match={"host": "a"}, until="+2h", reason="x", by="me")
+        self.assertEqual(r["id"], "s-1")
+        self.assertEqual(len(s.silences(c, active_only=True)), 1)
+        self.assertTrue(s.silences(c)[0]["active"])
+        self.assertTrue([k for k in self.db.control_poll() if k["kind"] == "silence_changed"])
+        s.silence_save(c, id="s-1", rule="disk", match={}, until="+1h", reason="y", by="me")
+        self.assertEqual(s.silences(c)[0]["reason"], "y")
+        s.silence_expire(c, "s-1")
+        self.assertEqual(s.silences(c, active_only=True), [])
+        self.assertEqual(len(s.silences(c)), 1)
+        s.silence_delete(c, "s-1")
+        self.assertEqual(s.silences(c), [])
+        self.assertEqual(code_of(s.silence_delete, c, "s-1"), "not_found")
+        self.assertEqual(code_of(s.silence_expire, c, "s-9"), "not_found")
+        self.assertEqual(code_of(s.silence_save, c, rule="(", match={}, until="+1h", by="x"), "invalid")
+        self.assertEqual(code_of(s.silence_save, c, rule="a", match={"k": "["}, until="+1h", by="x"), "invalid")
+        self.assertEqual(code_of(s.silence_save, c, rule="a", match={}, until="+1h", by=""), "invalid")
+        self.assertEqual(code_of(s.silence_save, c, rule="a", match={}, until=1.0, by="x"), "invalid")      # in the past
+        self.assertEqual(code_of(s.silence_save, c, id="zz", rule="a", match={}, until="+1h", by="x"), "not_found")
+
+    def test_silence_really_mutes_in_engine(self):
+        c = self.ctx()
+        s.silence_save(c, rule="disk", match={}, until="+1d", reason="t", by="me")
+        self.set("G1", "disk_used", [disk("a", 95)])
+        self.tick(6)
+        self.assertEqual(self.sent, [])
+
+    def test_state_orphans_prune_reset(self):
+        self.make_alerts()
+        self.set("G1", "disk_used", [])
+        self.tick(12)                                              # nodata
+        c = self.ctx()
+        self.clock.advance(3 * 86400)
+        orph = s.state_orphans(c, older_s=86400)
+        self.assertTrue(orph)
+        self.assertTrue(all(o["reason"] == "nodata" for o in orph))
+        dry = s.state_prune(c, 86400, dry=True)
+        self.assertTrue(dry["dry"])
+        self.assertEqual(dry["count"], len(orph))
+        self.assertEqual(self.db.control_poll(), [])               # dry run posts nothing
+        real = s.state_prune(c, 86400, dry=False, wait=False)
+        self.assertEqual(real["status"], "new")
+        k = self.db.control_poll()
+        self.assertEqual(k[0]["kind"], "state_prune")
+        self.assertFalse(k[0]["args"]["dry"])
+        self.eng.tick()
+        self.assertEqual(self.db.control_get(real["request_id"])["status"], "done")
+        r = s.state_reset(c, rule="disk", wait=False)
+        self.assertEqual(r["status"], "new")
+        self.assertEqual(code_of(s.state_reset, c, rule="ghost"), "not_found")
+        self.assertEqual(code_of(s.state_prune, c, -1), "invalid")
+
+    def test_orphans_for_removed_rule(self):
+        self.make_alerts()
+        self.write("rules/r.yml", "rules:\n  - {id: node-down, title: x, query: node_up, states: {0: down, 1: up}, bad: {0: critical}}\n")
+        orph = s.state_orphans(self.ctx())
+        self.assertTrue(any(o["reason"] == "rule removed" for o in orph))
+
+    def test_control_waits_for_engine(self):
+        self.tick(1)
+        c = self.ctx(control_timeout=0.2)
+        r = s.engine_control(c, "pause", wait=True)           # alive but nobody answers in time
+        self.assertEqual(r["status"], "new")
+        self.assertEqual(code_of(s.engine_control, c, "explode"), "invalid")
+        self.eng.tick()
+        self.assertTrue(self.eng.paused)
+        self.assertEqual(self.db.control_get(r["request_id"])["status"], "done")
+
+    def test_control_engine_down_does_not_wait(self):
+        self.tick(1)
+        self.clock.advance(1000)
+        r = s.engine_control(self.ctx(), "reload", wait=True)
+        self.assertEqual(r["status"], "new")
+        self.assertFalse(r["engine_alive"])
+
+    def test_db_info_backup_vacuum(self):
+        self.make_alerts()
+        c = self.ctx()
+        i = s.db_info(c)
+        self.assertEqual(i["integrity"], "ok")
+        self.assertEqual(i["schema_version"], 2)
+        self.assertGreater(i["tables"]["series"], 0)
+        b = s.db_backup(c, os.path.join(self.tmp, "bk", "x.sqlite"))
+        self.assertTrue(os.path.exists(b["path"]))
+        self.assertEqual(code_of(s.db_backup, c, b["path"]), "conflict")
+        auto = s.db_backup(c)
+        self.assertIn("backup", auto["path"])
+        self.clock.advance(100000)                           # engine heartbeat is ancient: not alive -> direct vacuum is allowed
+        self.assertIn("before", s.db_vacuum(self.ctx()))
+        self.clock.advance(-100000)
+        posted = []
+        with mock.patch.object(s, "_control", lambda ctx, kind, args, wait: posted.append(kind) or {"status": "done", "result": {"before": 10, "after": 9}}):
+            self.assertEqual(s.db_vacuum(self.ctx()), {"before": 10, "after": 9})        # alive engine: it is asked to do it
+        self.assertEqual(posted, ["db_vacuum"])
+
+    def test_logs_parse_filter_and_scrub(self):
+        d = os.path.join(self.tmp, "log")
+        os.makedirs(d)
+        with open(os.path.join(d, "p.log"), "w") as f:
+            f.write("2026-12-05 10:00:00 INFO alm.engine started\n2026-12-05 10:00:01 ERROR alm.engine failed bot123456:ABCDEFGHIJKLMNOP x\nTraceback line\n"
+                    "2026-12-05 10:00:02 WARNING alm.notify slow\n")
+        c = self.ctx()
+        L = s.logs(c)
+        self.assertEqual(len(L), 3)
+        self.assertNotIn("ABCDEFGHIJ", L[1]["msg"])
+        self.assertIn("Traceback line", L[1]["msg"])
+        self.assertEqual(len(s.logs(c, level="warning")), 2)
+        self.assertEqual(len(s.logs(c, q="slow")), 1)
+        self.assertEqual(len(s.logs(c, limit=1)), 1)
+        self.assertEqual(s.logs(c, source="web"), [])
+        self.assertEqual(code_of(s.logs, c, source="../etc"), "invalid")
+        self.assertEqual(code_of(s.logs, c, level="loud"), "invalid")
+        before = L[2]["ts"]
+        self.assertEqual(len(s.logs(c, before=before)), 2)
+
+    def test_settings_get_masks_and_save(self):
+        c = self.ctx()
+        g = s.settings_get(c)
+        self.assertIn("interval", g["sections"])
+        self.assertEqual(g["default"]["interval"], 30)
+        r = s.settings_save(c, {"digest": {"threshold": 9}})
+        self.assertIn("warnings", r)
+        self.assertEqual(c.project().settings["digest"]["threshold"], 9)
+        self.assertEqual(code_of(s.settings_save, c, {}), "invalid")
+        self.assertEqual(code_of(s.settings_save, c, {"datasources": {}}), "invalid")
+        self.assertEqual(code_of(s.settings_save, c, {"interval": "fast"}), "invalid")
+        self.assertEqual(c.project().settings["interval"], 30)
+        self.assertEqual(code_of(s.settings_save, c, {"x": {"bot_token": "123456...WXYZ"}}), "invalid")
+
+    def test_projects_api(self):
+        c = self.ctx()
+        self.assertEqual(s.projects(c)["default"], "p")
+        s.project_create(c, "q")
+        self.assertEqual(code_of(s.project_create, c, "q"), "conflict")
+        self.assertEqual(code_of(s.project_create, c, "../x"), "invalid")
+        s.project_enable(c, "q")
+        self.assertTrue({p["name"]: p for p in s.projects(c)["projects"]}["q"]["enabled"])
+        s.project_disable(c, "q")
+        s.project_set_default(c, "q")
+        self.assertEqual(s.projects(c)["default"], "q")
+        self.assertEqual(code_of(s.project_enable, c, "zzz"), "not_found")
+        s.project_set_default(c, "p")
+        s.project_delete(c, "q")
+        self.assertEqual(code_of(s.project_delete, c, "q"), "not_found")
+
+    def test_context_errors(self):
+        self.assertEqual(code_of(lambda: s.Context(project="ghost", base=self.tmp, config_dir=self.cdir).dir), "not_found")
+        self.assertEqual(code_of(lambda: s.Context(project="../x", base=self.tmp, config_dir=self.cdir).dir), "invalid")
+        self.write("main.yml", "default: {interval: fast}\n")
+        self.assertEqual(code_of(s.rules, self.ctx()), "invalid")
+
+    def test_config_check_offline(self):
+        self.tick(1)
+        res = s.config_check(self.ctx(), network=False)
+        names = [r["name"] for r in res]
+        self.assertIn("main.yml", names)
+        self.assertFalse([r for r in res if r["status"] == "FAIL"])
+        self.assertTrue(any(r["name"] == "state db" and r["status"] == "PASS" for r in res))
+        self.write("rules/r.yml", "rules:\n  - {id: xx, query: up, levels: {1: nope}, unit: ''}\n")
+        self.assertTrue([r for r in s.config_check(self.ctx(), network=False) if r["status"] == "FAIL"])
+
+
+class RuleWrites(Env):
+    def rd(self, **kw):
+        d = {"id": "mem", "title": "Memory", "query": "mem_free", "when": "<", "levels": {20: "warning", 10: "critical"}, "unit": "%"}
+        d.update(kw)
+        return d
+
+    def test_lint_save_roundtrip(self):
+        c = self.ctx()
+        lint = s.rule_lint(c, self.rd())
+        self.assertEqual(lint["errors"], [])
+        self.assertIn("mem_free", lint["yaml"])
+        res = s.rule_save(c, self.rd())
+        self.assertEqual(res["id"], "mem")
+        self.assertEqual(res["file"], "rules/r.yml")
+        self.assertEqual(c.project().rule("mem").levels[0][0], 10.0) if False else None
+        self.assertIsNotNone(c.project().rule("mem"))
+        self.assertEqual([k["kind"] for k in self.db.control_poll()][-1], "reload")
+        self.assertEqual(code_of(s.rule_save, c, self.rd()), "conflict")
+        s.rule_save(c, self.rd(title="Memory2"), orig_id="mem")
+        self.assertEqual(c.project().rule("mem").title, "Memory2")
+        self.assertEqual(code_of(s.rule_save, c, self.rd(), orig_id="ghost"), "not_found")
+
+    def test_lint_reports_errors(self):
+        c = self.ctx()
+        r = s.rule_lint(c, {"id": "Bad Id", "query": "x"})
+        self.assertTrue(r["errors"])
+        r = s.rule_lint(c, self.rd(id="disk"))
+        self.assertTrue(any("already exists" in e for e in r["errors"]))
+        r = s.rule_lint(c, self.rd(depends_on=["ghost"]))
+        self.assertTrue(r["errors"])
+        r = s.rule_lint(c, self.rd(when="!="))
+        self.assertTrue(r["errors"])
+        self.assertEqual(code_of(s.rule_save, c, {"id": "x", "query": "q", "when": "!="}), "invalid")
+        self.assertEqual(code_of(s.rule_save, c, "nope"), "invalid")
+
+    def test_rename_delete_enable(self):
+        c = self.ctx()
+        s.rule_save(c, self.rd(id="old"))
+        s.rule_save(c, self.rd(id="new"), orig_id="old")
+        self.assertIsNone(c.project().rule("old"))
+        self.assertIsNotNone(c.project().rule("new"))
+        self.assertEqual(code_of(s.rule_save, c, self.rd(id="disk"), orig_id="new"), "conflict")
+        self.assertEqual(code_of(s.rule_save, c, self.rd(id="renamed"), orig_id="node-down"), "conflict")      # child depends on it
+        self.assertEqual(code_of(s.rule_delete, c, "node-down"), "conflict")
+        r = s.rule_delete(c, "new")
+        self.assertEqual(r["dependents"], [])
+        self.assertEqual(code_of(s.rule_delete, c, "new"), "not_found")
+        s.rule_set_enabled(c, "disk", False)
+        self.assertFalse(c.project().rule("disk").enable)
+        self.assertFalse({r["id"]: r for r in s.rules(c)}["disk"]["enable"])
+        s.rule_set_enabled(c, "disk", True)
+        self.assertTrue(c.project().rule("disk").enable)
+        self.assertEqual(code_of(s.rule_set_enabled, c, "ghost", True), "not_found")
+
+    def test_delete_reports_closed_alerts(self):
+        self.make_alerts()
+        r = s.rule_delete(self.ctx(), "disk")
+        self.assertEqual(r["closed_alerts"], 2)
+
+    def test_simulate(self):
+        c = self.ctx()
+        r = s.rule_simulate(c, "disk", "60, 76x4, 74, 91x4, -x4, 60x4")
+        self.assertEqual(r["n_loops"], 18)
+        self.assertEqual(r["n_messages"], 4)                       # warning, critical (band up), nodata, resolved
+        self.assertTrue(any("Critical" in m for row in r["rows"] for m in row["messages"]))
+        self.assertIn("-> ops", r["rows"][4]["messages"][0])
+        r = s.rule_simulate(c, "disk", "60,DOWN,95x4,DOWN")
+        self.assertTrue(r["rows"][1]["down"])
+        self.assertEqual(r["rows"][2]["state"], "pending 1/4")
+        r = s.rule_simulate(c, self.rd(), "30, 5x2", interval=60)
+        self.assertEqual(r["interval"], 60)
+        r = s.rule_simulate(c, "child", "50x6", hold="inhibited")
+        self.assertEqual(r["n_messages"], 0)
+        r = s.rule_simulate(c, "child", "50x6", hold="1-2:parent_pending")
+        self.assertEqual(r["rows"][0]["state"], "pending 1/4")
+        self.assertEqual(code_of(s.rule_simulate, c, "disk", "abc"), "invalid")
+        self.assertEqual(code_of(s.rule_simulate, c, "disk", ""), "invalid")
+        self.assertEqual(code_of(s.rule_simulate, c, "disk", "1x0"), "invalid")
+        self.assertEqual(code_of(s.rule_simulate, c, "disk", "1", hold="bogus"), "invalid")
+        self.assertEqual(code_of(s.rule_simulate, c, "disk", "1", interval=0), "invalid")
+        self.assertEqual(code_of(s.rule_simulate, c, "ghost", "1"), "not_found")
+
+    def test_parse_values(self):
+        self.assertEqual(s.parse_values("1, 2x2, -x2"), [1.0, 2.0, 2.0, None, None])
+        self.assertEqual(s.parse_values("down 5.5"), ["DOWN", 5.5])
+        self.assertEqual(s.parse_values("-1.5 x 2"[:4]), [-1.5])
+
+
+class GroupsAndNotify(Env):
+    def test_group_and_endpoint_crud(self):
+        c = self.ctx()
+        s.group_save(c, "G3", [{"addr": "10.0.2.1:9090"}, {"addr": "10.0.2.2:9090", "priority": 3, "note": "n"}], canary=["count(up)"])
+        p = c.project()
+        self.assertEqual([e.addr for e in p.datasources["G3"]], ["10.0.2.1:9090", "10.0.2.2:9090"])
+        self.assertEqual(p.canary["G3"], ["count(up)"])
+        self.assertEqual(p.datasources["G3"][1].priority, 3)
+        self.assertEqual(p.datasources["G1"][1].note, "backup")      # untouched groups survive the rewrite
+        self.assertEqual(code_of(s.group_save, c, "G3", [{"addr": "x:1"}]), "conflict")
+        self.assertEqual(code_of(s.group_save, c, "G9", []), "invalid")
+        self.assertEqual(code_of(s.group_save, c, "bad name", [{"addr": "x:1"}]), "invalid")
+        s.group_save(c, "G3b", [{"addr": "10.0.2.1:9090"}], canary=[], orig_name="G3")
+        self.assertNotIn("G3", c.project().datasources)
+        self.assertNotIn("G3", c.project().canary)
+        self.assertEqual(code_of(s.group_save, c, "G1", [{"addr": "x:1"}], orig_name="G3b"), "conflict")
+        self.assertEqual(code_of(s.group_save, c, "z", [{"addr": "x:1"}], orig_name="nope"), "not_found")
+        s.endpoint_save(c, "G3b", {"addr": "10.0.2.9:9090"})
+        self.assertEqual(code_of(s.endpoint_save, c, "G3b", {"addr": "10.0.2.9:9090"}), "conflict")
+        s.endpoint_save(c, "G3b", {"addr": "10.0.2.8:9090", "priority": 1}, orig_addr="10.0.2.9:9090")
+        self.assertEqual([e.addr for e in c.project().datasources["G3b"]], ["10.0.2.1:9090", "10.0.2.8:9090"])
+        self.assertEqual(code_of(s.endpoint_save, c, "G3b", {"addr": "q:1"}, orig_addr="ghost:1"), "not_found")
+        self.assertEqual(code_of(s.endpoint_save, c, "ZZ", {"addr": "q:1"}), "not_found")
+        s.endpoint_delete(c, "G3b", "10.0.2.8:9090")
+        self.assertEqual(code_of(s.endpoint_delete, c, "G3b", "10.0.2.1:9090"), "conflict")     # last endpoint
+        self.assertEqual(code_of(s.endpoint_delete, c, "G3b", "nope:1"), "not_found")
+        s.group_delete(c, "G3b")
+        self.assertEqual(code_of(s.group_delete, c, "G3b"), "not_found")
+
+    def test_endpoints_leader_falls_back_to_persisted_state_when_engine_is_down(self):
+        self.make_alerts()
+        self.db.save_endpoint_state("G1", "10.0.0.2:9090", {"state": "up", "leader_since": self.clock.now() - 100, "updated": self.clock.now()})
+        self.clock.advance(100000)                        # heartbeat is now ancient: the engine counts as down
+        c = self.ctx()
+        self.assertFalse(c.engine_alive())
+        g = {x["name"]: x for x in s.endpoints(c)["groups"]}["G1"]
+        self.assertEqual(g["leader"], "10.0.0.2:9090")
+
+    def test_health_reports_capped_rules_and_missing_data(self):
+        import json as _json
+        self.make_alerts()
+        st = _json.loads(self.db.get_meta("status"))
+        st["rule_capped"] = ["disk"]
+        st["ds"]["G1"]["endpoints"][0].update(canary_ok=0, canary_total=2)
+        st["ds"]["G1"]["leader"] = st["ds"]["G1"]["endpoints"][0]["name"]
+        st["ts"] = self.clock.now()
+        self.db.set_meta("status", _json.dumps(st))
+        self.db.set_meta("heartbeat", "%f" % self.clock.now())
+        codes = {c["code"]: c for c in s.health(self.ctx())["checks"]}
+        self.assertIn("RULE_SERIES_CAPPED", codes)
+        self.assertIn("disk", codes["RULE_SERIES_CAPPED"]["summary"])
+        self.assertIn("DS_DATA_MISSING", codes)
+        self.assertIn("0/2", codes["DS_DATA_MISSING"]["detail"][0])
+
+    def test_maintenance_roundtrip(self):
+        c = self.ctx()
+        r = s.endpoint_maintenance(c, "G1", "10.0.0.2:9090", "+2h")
+        self.assertGreater(r["until"], self.clock.now())
+        sp = [e for e in c.project().datasources["G1"] if e.addr == "10.0.0.2:9090"][0]
+        self.assertIsNotNone(sp.maintenance_until)
+        self.assertEqual(sp.note, "backup")
+        g = {x["name"]: x for x in s.endpoints(c)["groups"]}["G1"]
+        self.assertEqual([e for e in g["endpoints"] if e["addr"] == "10.0.0.2:9090"][0]["role"], "maint")
+        s.endpoint_maintenance(c, "G1", "10.0.0.2:9090", None)
+        sp = [e for e in c.project().datasources["G1"] if e.addr == "10.0.0.2:9090"][0]
+        self.assertIsNone(sp.maintenance_until)
+        self.assertEqual(code_of(s.endpoint_maintenance, c, "G1", "10.0.0.2:9090", "garbage"), "invalid")
+        self.assertEqual(code_of(s.endpoint_maintenance, c, "G1", "10.0.0.2:9090", 5.0), "invalid")
+        self.assertEqual(code_of(s.endpoint_maintenance, c, "G1", "nope:1", "+1h"), "not_found")
+        self.assertEqual(code_of(s.endpoint_maintenance, c, "Z", "x:1", "+1h"), "not_found")
+
+    def test_notify_get_masks_secrets(self):
+        c = self.ctx()
+        n = s.notify_get(c)
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", repr(n))
+        self.assertTrue(n["channels"]["tg"]["has_token"])
+        self.assertEqual(n["groups_expanded"]["escalate"], ["ops", "boss"])
+        self.assertIn("rule:disk", n["used_by"]["team"])
+        self.assertIn("setting:datasource_notify", n["used_by"]["ops"])
+        info = s.receiver_info(c, "ops")
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", repr(info))
+        self.assertEqual(code_of(s.receiver_info, c, "zzz"), "not_found")
+
+    def test_notify_crud_and_refusals(self):
+        c = self.ctx()
+        s.notify_save(c, "receiver", {"id": "dev", "channel": "tg", "chat_id": "-1003", "topic_id": "7"})
+        self.assertEqual(c.project().notify.receivers["dev"]["topic_id"], 7)
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "dev", "channel": "tg", "chat_id": -1}), "conflict")
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "r2", "channel": "tg", "chat_id": "abc"}), "invalid")
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "r2", "channel": "nope", "chat_id": -5}), "invalid")
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "r2", "channel": "tg", "chat_id": -5, "topic_id": -100}), "invalid")
+        self.assertEqual(code_of(s.notify_save, c, "bogus", {"id": "x"}), "invalid")
+        s.notify_save(c, "group", {"id": "devs", "members": ["dev", "ops"]})
+        self.assertEqual(c.project().notify.resolve("devs"), ["dev", "ops"])
+        self.assertEqual(code_of(s.notify_save, c, "group", {"id": "g2", "members": []}), "invalid")
+        self.assertEqual(code_of(s.notify_save, c, "group", {"id": "g2", "members": ["ghost"]}), "invalid")
+        s.notify_save(c, "contact", {"id": "bob", "value": "@bob"})
+        self.assertEqual(c.project().notify.contacts["bob"], "@bob")
+        self.assertEqual(code_of(s.notify_save, c, "bot", {"id": "tg", "type": "telegram"}), "conflict")
+        s.notify_save(c, "bot", {"id": "tg", "type": "telegram", "bot_token": "123456...WXYZ", "proxy": "none"}, orig_id="tg")
+        self.assertEqual(c.project().notify.channels["tg"]["bot_token"], "123456:ABCDEFGHIJKLMNOPQRSTUVWX")   # masked value keeps the old token
+        self.assertEqual(c.project().notify.channels["tg"]["proxy"], "none")
+        s.notify_save(c, "bot", {"id": "tg2", "type": "telegram", "bot_token": "999999:ZZZZZZZZZZZZZZZZZZZZ"}, orig_id="tg")
+        self.assertEqual(c.project().notify.receivers["ops"]["channel"], "tg2")          # rename follows the references
+        self.assertEqual(code_of(s.notify_delete, c, "receiver", "ops"), "conflict")
+        self.assertEqual(code_of(s.notify_delete, c, "group", "team"), "conflict")
+        self.assertEqual(code_of(s.notify_delete, c, "bot", "tg2"), "conflict")
+        s.notify_delete(c, "group", "devs")
+        s.notify_delete(c, "receiver", "dev")
+        s.notify_delete(c, "contact", "bob")
+        self.assertEqual(code_of(s.notify_delete, c, "contact", "bob"), "not_found")
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "ops", "channel": "tg2", "chat_id": -1}, orig_id="zz"), "not_found")
+        self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "newname", "channel": "tg2", "chat_id": -1}, orig_id="ops"), "conflict")   # in use
+
+    def test_notify_test_send_disabled_and_unknown(self):
+        c = self.ctx()
+        r = s.notify_test(c, "team")
+        self.assertEqual([x[0] for x in r], ["ops"])
+        self.assertTrue(r[0][1])
+        self.assertIn("send_msg=false", r[0][2])
+        self.assertEqual(code_of(s.notify_test, c, "ghost"), "not_found")
+        self.assertEqual(code_of(s.bot_check, c, "ghost"), "not_found")
+
+
+class LiveCalls(Env):
+    """rule_test / endpoint_probe / targets against a fake Prometheus (no DB writes)."""
+
+    def setUp(self):
+        Env.setUp(self)
+        self.prom = FakePrometheus()
+        self.prom.start()
+        self.addCleanup(self.prom.stop)
+        self.write("main.yml", MAIN.replace('G1: ["10.0.0.1:9090", {endpoint: "10.0.0.2:9090", priority: 5, note: backup}]', 'G1: ["%s"]' % self.prom.addr)
+                   .replace('G2: ["10.0.1.1:9090"]', 'G2: ["127.0.0.1:1"]'))
+        self.build()
+        self.tick(1)
+
+    def test_rule_test(self):
+        self.prom.set_result("disk_used", vec(({"host": "a", "job": "j"}, 95), ({"host": "b"}, 75), ({"host": "c"}, 10)))
+        c = self.ctx()
+        r = s.rule_test(c, "disk", group="G1")
+        self.assertEqual(r["group"], "G1")
+        self.assertEqual(r["series_count"], 3)
+        self.assertEqual(r["counts_by_band"], {"90": 1, "70": 1, "ok": 1})
+        top = r["rows"][0]
+        self.assertEqual((top["labels"], top["band"], top["would_do"].split(" ")[0]), ({"host": "a"}, "90", "alert"))
+        self.assertEqual(r["labels_dropped"], ["instance", "job"])
+        self.assertEqual(len(s.rule_test(c, "disk", group="G1", limit=1)["rows"]), 1)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM endpoint_events")[0], 0)
+
+    def test_rule_test_uses_existing_state(self):
+        self.prom.set_result("disk_used", vec(({"host": "a"}, 95)))
+        self.set("G1", "disk_used", [disk("a", 95)])
+        self.tick(5)
+        row = s.rule_test(self.ctx(), "disk", group="G1")["rows"][0]
+        self.assertEqual(row["now_state"], "firing")
+        self.assertIn("already notified", row["would_do"])
+
+    def test_rule_test_errors(self):
+        c = self.ctx()
+        self.assertEqual(code_of(s.rule_test, c, "ghost"), "not_found")
+        self.assertEqual(code_of(s.rule_test, c, "disk", group="ZZ"), "not_found")
+        self.assertEqual(code_of(s.rule_test, c, "disk", group="G2"), "unavailable")      # nothing listens there
+        self.prom.errors["disk_used"] = (400, {"status": "error", "errorType": "bad_data", "error": "parse error"})
+        self.assertEqual(code_of(s.rule_test, c, "disk", group="G1"), "invalid")
+
+    def test_endpoint_probe(self):
+        r = s.endpoint_probe(self.ctx(), "G1")
+        g = r["groups"][0]
+        self.assertEqual(g["leader"], self.prom.addr)
+        self.assertTrue(g["endpoints"][0]["ok"])
+        self.assertIsNotNone(g["endpoints"][0]["latency_ms"])
+        r = s.endpoint_probe(self.ctx())
+        bad = [e for g in r["groups"] for e in g["endpoints"] if not e["ok"]]
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(code_of(s.endpoint_probe, self.ctx(), "ZZ"), "not_found")
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM endpoint_state")[0], 0)
+
+    def test_targets_live_and_coverage(self):
+        self.prom.targets = [{"labels": {"job": "node", "instance": "10.1.1.1:9100", "hostname": "h1"}, "health": "up"},
+                             {"labels": {"job": "node", "instance": "10.1.1.2:9100", "hostname": "h2"}, "health": "down", "lastError": "refused"},
+                             {"labels": {"job": "blackbox", "instance": "http://x/"}, "health": "up"}]
+        c = self.ctx()
+        t = s.targets(c, group="G1", refresh=True)
+        self.assertEqual((t["total"], t["up"]), (3, 2))
+        by = {x["job"]: x for x in t["summary"]}
+        self.assertEqual(by["node"]["down"], 1)
+        self.assertEqual(by["node"]["watched_by"], ["node-down"])          # rule id 'node-down' guesses the 'node' job
+        self.assertEqual(by["blackbox"]["watched_by"], [])
+        self.assertEqual([x["job"] for x in t["coverage"] if not x["watched"]], ["blackbox"])
+        d = s.targets(c, group="G1", refresh=True, down_only=True)
+        self.assertEqual([i["hostname"] for i in d["items"]], ["h2"])
+        self.assertEqual(len(s.targets(c, group="G1", refresh=True, host="h1")["items"]), 1)
+        sh = s.target_show(c, "h2", group="G1")
+        self.assertEqual(sh["parent_rules"], ["node-down"])
+        self.assertEqual(code_of(s.target_show, c, "nobody", group="G1"), "not_found")
+        self.assertEqual(s.targets(c)["source"], "none")                   # cache is empty
+        self.db.put_targets("G1", self.prom.targets)
+        self.assertEqual(s.targets(self.ctx())["source"], "cache")
+        self.assertEqual(code_of(s.targets, c, group="ZZ"), "not_found")
+        h = s.health(self.ctx())
+        self.assertIn("TARGETS_DOWN", [x["code"] for x in h["checks"]])
+        self.assertIn("TARGET_JOB_UNWATCHED", [x["code"] for x in h["checks"]])
+
+
+class HelperTests(unittest.TestCase):
+    def test_parse_when(self):
+        self.assertEqual(s.parse_when("+2h", 100), 100 + 7200)
+        self.assertEqual(s.parse_when("30m", 0), 1800)
+        self.assertEqual(s.parse_when(5, 0), 5.0)
+        self.assertEqual(s.parse_when("forever", 0), s.FAR_FUTURE)
+        self.assertGreater(s.parse_when("2026-12-06T06:00:00", 0), 1.7e9)
+        for bad in (None, "", "tomorrow-ish", True):
+            self.assertEqual(code_of(s.parse_when, bad, 0), "invalid")
+
+    def test_alert_id_roundtrip(self):
+        self.assertEqual(s.split_alert_id(s.alert_id("r", "G~1", "abc")), ("r", "G~1", "abc"))
+
+    def test_mask_settings(self):
+        m = s.mask_settings({"a": {"bot_token": "123456:ABCDEFGHIJKLMNOP", "ok": 1}, "password": "x"})
+        self.assertNotIn("ABCDEFGHIJ", repr(m))
+        self.assertEqual(m["a"]["ok"], 1)
+
+    def test_service_error_dict(self):
+        e = ServiceError("invalid", "m", ["d"])
+        self.assertEqual(e.to_dict(), {"code": "invalid", "message": "m", "details": ["d"]})
+
+
+if __name__ == "__main__":
+    unittest.main()

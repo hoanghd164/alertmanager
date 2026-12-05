@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: tgalert
+Upstream-Contact: Ha Dang Hoang <hoanghd@gmail.com>
+
+Files: *
+Copyright: Ha Dang Hoang
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy of
+ this software and associated documentation files, to deal in the Software
+ without restriction, subject to the usual MIT conditions.
+ .
+ Bundled Python wheels (Flask, Werkzeug, Jinja2, requests, PyYAML, PyMongo,
+ ruamel.yaml and their dependencies) keep their own licenses (BSD/MIT/Apache-2.0).

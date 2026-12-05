@@ -1,0 +1,30 @@
+# common rules
+rules:
+  # pool usage
+  - id: pool-used
+    title: Pool used
+    query: ceph_pool_percent_used * 100
+    when: '>='
+    levels: {75: warning, 90: critical}
+    unit: '%'
+    hysteresis: 2
+    for: 5m
+    notify: {default: team, critical: escalate}
+    message: "Pool {{ labels.pool }} is {{ value }}{{ unit }}"
+    overrides:
+      - match: {cluster: "HCM.*"}
+        levels: {95: critical}
+
+  - id: http-status
+    query: probe_http_status_code
+    states: http
+    bad: [5xx, 404]
+    message: "{{ state }}"
+
+  - id: child-rule
+    query: ceph_osd_up
+    states: {0: down, 1: up}
+    bad: {0: error}
+    depends_on: [pool-used]
+    match_on: [cluster]
+    message: "osd {{ state }}"
