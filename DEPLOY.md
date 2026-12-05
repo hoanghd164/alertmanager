@@ -14,21 +14,21 @@ Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã b�
 cat > /root/env-alm.sh <<'EOF'
 export H=/opt/alm                                   # ALM_HOME: code, venv, config, db, log
 export N=vng                                        # project name: config/$N/, db/$N.sqlite
-export PROM1=10.0.0.1:9095                          # Prometheus replicas of ONE cluster (3 replicas -> 3 values)
-export PROM2=10.0.0.2:9095
-export PROM3=10.0.0.3:9095
+export PROM1=10.0.0.1:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
+export PROM2=''                                     # optional (leave empty if the cluster has one replica)
+export PROM3=''                                     # optional
 export CLUSTER=CEPH-HCM01                           # datasource group name
-export BOT_TOKEN='CHANGE-ME'                        # Telegram bot token (never commit it)
-export CHAT_ID='CHANGE-ME'                          # e.g. -1001234567890
+export BOT_TOKEN='123456:REPLACE-WITH-YOUR-BOT-TOKEN'   # placeholder: install passes with it, real token is set in step 9
+export CHAT_ID='-4055206284'                        # placeholder is fine, real chat id is set in step 9
 export TOPIC_ID=''                                  # forum topic, empty if none
 export REPO=https://github.com/hoanghd164/alertmanager.git
 EOF
-chmod 600 /root/env-alm.sh                          # holds the token
+chmod 600 /root/env-alm.sh                          # may hold the token
 . /root/env-alm.sh
 echo "$H | $N | $CLUSTER | $PROM1 $PROM2 $PROM3"
 ```
 
-Sửa các giá trị `CHANGE-ME` trước khi nạp file (hoặc sửa file rồi `. /root/env-alm.sh` lại).
+Các giá trị mặc định ở trên đủ để cài và chạy (chế độ **không gửi tin**). Bot, chat và địa chỉ Prometheus thật có thể điền ngay ở đây hoặc **sửa sau ở bước 9**; không cần điền trước. Nếu có sẵn token thật thì sửa `BOT_TOKEN` trước khi nạp file, và xoá file env sau bước 5 (token đã nằm trong `notify.yml`).
 
 ## 1. Kiểm tra môi trường
 
@@ -43,7 +43,7 @@ curl -s -o /dev/null -w "telegram %{http_code}\n" --max-time 8 https://api.teleg
 df -h /opt
 ```
 
-Kỳ vọng: Python >= 3.8 có `scrypt`, SQLite >= 3.24, NTP `yes`, cả 3 Prometheus trả `200`, Telegram truy cập được (nếu phải qua proxy: đặt `telegram_proxies` ở bước 5, không đặt ở unit).
+Kỳ vọng: Python >= 3.8 có `scrypt`, SQLite >= 3.24, NTP `yes`, mỗi Prometheus đã khai trả `200`, Telegram truy cập được (nếu phải qua proxy: đặt `telegram_proxies` ở bước 5, không đặt ở unit). Chưa có Prometheus hay Telegram thật thì bỏ qua hai dòng `curl` tương ứng và sửa ở bước 9.
 
 ## 2. User và thư mục
 
@@ -95,8 +95,9 @@ Kỳ vọng: `alm 2.0.0` (hoặc phiên bản hiện tại).
 ```bash
 (
 set -e
-test -n "$N"; test -n "$CLUSTER"; test -n "$BOT_TOKEN" && [ "$BOT_TOKEN" != CHANGE-ME ]; test -n "$CHAT_ID" && [ "$CHAT_ID" != CHANGE-ME ]
+test -n "$N"; test -n "$CLUSTER"; test -n "$BOT_TOKEN"; test -n "$CHAT_ID"; test -n "$PROM1"   # defaults from step 0 are enough
 [ ! -d "$H/config/$N" ]                               # never overwrite a project
+PL=$(for p in $PROM1 $PROM2 $PROM3; do printf '"%s", ' "$p"; done); PL="[${PL%, }]"      # 1 to 3 replicas
 alm project create "$N"
 D=$H/config/$N
 cat > $D/main.yml <<'EOF'
@@ -112,7 +113,7 @@ default:
     notify: team
 datasources:
   prometheus:
-    __CLUSTER__: ["__PROM1__", "__PROM2__", "__PROM3__"]
+    __CLUSTER__: __PROMS__
   canary:
     __CLUSTER__: ['count(up)']
 EOF
@@ -136,7 +137,7 @@ rules:
     for: 5m
     message: "CPU {{ labels.hostname }} {{ value }}{{ unit }}"
 EOF
-sed -i -e "s#__CLUSTER__#$CLUSTER#g" -e "s#__PROM1__#$PROM1#" -e "s#__PROM2__#$PROM2#" -e "s#__PROM3__#$PROM3#" $D/main.yml
+sed -i -e "s#__CLUSTER__#$CLUSTER#g" -e "s#__PROMS__#$PL#" $D/main.yml
 sed -i -e "s#__BOT_TOKEN__#$BOT_TOKEN#" -e "s#__CHAT_ID__#$CHAT_ID#" $D/notify.yml
 [ -z "$TOPIC_ID" ] || sed -i "s#chat_id: $CHAT_ID}#chat_id: $CHAT_ID, topic_id: $TOPIC_ID}#" $D/notify.yml
 [ "$(grep -c '__' $D/main.yml $D/notify.yml | awk -F: '{s+=$2} END{print s}')" = 0 ]
@@ -147,18 +148,19 @@ ls -l $D $D/rules
 alm project enable "$N" && alm project default "$N" && alm project list
 ```
 
-Kỳ vọng: `STEP 5 OK`, `alm project list` hiện `$N  yes  *`. Rule trên là mẫu CPU; thay bằng rule thật của bạn (`docs/05-viet-rule.md`, mẫu: `docs/06-rule-mau.md`). Qua proxy: thêm `telegram_proxies: {enable: true, ipaddr: x, port: 3128}` dưới `default:` (`docs/04-cau-hinh.md`).
+Kỳ vọng: `STEP 5 OK`, `alm project list` hiện `$N  yes  *`, và `grep -A3 prometheus: $H/config/$N/main.yml` hiện đúng danh sách replica đã khai. Token, chat id và Prometheus đang là giá trị mặc định thì **bình thường**: sửa ở bước 9. Rule trên là mẫu CPU; thay bằng rule thật của bạn (`docs/05-viet-rule.md`, mẫu: `docs/06-rule-mau.md`). Qua proxy: thêm `telegram_proxies: {enable: true, ipaddr: x, port: 3128}` dưới `default:` (`docs/04-cau-hinh.md`).
 
 ## 6. Kiểm config
 
 ```bash
 alm config check --no-network; echo "exit=$?"
-alm config check; echo "exit=$?"          # also probes Telegram getMe and each Prometheus
 alm rule lint; echo "exit=$?"
 alm notify list
 ```
 
-Kỳ vọng: không có `[FAIL]`. `[WARN] state db database not found` là bình thường trước lần chạy đầu. Với `config check` đầy đủ: bot `getMe` OK, cả 3 endpoint đạt. Token chỉ hiện dạng `123456...UVWX`. Exit 2 (có FAIL) thì sửa config rồi chạy lại, không sang bước sau.
+Kỳ vọng: không có `[FAIL]` ở bản `--no-network`. `[WARN] state db database not found` là bình thường trước lần chạy đầu. Token chỉ hiện dạng `123456...UVWX`. Exit 2 (có FAIL) thì sửa config rồi chạy lại, không sang bước sau.
+
+Bản đầy đủ `alm config check` (thăm dò Telegram `getMe` và từng Prometheus) chỉ chạy khi đã điền token và địa chỉ thật: làm ở bước 9. Với giá trị mặc định nó báo lỗi `getMe` và endpoint down, đó không phải lỗi cài đặt.
 
 ## 7. systemd
 
@@ -250,15 +252,36 @@ alm logs engine -n 30
 ```
 
 Kỳ vọng:
-- `alm status`: `engine pid ..., up ...`, `HEALTH_OK`, mỗi group có đúng 1 endpoint leader, `sender: ... sent 0 failed 0`.
-- `alm endpoint list`: 3 endpoint, 1 leader, 2 standby.
+- `alm status`: `engine pid ..., up ...`, `sender: ... sent 0 failed 0`. Với địa chỉ Prometheus thật: `HEALTH_OK`, mỗi group có đúng 1 endpoint leader. Với địa chỉ mặc định chưa thật: `HEALTH_ERR` kiểu `DS_...` (endpoint down) là **bình thường**; điều cần thấy là engine `up` và không `NOT RUNNING`.
+- `alm endpoint list`: đúng số endpoint đã khai (3 replica: 1 leader, 2 standby).
 - Lần chạy đầu series đã xấu được ghi **im lặng** (baseline), nên không có tin nào.
 - Không có `ERROR` trong `alm logs engine`.
 - `ls -l $H/db` có `$N.sqlite` thuộc user `alm`.
 
 Chờ ít nhất một vòng 30 s sau khi bật; `alm status` thấy `NOT RUNNING` thì xem `journalctl -u alm-supervisor -n 50`.
 
-## 9. Bật gửi thật
+## 9. Điền config thật và bật gửi
+
+Các giá trị mặc định ở bước 0 chỉ để cài và chạy thử. Đổi sang giá trị thật bằng **một trong hai cách** (không cần cài lại, không cần restart):
+
+**Cách A: trên web** (sau bước 10, đăng nhập admin)
+- **Notify → Bots**: sửa bot `tg-main`, dán token thật (để trống ô token = giữ token cũ). Nút *Check getMe* phải báo OK.
+- **Notify → Receivers**: sửa `ops`, đặt chat id và topic thật.
+- **Endpoints & targets → Datasources**: sửa group `CEPH-HCM01`, thêm/xoá/sửa endpoint Prometheus thật, nút *Probe*.
+- **Settings → Sender** hoặc `main.yml`: bật `send_msg` (xem dưới).
+
+**Cách B: sửa file** (web tự hot reload khi sửa qua web; sửa file tay thì reload như dưới)
+
+```bash
+nano "$H/config/$N/notify.yml"      # bot_token, chat_id, topic_id (keep chmod 600, owner alm)
+nano "$H/config/$N/main.yml"        # datasources.prometheus.<group>: [host:port, ...]
+chown alm:alm "$H/config/$N/"*.yml; chmod 600 "$H/config/$N/notify.yml"
+alm config check --no-network; echo "exit=$?"
+alm config check; echo "exit=$?"    # real probe: Telegram getMe and every Prometheus must pass
+alm engine reload --wait
+```
+
+Rồi bật gửi và thử:
 
 ```bash
 alm notify test ops --message "alm deploy test"     # send_msg=false: prints "not sent"
@@ -268,7 +291,7 @@ alm notify test ops --message "alm deploy test"     # a real message must arrive
 alm status
 ```
 
-Kỳ vọng: sau khi bật, tin `[TEST] alm deploy test` đến đúng chat/topic, `alm status` vẫn `HEALTH_OK`, `sender: failed 0`. Không thấy tin: `alm notify list` (đúng chat_id?), `alm logs engine --level warning`. Lỗi sai cú pháp config thì reload bị từ chối và engine **giữ config cũ** (`alm health` báo `cfg_error`).
+Kỳ vọng: `alm config check` đầy đủ không còn `[FAIL]`, sau khi bật, tin `[TEST] alm deploy test` đến đúng chat/topic, `alm status` vẫn `HEALTH_OK`, `sender: failed 0`. Không thấy tin: `alm notify list` (đúng chat_id?), `alm logs engine --level warning`. Lỗi sai cú pháp config thì reload bị từ chối và engine **giữ config cũ** (`alm health` báo `cfg_error`).
 
 Thử một alert thật (tuỳ chọn): sửa một ngưỡng rule thấp xuống, chờ `for` + 1-2 vòng, kiểm `alm alert list --firing` và tin Telegram, rồi trả ngưỡng về. Series đã xấu ngay từ vòng đầu sẽ im lặng (baseline); chỉ chuyển trạng thái sau đó mới báo.
 
