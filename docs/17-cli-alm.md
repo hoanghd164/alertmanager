@@ -459,7 +459,7 @@ host h2
 
 ### `alm notify list|show NAME|test NAME [--message TEXT]`
 
-`test` gửi `[TEST] <text>` thật tới receiver hoặc group (khi `msg.send_msg: false` thì trả OK nhưng "not sent"). Exit 2 nếu có receiver gửi
+`test` gửi `[TEST] <text>` thật tới receiver hoặc group, **kể cả khi `msg.send_msg: false`** (công tắc đó chỉ chặn cảnh báo của engine). Exit 2 nếu có receiver gửi
 lỗi hoặc tên không tồn tại. Token không bao giờ hiện (chỉ `123456...UVWX`).
 
 ```text
@@ -488,7 +488,7 @@ used_by:
 
 $ alm notify test ops --message hi
 sending test message to ops
-  ok   ops: send_msg=false (not sent)
+  ok   ops: ok
 ```
 
 ### `alm silence list [--all] | add ... | rm ID`

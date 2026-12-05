@@ -269,7 +269,7 @@ Các giá trị mặc định ở bước 0 chỉ để cài và chạy thử. �
 - **Notify → Bots**: sửa bot `tg-main`, dán token thật (để trống ô token = giữ token cũ). Nút *Check getMe* phải báo OK.
 - **Notify → Receivers**: sửa `ops`, đặt chat id và topic thật.
 - **Endpoints & targets → Datasources**: sửa group `CEPH-HCM01`, thêm/xoá/sửa endpoint Prometheus thật, nút *Probe*.
-- **Settings → Sender** hoặc `main.yml`: bật `send_msg` (xem dưới).
+- **Settings → Sender → Send messages**: bật công tắc `send_msg` (lưu là có hiệu lực, không cần restart). Hoặc sửa `main.yml` (xem dưới).
 
 **Cách B: sửa file** (web tự hot reload khi sửa qua web; sửa file tay thì reload như dưới)
 
@@ -293,9 +293,9 @@ Rồi `alm config check` lại: dòng `[PASS] bot tg-main` phải hiện. Chưa 
 Rồi bật gửi và thử:
 
 ```bash
-alm notify test ops --message "alm deploy test"     # send_msg=false: prints "not sent"
+alm notify test ops --message "alm deploy test"     # test messages are really sent even while send_msg is false
 sed -i 's/send_msg: false/send_msg: true/' "$H/config/$N/main.yml"
-alm engine reload --wait
+alm engine reload --wait                            # send_msg only gates ALERTS from now on
 alm notify test ops --message "alm deploy test"     # a real message must arrive in the chat
 alm status
 ```
@@ -330,6 +330,23 @@ alm user list
 ```
 
 Kỳ vọng: đăng nhập được, trang Overview hiện project `$N`, mỗi panel có khối "Same from the CLI". Mở ra ngoài mạng (HTTPS reverse proxy) là việc riêng, chưa có hướng dẫn đã kiểm chứng.
+
+### Cho máy khác vào web (không qua SSH tunnel)
+
+Mặc định web chỉ nghe `127.0.0.1`. Hai cách mở ra mạng; **đổi mật khẩu `admin` trước** (xem trên).
+
+**Cách 1: nghe trên một IP nội bộ cụ thể** (nhanh, HTTP thường: mật khẩu đi dạng chữ rõ trong mạng, chỉ dùng trong mạng tin cậy). Không dùng `0.0.0.0` nếu máy có IP public:
+
+```bash
+ip -4 -br addr                                         # pick the INTERNAL address, e.g. 10.10.99.248
+sed -i 's/--host 127.0.0.1/--host 10.10.99.248/' /etc/systemd/system/alm-web.service
+systemctl daemon-reload && systemctl restart alm-web
+ss -ltn | grep ':8780'                                 # must show 10.10.99.248:8780, not 0.0.0.0
+```
+
+Từ máy khác: `http://10.10.99.248:8780`. Muốn chỉ vài máy được vào, thêm luật firewall **chỉ cho cổng 8780** (kiểm `ufw status` hoặc `iptables -S` trước; máy dùng chung với dịch vụ khác thì không đụng luật của họ).
+
+**Cách 2 (khuyên dùng ngoài mạng nội bộ): HTTPS qua nginx.** Giữ `--host 127.0.0.1`, nginx nghe 443 và `proxy_pass http://127.0.0.1:8780`, đặt `web: {cookie_secure: true, trust_proxy: true}` trong `config/projects.yml` rồi restart `alm-web`. Cấu hình mẫu và lưu ý: `docs/11-giao-dien-web.md` §7 (chưa kiểm chứng; đổi cổng 8080 trong ví dụ thành 8780).
 
 ## 11. Test khởi động lại và chịu lỗi
 

@@ -45,7 +45,7 @@ khởi động engine.
 
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
-| `msg.send_msg` | `true` | công tắc tổng; `false` = vẫn render, ghi nhận, **không gửi** | có |
+| `msg.send_msg` | `true` | công tắc tổng cho **cảnh báo**; `false` = vẫn render, ghi nhận, **không gửi**. Tin `[TEST]` (CLI `notify test`, nút Send test) vẫn gửi thật | có |
 | `msg.form_msg` | `markdown` | `markdown` (khối ```` ``` ````), `html` (`<pre>` + escape), `text` (không parse_mode) | có |
 | `msg.queue_max_size` | `1000` | hàng đợi đầy thì tin mới bị **bỏ** (đếm `dropped`) | có |
 | `msg.queue_max_age_seconds` | `900` | tin nằm trong queue quá lâu thì bị bỏ khi tới lượt (đếm `dropped`) | có |

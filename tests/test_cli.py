@@ -445,12 +445,14 @@ class NotifyCmds(CliEnv):
         rc, out, _ = self.run_cli("notify", "show", "ops")
         self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", out)
         self.assertEqual(self.run_cli("notify", "show", "zz")[0], 2)
-        rc, out, _ = self.run_cli("notify", "test", "ops", "--message", "hi")
-        self.assertEqual(rc, 0)
-        self.assertIn("send_msg=false", out)
-        self.assertEqual(self.run_cli("notify", "test", "ghost")[0], 2)
-        rc, d, _ = self.j("notify", "test", "team")
-        self.assertTrue(d[0]["ok"])
+        with mock.patch("alm.channels.telegram.TelegramChannel.send", lambda self, cfg, text, timeout=(5, 10): __import__("alm.channels.base", fromlist=["SendResult"]).SendResult(True, "ok")):                      # no real network: the test message is really sent, so stub the channel
+            rc, out, _ = self.run_cli("notify", "test", "ops", "--message", "hi")
+            self.assertEqual(rc, 0)
+            self.assertNotIn("not sent", out)
+            self.assertIn("ok   ops", out)
+            self.assertEqual(self.run_cli("notify", "test", "ghost")[0], 2)
+            rc, d, _ = self.j("notify", "test", "team")
+            self.assertTrue(d[0]["ok"])
 
 
 class SilenceCmds(CliEnv):

@@ -571,12 +571,13 @@ class GroupsAndNotify(Env):
         self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "ops", "channel": "tg2", "chat_id": -1}, orig_id="zz"), "not_found")
         self.assertEqual(code_of(s.notify_save, c, "receiver", {"id": "newname", "channel": "tg2", "chat_id": -1}, orig_id="ops"), "conflict")   # in use
 
-    def test_notify_test_send_disabled_and_unknown(self):
+    def test_notify_test_is_sent_even_with_send_msg_false_and_unknown_is_not_found(self):
         c = self.ctx()
-        r = s.notify_test(c, "team")
+        with mock.patch("alm.channels.telegram.TelegramChannel.send", lambda self, cfg, text, timeout=(5, 10): __import__("alm.channels.base", fromlist=["SendResult"]).SendResult(True, "ok")):      # send_msg is false in this project; a test message is sent anyway (channel stubbed, no network)
+            r = s.notify_test(c, "team")
         self.assertEqual([x[0] for x in r], ["ops"])
         self.assertTrue(r[0][1])
-        self.assertIn("send_msg=false", r[0][2])
+        self.assertNotIn("not sent", r[0][2])
         self.assertEqual(code_of(s.notify_test, c, "ghost"), "not_found")
         self.assertEqual(code_of(s.bot_check, c, "ghost"), "not_found")
 

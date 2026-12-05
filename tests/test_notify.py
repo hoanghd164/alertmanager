@@ -368,6 +368,15 @@ class TestDelivery(Base):
         self.assertEqual(n.drain_once(), 0)
         self.assertTrue(n.recent()[0]["ok"])
 
+    def test_send_test_is_sent_even_when_send_msg_is_false(self):
+        n = self.mk(net=True, send_msg=False)
+        res = n.send_test("ops-b", "hello")
+        self.assertEqual([(r, ok) for r, ok, _ in res], [("ops-b", True)])
+        self.assertNotIn("not sent", res[0][2])
+        self.assertTrue(any("[TEST] hello" in t for t in self.fake.texts()))    # reached the (fake) Telegram
+        n.submit_text("an alert", ["ops-b"])                                     # while real alerts are still held back
+        self.assertEqual(n.stats()["queued"], 0)
+
     def test_send_test(self):
         n = self.mk(net=True)
         res = n.send_test("team-b", "hello")

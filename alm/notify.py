@@ -575,11 +575,7 @@ class Notifier(object):
                 out.append((name, False, "unknown receiver"))
                 continue
             body = "[TEST] " + text
-            if not self.send_msg:
-                out.append((name, True, "send_msg=false (not sent)"))
-                self._record(name, True, "test: send_msg=false")
-                continue
-            try:
+            try:                                      # a test message is always really sent: send_msg only gates alerts
                 ch = self._channel(cfg["type"])
                 ok, detail = True, "ok"
                 for c in ch.split(body):

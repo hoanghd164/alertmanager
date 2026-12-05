@@ -95,7 +95,7 @@ POST /bot<token>/sendMessage
 ## 4. Tin test
 
 `Notifier.send_test(target, text)` gửi `[TEST] <text>` tới receiver hoặc group, trả về `(receiver, ok, detail)` cho từng
-receiver; `send_msg: false` thì trả OK nhưng "not sent". Kiểm tra token bằng `getMe` (`channels.telegram.getMe`).
+receiver, **luôn gửi thật** kể cả khi `send_msg: false` (công tắc đó chỉ chặn cảnh báo của engine). Kiểm tra token bằng `getMe` (`channels.telegram.getMe`).
 
 CLI: `alm notify list` (bot — token che —, receiver, group, contact), `alm notify show NAME` (kèm rule đang dùng), `alm notify test NAME [--message TEXT]` (gửi tin `[TEST]` thật
 tới receiver hoặc group; exit 2 nếu có receiver lỗi). Web: trang Notify có nút **Send test** và **Check (getMe)** cho bot; Test lab → *Send a [TEST] message*. Token không bao giờ hiện lại sau khi lưu
