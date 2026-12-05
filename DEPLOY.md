@@ -64,13 +64,14 @@ apt update && apt install -y git python3-venv
 [ ! -e "$H/alm" ] && git clone "$REPO" /tmp/alm-src && cp -a /tmp/alm-src/{alm,bin,requirements.txt} "$H"/ \
   && git -C /tmp/alm-src log --oneline -1            # must equal the commit you pushed
 chown -R alm:alm "$H"
-sudo -u alm python3 -m venv "$H/venv"
-sudo -u alm "$H/venv/bin/pip" install -r "$H/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
-sudo -u alm "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
+runuser -u alm -- python3 -m venv "$H/venv"
+runuser -u alm -- "$H/venv/bin/pip" install -r "$H/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
+runuser -u alm -- "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
 ls "$H" "$H/bin"
-```
 
-Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
+# Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
+rm -rf /tmp/alm-src
+```
 
 ## 4. Lệnh `alm` cho root
 
@@ -80,7 +81,9 @@ Engine/web chạy bằng user `alm`; nếu root chạy `alm` trực tiếp, file
 id alm && test -x "$H/bin/alm"                      # user from step 2 and code from step 3 must exist first
 cat > /usr/local/bin/alm <<EOF
 #!/bin/sh
-exec sudo -u alm env ALM_HOME=$H $H/bin/alm "\$@"
+# root -> run as user alm (runuser needs no password and no sudo); alm itself -> run directly
+if [ "\$(id -u)" = 0 ]; then exec runuser -u alm -- env ALM_HOME=$H $H/bin/alm "\$@"; fi
+exec env ALM_HOME=$H $H/bin/alm "\$@"
 EOF
 chmod 755 /usr/local/bin/alm
 cat /usr/local/bin/alm
