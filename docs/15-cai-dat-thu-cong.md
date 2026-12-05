@@ -1,8 +1,6 @@
-# 15 · Đóng gói và cài đặt thủ công
+# 15 · Cài đặt thủ công
 
-**Đóng gói `.deb`: chưa làm (quyết định 2026-12-05).** Chưa có gói `.deb` cho `alm`. Thư mục `packaging/`, `build-deb.sh`, `release.sh`,
-`deploy.sh` và `dist/tgalert_1.0.0_amd64.deb` là của engine cũ (`tgalert`), **không** dùng cho `alm` và không được kiểm chứng với `alm`.
-Khi nào làm lại sẽ ghi vào đây; trước đó cài từ mã nguồn như dưới.
+Cài từ mã nguồn + virtualenv. Quy trình từng bước kèm kiểm tra: [DEPLOY.md](../DEPLOY.md). Dưới đây là bố cục và unit mẫu.
 
 ## 1. Bố cục cài đặt thủ công
 
@@ -31,7 +29,7 @@ sudo chmod 700 /opt/alm/db                 # chứa .web_secret và DB
 Cài thư viện bằng `pip install -r requirements.txt` (kèm `waitress` nếu muốn). Thư viện `alm` import thực tế: `flask`, `requests`, `yaml`
 (PyYAML), `ruamel.yaml`; `waitress` tuỳ chọn. Python ≥ 3.8 (đã chạy test trên 3.10 và 3.12).
 
-Sau đó tạo `config/projects.yml` và project đầu tiên (`alm project create`, hoặc sao chép/`alm config migrate`, [18](18-migrate-tu-ban-cu.md)), rồi:
+Sau đó tạo `config/projects.yml` và project đầu tiên (`alm project create`), rồi:
 
 ```bash
 sudo -u alm env ALM_HOME=/opt/alm /opt/alm/bin/alm config check
@@ -123,7 +121,7 @@ Ghi chú:
 - `ReadWritePaths` phải gồm `config/` vì web/CLI ghi YAML (có `.backup/`, `.lock`, file tạm cùng thư mục). `ProtectSystem=strict` chặn mọi chỗ khác.
 - Hai dịch vụ dùng chung DB SQLite (WAL) nên phải cùng user và cùng `ALM_HOME`.
 - Log của `alm web` đi ra stderr ⇒ journald (`journalctl -u alm-web`); supervisor vừa ghi `log/supervisor.log` vừa ra stderr.
-- **Không** chạy `alm engine run -p X` (hoặc `run.py`) song song với supervisor đã bật `X`: gửi tin trùng.
+- **Không** chạy `alm engine run -p X` song song với supervisor đã bật `X`: gửi tin trùng.
 - Bật: `sudo systemctl daemon-reload && sudo systemctl enable --now alm-supervisor alm-web`. Kiểm sau cài: `alm status`, `alm health`, mở console (đổi mật khẩu `admin`).
 - Nếu engine cần ra internet qua proxy, đặt trong `main.yml` (`telegram_proxies`/`datasource_policy.proxies`, [04](04-cau-hinh.md)), không phải ở unit.
 

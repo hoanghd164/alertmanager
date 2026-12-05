@@ -22,7 +22,6 @@ cd /path/to/alertmanager
 | `test_cli` | mọi nhóm lệnh `alm` qua `cli.main(argv)` với stdout/stderr bắt được và exit code |
 | `test_web`, `test_auth` | API Flask: đăng nhập, CSRF, viewer chỉ đọc, throttle, đổi mật khẩu; băm mật khẩu |
 | `test_supervisor` | vòng đời tiến trình con: restart/backoff, treo, hot reload registry, tắt êm |
-| `test_migrate` | `alm config migrate` |
 | `test_bench_smoke` | harness `bench/` chạy ở quy mô nhỏ |
 | `test_docs_examples` | ví dụ trong `docs/*.md` (§2) |
 

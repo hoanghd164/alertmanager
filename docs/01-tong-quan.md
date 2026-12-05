@@ -1,8 +1,7 @@
 # 01 · Tổng quan và kiến trúc
 
 Tài liệu này mô tả engine cảnh báo `alm` (package `alm/`): đọc số liệu từ Prometheus, quyết định
-trạng thái cảnh báo bằng state machine, gửi tin qua Telegram. Engine cũ (`run.py`, `web.py`,
-`store.py`, JSON/Mongo, rule `!=`/compare, `verify N`) đã bị thay thế; không còn trong tài liệu này.
+trạng thái cảnh báo bằng state machine, gửi tin qua Telegram.
 
 Quy ước: điều gì chưa kiểm chứng trong code/test được ghi `(chưa kiểm chứng)`.
 
@@ -145,7 +144,7 @@ Công cụ vận hành:
   Tham chiếu đầy đủ kèm đầu ra thật: [17](17-cli-alm.md).
 - **Web console** (`alm web`): overview, alerts, rules (editor + lint + simulate), endpoints/targets, notify, silences, logs, test lab, settings:
   [11](11-giao-dien-web.md). Web và CLI dùng chung lớp `alm/service.py`.
-- Cài đặt thủ công và systemd unit mẫu: [15](15-goi-deb.md) (chưa có gói `.deb`). Chuyển từ engine cũ: [18](18-migrate-tu-ban-cu.md).
+- Cài đặt thủ công và systemd unit mẫu: [15](15-cai-dat-thu-cong.md).
   Kiểm thử và số đo benchmark: [19](19-kiem-thu-va-benchmark.md).
 
 

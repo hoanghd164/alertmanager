@@ -1,6 +1,6 @@
 # 16 · Flow chi tiết: `levels` và `states`
 
-Thay cho tài liệu "flow compare" của engine cũ (`!=`, `==`, các dạng compare không còn). Engine mới chỉ có hai loại rule:
+Engine có hai loại rule:
 
 - **`levels`**: giá trị số so với các ngưỡng (`when: >= | > | < | <=`).
 - **`states`**: giá trị rời rạc (0/1, mã HTTP) ánh xạ sang tên + severity; "khác X" được viết bằng cách liệt kê state xấu (`bad`).

@@ -45,7 +45,7 @@ Quy tắc tự động của `alm/projects.py`:
 - Thư mục thêm tay xuất hiện trong registry ở trạng thái tắt; thư mục bị xoá tay biến khỏi registry.
 - Ghi registry dùng khoá `fcntl` (`config/.projects.lock`) + ghi atomic.
 - Tài khoản đăng nhập web không còn nằm trong `projects.yml`: lưu ở bảng `users` của SQLite
-  (xem [11](11-giao-dien-web.md)). `set_auth` trong `projects.py` là phần còn lại của bản cũ.
+  (xem [11](11-giao-dien-web.md)).
 
 ## 3. Tạo, sao chép, xoá
 

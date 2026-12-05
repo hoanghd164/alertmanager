@@ -6,8 +6,7 @@
 It has a CLI (`alm`) and a bilingual (EN/VI) web console. There is no Prometheus Alertmanager and no rule file in Prometheus:
 rules are YAML files of this project, hot reloaded when you edit them (by hand, through the CLI, or in the console).
 
-> The previous engine (`run.py`, `web.py`, Mongo/JSON state) is replaced by the `alm` package. To move an old project over,
-> see [docs/18](docs/18-migrate-tu-ban-cu.md). Packaging as `.deb` is **not done** (decision 2026-12-05); install from source.
+Install from source: see [DEPLOY.md](DEPLOY.md) (step by step) and [docs/15](docs/15-cai-dat-thu-cong.md).
 
 ## Concepts in ten lines
 
@@ -69,7 +68,7 @@ sudo -u alm /opt/alm/venv/bin/pip install flask requests pyyaml ruamel.yaml wait
 sudo -u alm env ALM_HOME=/opt/alm /opt/alm/bin/alm config check
 ```
 
-Layout, and example systemd units for `alm supervisor` and `alm web` with a dedicated user and hardening options (examples, not tested): [docs/15](docs/15-goi-deb.md).
+Layout, and example systemd units for `alm supervisor` and `alm web` with a dedicated user and hardening options (examples, not tested): [docs/15](docs/15-cai-dat-thu-cong.md).
 Do not run `alm engine run -p X` next to a supervisor that already runs project `X` (duplicate messages).
 
 ## Run the tests
@@ -97,4 +96,4 @@ Conditions and caveats: [docs/19](docs/19-kiem-thu-va-benchmark.md).
 | [docs/07](docs/07-co-che-canh-bao.md), [08](docs/08-chong-spam.md), [16](docs/16-flow-levels-states.md) | state machine, anti-spam, why a message was or was not sent |
 | [docs/09](docs/09-nguon-du-lieu.md), [10](docs/10-notify.md) | datasources and failover, notify |
 | [docs/12](docs/12-log-va-luu-tru.md), [14](docs/14-van-hanh.md) | logs and storage, operations and troubleshooting |
-| [docs/15](docs/15-goi-deb.md), [18](docs/18-migrate-tu-ban-cu.md), [19](docs/19-kiem-thu-va-benchmark.md) | manual install, migration from the old engine, tests and benchmark |
+| [docs/15](docs/15-cai-dat-thu-cong.md), [19](docs/19-kiem-thu-va-benchmark.md) | manual install, tests and benchmark |

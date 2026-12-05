@@ -35,9 +35,9 @@ hoặc `$ALM_PYTHON`). Tương đương: `python -m alm ...`.
 | Mã | Nghĩa |
 |---|---|
 | 0 | OK |
-| 1 | WARN (health `HEALTH_WARN`, `config check` có WARN, `rule lint` có cảnh báo, `target coverage` có job không ai giám sát, `config migrate` có mục không chuyển được) |
+| 1 | WARN (health `HEALTH_WARN`, `config check` có WARN, `rule lint` có cảnh báo, `target coverage` có job không ai giám sát) |
 | 2 | ERR / CRIT, hoặc yêu cầu thất bại (không tìm thấy, xung đột, engine chết, DB hỏng...) |
-| 3 | lỗi cách dùng (sai tham số, giá trị không hợp lệ, project không nạp được, `config migrate` từ chối ghi đè) |
+| 3 | lỗi cách dùng (sai tham số, giá trị không hợp lệ, project không nạp được) |
 | 130 | Ctrl+C |
 
 Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` in `{"error": {"code", "message", "details"}}` ra stdout. Mã lỗi
@@ -57,7 +57,7 @@ Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` 
 | Nhóm | Lệnh |
 |---|---|
 | Trạng thái | `status`, `health [detail]`, `watch`, `top` |
-| Config | `config check|show|diff|migrate` |
+| Config | `config check|show|diff` |
 | Rule | `rule list|show|find|lint|test|simulate`, `sim FILE` |
 | Alert | `alert list|show` |
 | Datasource | `endpoint list|show|check|history|stats|maintenance|clear` (bí danh `ds`), `target summary|list|coverage|show` |
@@ -212,24 +212,6 @@ running: 3 rules
 no differences against the last backup
 ```
 
-### `alm config migrate --from LEGACY_DIR --to NEW_DIR [--overwrite]`
-
-Chuyển một thư mục project của engine cũ sang định dạng `alm`. Không cần project/DB (không dựng context). Hướng dẫn đầy đủ:
-[18](18-migrate-tu-ban-cu.md). Exit 0 nếu chuyển hết, 1 nếu có mục không chuyển được, 2 nếu kết quả không qua lint, 3 nếu đích đã
-có `main.yml` (từ chối ghi đè; thêm `--overwrite` để cho phép) hoặc nguồn không đọc được.
-
-```text
-$ alm config migrate --from /srv/legacy --to /srv/alm-demo/new/mig
-converted 1 rule(s), skipped 1; wrote main.yml, rules/main-rules.yml, notify.yml into /srv/alm-demo/new/mig
-notify.yml holds the bot tokens (mode 0600); they are not shown here
-  NOT CONVERTED: rule 'Old Style' (main.yml) uses the old compare/values/alerts format: rewrite it as `levels` (numbers) or `states`+`bad` (names) - skipped
-next: alm -c /srv/alm-demo/new -p mig config check
-(exit 1)
-
-$ alm config migrate --from /srv/legacy --to /srv/alm-demo/new/mig      # chạy lần hai
-alm: /srv/alm-demo/new/mig already contains main.yml (refusing to overwrite; remove it or pick another --to)
-(exit 3)
-```
 
 ## 5. Rule
 

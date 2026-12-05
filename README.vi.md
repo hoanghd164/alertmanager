@@ -6,8 +6,7 @@
 Có CLI (`alm`) và web console hai ngôn ngữ (EN/VI). Không dùng Prometheus Alertmanager, không cần file rule của Prometheus:
 rule là các file YAML của project này, hot reload khi sửa (sửa tay, qua CLI hoặc trong console).
 
-> Engine cũ (`run.py`, `web.py`, state Mongo/JSON) đã được thay bằng package `alm`. Chuyển project cũ sang: [docs/18](docs/18-migrate-tu-ban-cu.md).
-> Đóng gói `.deb` **chưa làm** (quyết định 2026-12-05); cài từ mã nguồn.
+Cài từ mã nguồn: xem [DEPLOY.md](DEPLOY.md) (từng bước) và [docs/15](docs/15-cai-dat-thu-cong.md).
 
 ## Khái niệm trong mười dòng
 
@@ -69,7 +68,7 @@ sudo -u alm /opt/alm/venv/bin/pip install flask requests pyyaml ruamel.yaml wait
 sudo -u alm env ALM_HOME=/opt/alm /opt/alm/bin/alm config check
 ```
 
-Bố cục và systemd unit mẫu cho `alm supervisor` và `alm web` với user riêng và hardening (ví dụ, chưa kiểm chứng): [docs/15](docs/15-goi-deb.md).
+Bố cục và systemd unit mẫu cho `alm supervisor` và `alm web` với user riêng và hardening (ví dụ, chưa kiểm chứng): [docs/15](docs/15-cai-dat-thu-cong.md).
 Đừng chạy `alm engine run -p X` song song với supervisor đã chạy project `X` (gửi tin trùng).
 
 ## Chạy test
@@ -97,4 +96,4 @@ Trên máy lab dùng chung cùng cấu hình chậm hơn (trung bình 1,92 s và
 | [docs/07](docs/07-co-che-canh-bao.md), [08](docs/08-chong-spam.md), [16](docs/16-flow-levels-states.md) | state machine, chống spam, vì sao có/không có tin |
 | [docs/09](docs/09-nguon-du-lieu.md), [10](docs/10-notify.md) | datasource và failover, notify |
 | [docs/12](docs/12-log-va-luu-tru.md), [14](docs/14-van-hanh.md) | log và lưu trữ, vận hành và xử lý sự cố |
-| [docs/15](docs/15-goi-deb.md), [18](docs/18-migrate-tu-ban-cu.md), [19](docs/19-kiem-thu-va-benchmark.md) | cài thủ công, chuyển từ engine cũ, test và benchmark |
+| [docs/15](docs/15-cai-dat-thu-cong.md), [19](docs/19-kiem-thu-va-benchmark.md) | cài thủ công, test và benchmark |

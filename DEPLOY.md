@@ -77,6 +77,7 @@ Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
 Engine/web chạy bằng user `alm`; nếu root chạy `alm` trực tiếp, file DB (`-wal`, `-shm`) và YAML mới sẽ thuộc root và service sẽ không ghi được. Wrapper luôn chạy bằng user `alm`:
 
 ```bash
+id alm && test -x "$H/bin/alm"                      # user from step 2 and code from step 3 must exist first
 cat > /usr/local/bin/alm <<EOF
 #!/bin/sh
 exec sudo -u alm env ALM_HOME=$H $H/bin/alm "\$@"

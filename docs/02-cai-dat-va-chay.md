@@ -11,8 +11,6 @@
 | SQLite | ≥ 3.24 (WAL) |
 | Mạng | engine → Prometheus (`host:port` của từng replica), engine → `api.telegram.org` (hoặc qua proxy) |
 
-Không cần MongoDB (engine cũ dùng, `alm` không dùng).
-
 ## 2. Cấu hình tối thiểu
 
 Một project cần ba file. Ví dụ chạy được (token và chat id là giá trị giả; thay bằng của bạn).
@@ -104,8 +102,8 @@ Các cách chạy (tham chiếu: [17 §10](17-cli-alm.md#10-điều-khiển-engi
 | `alm supervisor` | một engine con cho **mỗi project `enabled`**; hot reload `projects.yml`; engine chết thì khởi động lại với backoff 5 → 60 s; engine treo thì bị kill và dựng lại; ghi `log/supervisor.log` |
 | `alm web [--host H] [--port P]` | web console, mặc định `127.0.0.1:8080` ([11](11-giao-dien-web.md)) |
 
-Cài đặt: hiện **chưa có gói `.deb`**; cài từ mã nguồn + virtualenv, kèm systemd unit mẫu có user riêng và hardening (chưa kiểm chứng) ở [15](15-goi-deb.md).
-Kiểm sau cài: `alm config check`, `alm status`, `alm health`. Gỡ cài đặt: dừng dịch vụ rồi xoá thư mục cài đặt sau khi sao lưu `config/` và `db/` ([15 §3](15-goi-deb.md#3-nâng-cấp-và-gỡ)).
+Cài đặt: từ mã nguồn + virtualenv (từng bước: [DEPLOY.md](../DEPLOY.md)), kèm systemd unit mẫu có user riêng và hardening (chưa kiểm chứng) ở [15](15-cai-dat-thu-cong.md).
+Kiểm sau cài: `alm config check`, `alm status`, `alm health`. Gỡ cài đặt: dừng dịch vụ rồi xoá thư mục cài đặt sau khi sao lưu `config/` và `db/` ([15 §3](15-cai-dat-thu-cong.md#3-nâng-cấp-và-gỡ)).
 
 Quy tắc an toàn:
 

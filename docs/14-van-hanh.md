@@ -106,10 +106,8 @@ sqlite3 -readonly db/vng.sqlite "select datetime(ts,'unixepoch','localtime'), gr
 5. Sau khởi động: state được nạp lại từ DB; `baseline` còn nguyên nên series xấu mới vẫn báo; entry `pending` tiếp tục đếm.
 6. Đổi kiểu schema chưa có công cụ migrate (schema hiện tại là phiên bản 1).
 
-Nâng cấp hiện làm thủ công (chưa có gói `.deb`: [15](15-goi-deb.md)): `alm db backup` + sao chép `config/` trước, dừng dịch vụ, thay mã, `alm config check`, khởi động lại; giữ nguyên `config/` và `db/`.
+Nâng cấp hiện làm thủ công ([15](15-cai-dat-thu-cong.md)): `alm db backup` + sao chép `config/` trước, dừng dịch vụ, thay mã, `alm config check`, khởi động lại; giữ nguyên `config/` và `db/`.
 
-Chuyển từ engine cũ (`run.py`): `alm config migrate --from <thư mục project cũ> --to <thư mục mới>` chuyển config (rule cũ dạng `compare`/`values` phải viết lại); state cũ **không** được chuyển,
-engine mới dựng lại state và dùng baseline để không báo lại sự cố đang có. Quy trình cutover, danh sách không chuyển được và rollback: [18](18-migrate-tu-ban-cu.md).
 
 ## 5. Năng lực
 
