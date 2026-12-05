@@ -392,7 +392,25 @@ class Routes(Base):
         self.assertEqual(self.admin.delete("/api/endpoints/groups/nope").status_code, 404)
         self.assertIsInstance(self.ok(self.admin.get("/api/endpoints/history?days=1&limit=99999")), list)
         self.assertIsInstance(self.ok(self.admin.get("/api/endpoints/stats?days=999999")), list)
+        for since in ("24h", "7d", "1h", "1700000000", "2026-01-01T00:00:00"):         # the Overview page sends "24h" (regression: "since must be a number")
+            self.assertIsInstance(self.ok(self.admin.get("/api/endpoints/history?since=%s&limit=50" % since)), list, since)
+        self.assertEqual(self.admin.get("/api/endpoints/history?since=garbage").status_code, 400)
         self.assertIn("items", self.ok(self.admin.get("/api/targets?down_only=1")))
+
+    def test_host_lookup(self):
+        self.env.db.put_targets("G1", [{"labels": {"job": "node", "instance": "10.1.1.1:9100", "hostname": "h1"}, "health": "up"},
+                                       {"labels": {"job": "node", "instance": "10.1.1.2:9100", "hostname": "h2"}, "health": "down", "lastError": "refused"}])
+        r = self.ok(self.admin.get("/api/targets/host?host=h2"))
+        self.assertEqual([i["instance"] for i in r["items"]], ["10.1.1.2:9100"])
+        self.assertEqual(r["items"][0]["last_error"], "refused")
+        self.assertIn("parent_rules", r)
+        self.assertEqual(len(self.ok(self.admin.get("/api/targets/host?host=10.1.1.1:9100"))["items"]), 1)      # by instance too
+        self.assertEqual(self.admin.get("/api/targets/host?host=nobody").status_code, 404)
+        self.assertEqual(self.admin.get("/api/targets/host").status_code, 400)
+        self.assertEqual(self.admin.get("/api/targets/host?host=%20").status_code, 400)
+        v = self.viewer()
+        self.assertEqual(len(self.ok(v.get("/api/targets/host?host=h1&refresh=1"))["items"]), 1)              # a viewer never triggers a live fetch
+        self.assertEqual(Client(self.app).get("/api/targets/host?host=h1").status_code, 401)
 
     def test_notify_crud_and_masking(self):
         n = self.ok(self.admin.get("/api/notify"))

@@ -42,7 +42,33 @@
       var grid = '<div class="grid g-2"><div class="card"><div class="card-head"><h3>' + T('Down now') + '</h3></div><div class="feed">' + (down.map(function (d) { return '<div class="it"><time>' + esc(d.group) + '</time><div><b>' + esc(d.hostname || d.instance) + '</b> ' + esc(d.job) + ' · ' + esc(d.last_error || d.health) + '</div></div>'; }).join('') || '<span class="muted">' + T('Nothing is down.') + '</span>') + '</div></div>' +
         '<div class="card"><div class="card-head"><h3>' + T('Coverage') + '</h3></div>' + (cov.map(function (c) { return '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('<b>{j}</b> has no parent rule: its targets can die silently.', { j: esc(c.job) }) + '</div></div>'; }).join('') +
           r.coverage.filter(function (c) { return c.watched; }).map(function (c) { return '<div class="banner info" style="margin-bottom:10px">' + icon('check') + '<div>' + T('<b>{j}</b> is covered by {r}.', { j: esc(c.job), r: esc(c.parent_rules.join(', ')) }) + '</div></div>'; }).join('') || (cov.length ? '' : '<span class="muted">—</span>')) + '</div></div>';
-      return head + sum + grid;
+      return lookupCard() + head + sum + grid;
+    });
+  }
+  function lookupCard() {
+    return '<div class="card" style="margin-bottom:20px"><div class="card-head"><h3>' + T('Look up a host') + '</h3></div>' +
+      '<div class="row" style="flex-wrap:wrap"><input id="hostq" class="mono grow" style="height:38px;border:1px solid var(--line);border-radius:10px;padding:0 10px;background:var(--card);min-width:240px" placeholder="' + esc(T('Hostname or instance, e.g. ceph-01 or 10.0.0.5:9100')) + '" value="' + esc(HOSTQ) + '">' +
+      '<button class="btn primary" id="hostgo">' + icon('search') + ' ' + T('Look up') + '</button></div><div id="hostout" style="margin-top:12px"></div></div>';
+  }
+  function hostResult(r) {
+    var rows = r.items.map(function (i) {
+      return { c: [esc(i.group), esc(i.job), '<span class="mono">' + esc(i.instance) + '</span>', i.health === 'up' ? badge('ok', T('up')) : badge('critical', i.health), '<span class="muted">' + esc(i.last_error || '') + '</span>'] };
+    });
+    var parents = r.parent_rules.length ? r.parent_rules.map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') :
+      '<div class="banner" style="margin:0">' + icon('alert') + '<div>' + T('No rule watches this host’s job: its targets can die silently.') + '</div></div>';
+    var alerts = r.parent_alerts.length ? '<div class="muted" style="margin:10px 0 4px">' + T('Open alerts on the parent rules') + '</div>' + r.parent_alerts.map(function (a) {
+      return '<div><span class="pill">' + esc(a.rule) + '</span> ' + esc(a.state) + ' · ' + esc(a.group) + '</div>'; }).join('') : '';
+    var held = r.held_children.length ? '<div class="muted" style="margin:10px 0 4px">' + T('Child alerts held because of them') + '</div>' + r.held_children.map(function (c) {
+      return '<div><span class="pill">' + esc(c.rule) + '</span> <span class="mono">' + esc(Object.keys(c.labels || {}).map(function (k) { return k + '=' + c.labels[k]; }).join(', ')) + '</span></div>'; }).join('') : '';
+    return '<div class="tablewrap">' + table([T('Group'), T('Job'), T('Instance'), T('Health'), T('Last error')], rows) + '</div>' +
+      '<div class="muted" style="margin:12px 0 4px">' + T('Parent rules (they watch this job)') + '</div>' + parents + alerts + held;
+  }
+  function lookupHost() {
+    var q = document.getElementById('hostq'), out = document.getElementById('hostout'); if (!q || !out) return;
+    HOSTQ = q.value.trim(); if (!HOSTQ) { out.innerHTML = ''; return; }
+    out.innerHTML = skeleton(2, 3);
+    API.get('/api/targets/host', { host: HOSTQ }, { quiet: true }).then(function (r) { out.innerHTML = hostResult(r); hydrate(out); }, function (e) {
+      out.innerHTML = '<div class="banner' + (e.status === 404 ? ' info' : ' crit') + '">' + icon(e.status === 404 ? 'eye' : 'alert') + '<div>' + (e.status === 404 ? T('No target matches “{h}”.', { h: esc(HOSTQ) }) : esc(e.message)) + '</div></div>';
     });
   }
   function histView() {
@@ -62,6 +88,7 @@
       })) : '<div class="empty"><div class="big">📊</div>' + T('No statistics yet.') + '</div>') + '</div></div>';
     });
   }
+  var HOSTQ = '';
   var VIEWS = { ds: dsView, targets: targetsView, hist: histView, stats: statsView };
   var refreshPanel = function () { return reload('#panel', VIEWS[T_]); };
 
@@ -115,10 +142,12 @@
     if (admin()) document.getElementById('addg').onclick = function () { grpForm(null); };
     document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; API.post('/api/endpoints/probe', {}).then(function (r) { probeToast(r); b.disabled = false; refreshPanel(); }, function () { b.disabled = false; }); };
     var panel = document.getElementById('panel');
+    panel.onkeydown = function (e) { if (e.key === 'Enter' && e.target.id === 'hostq') { e.preventDefault(); lookupHost(); } };
     panel.onchange = function (e) {
       if (e.target.id === 'hg') { HG = e.target.value; refreshPanel(); } if (e.target.id === 'sd') { DAYS = Number(e.target.value); refreshPanel(); }
     };
     panel.onclick = function (e) {
+      if (e.target.closest('#hostgo')) { lookupHost(); return; }
       if (e.target.closest('#trefresh')) { API.get('/api/targets', { refresh: true }).then(function () { refreshPanel(); }); return; }
       var card = e.target.closest('[data-g]'); if (!card || T_ !== 'ds') return;
       var g = GROUPS.filter(function (x) { return x.name === card.dataset.g; })[0], ga = e.target.closest('[data-ga]'), tr = e.target.closest('tr[data-ep]'), a = e.target.closest('[data-act]');

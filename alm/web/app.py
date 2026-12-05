@@ -492,7 +492,7 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/endpoints/history")
     def r_ep_hist(ctx):
-        return service.endpoint_history(ctx, since=fparam("since"), group=sparam("group"),
+        return service.endpoint_history(ctx, since=sparam("since", 64), group=sparam("group"),      # "24h", "7d", epoch or ISO: the service parses it
                                         limit=iparam("limit", 200, 1, 2000))
 
     @api("/api/endpoints/stats")
@@ -540,6 +540,15 @@ def create_app(base=None, config_dir=None):
         live = bparam("refresh") and g.user["role"] == "admin"      # a live fetch hits Prometheus: admins only
         return service.targets(ctx, group=sparam("group"), down_only=bparam("down_only"), host=sparam("host"),
                                refresh=live, job=sparam("job"))
+
+    @api("/api/targets/host")
+    def r_target_host(ctx):
+        """Look one host up: its targets, the rules that watch its job, their open alerts and the child alerts held because of them."""
+        host = sparam("host", 200)
+        if not host or not host.strip():
+            raise ApiError("invalid", "host is required", 400)
+        live = bparam("refresh") and g.user["role"] == "admin"
+        return service.target_show(ctx, host.strip(), group=sparam("group"), refresh=live)
 
     # ---- notify
     @api("/api/notify")

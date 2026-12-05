@@ -97,3 +97,4 @@ Conditions and caveats: [docs/18](docs/18-kiem-thu-va-benchmark.md).
 | [docs/09](docs/09-nguon-du-lieu.md), [10](docs/10-notify.md) | datasources and failover, notify |
 | [docs/12](docs/12-log-va-luu-tru.md), [14](docs/14-van-hanh.md) | logs and storage, operations and troubleshooting |
 | [docs/15](docs/15-cai-dat-thu-cong.md), [18](docs/18-kiem-thu-va-benchmark.md) | manual install, tests and benchmark |
+| [docs/19](docs/19-huong-dan-theo-viec.md) | task guide: how to do each job in the console and with the CLI (Vietnamese) |

@@ -25,6 +25,7 @@ Quy ước: `(chưa kiểm chứng)` = không xác nhận được trong code/te
 | 16 | [Flow `levels` và `states`](16-flow-levels-states.md) | vì sao có/không có tin, khởi động lại, `silence_existing`, No data |
 | 17 | [CLI `alm`](17-cli-alm.md) | mọi lệnh, cờ, exit code, đầu ra thật |
 | 18 | [Kiểm thử và benchmark](18-kiem-thu-va-benchmark.md) | chạy test, bench, e2e, quy trình máy lab, số đo thật |
+| 19 | [Hướng dẫn theo việc (web và CLI)](19-huong-dan-theo-viec.md) | muốn làm việc X thì bấm gì trên web, gõ lệnh gì trên CLI; 18 bài ngắn |
 
 ## Tra nhanh
 
