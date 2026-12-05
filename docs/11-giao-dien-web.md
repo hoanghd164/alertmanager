@@ -4,7 +4,7 @@ Console là một ứng dụng Flask (`alm/web/app.py`) phục vụ JSON API (`/
 không build, không CDN, chạy offline). Mọi route là lớp bọc mỏng trên `alm/service.py` (cùng lớp mà [CLI `alm`](17-cli-alm.md) dùng), nên
 việc gì làm được trên web đều có lệnh CLI tương ứng; **mỗi panel chi tiết có khối "Same from the CLI"** cho biết lệnh đó.
 
-Ảnh chụp mock-up (dữ liệu giả, từ giai đoạn thiết kế) nằm ở `web-mockup/shots/*.png`; trang thật có thể khác chi tiết nhỏ. Mô tả dưới đây lấy từ code.
+Mô tả dưới đây lấy từ code của `alm/web/` (các bản mock-up thiết kế đã được gỡ khỏi repo).
 
 ## 1. Chạy
 

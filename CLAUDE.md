@@ -1,15 +1,18 @@
-# Alertmanager (Prometheus → Telegram) — đọc trước khi làm
+# alm (Prometheus -> Telegram alert engine) - read before working
 
-1. Đọc `memory/README.md` (mục lục + thứ tự đọc), rồi `memory/MEMORY.md` (trạng thái, quyết định, nhật ký).
-2. Lỗi còn mở / lịch sử review: `memory/REVIEW.md`. Kế hoạch đang làm: `memory/PLAN.md`.
-3. Logic engine (flow, state machine, các dạng compare): `memory/LOGIC.md` + `docs/16-flow-compare.md`.
+1. Read `memory/README.md` (index + reading order), then `memory/MEMORY.md` (state, decisions, journal).
+2. Open issues / review history: `memory/REVIEW.md`. Plan: `memory/PLAN.md`. Frozen spec: `memory/ARCH.md`, `memory/API.md`, `memory/CLI_DESIGN.md`, `memory/WEB_DESIGN.md`.
+3. Admin docs (Vietnamese): `docs/`. Flow/levels/states: `docs/16-flow-levels-states.md`. CLI: `docs/17-cli-alm.md`.
+4. `memory/LOGIC.md` describes the OLD engine (removed from the tree; kept only as history).
 
-Quy tắc cứng:
-- Ưu tiên **ổn định và performance** trước, web/tính năng sau (người dùng chốt 2026-12-05).
-- Mọi thay đổi hành vi engine phải có `Case` mới trong `demo/test_rules.py`; chạy `./demo/run_demo.sh test` (hoặc `~/.venvs/alertmanager-demo/bin/python demo/test_rules.py`) trước khi báo xong.
-- Thay đổi hành vi → cập nhật `docs/*.md` tương ứng (tiếng Việt) và README nếu cần.
-- Kết thúc mỗi chat có thay đổi (code, config, quyết định, review): **cập nhật `memory/MEMORY.md`** (Trạng thái + 1 dòng Nhật ký) và `memory/REVIEW.md` nếu đụng tới lỗi.
-- Code, comment, log, chuỗi echo bằng **tiếng Anh**. Trả lời người dùng bằng tiếng Việt.
-- `config/test` là config CỐ ĐỊNH cho test suite — không sửa để thử nghiệm. `config/demo` là sân chơi của người dùng (có thể gửi Telegram thật).
-- Không đưa bot token / mật khẩu vào git, memory, docs. tar từ Mac phải có `COPYFILE_DISABLE=1`.
-- Không chạy `run.py --project X` song song với supervisor đã bật X (gửi trùng).
+Hard rules:
+- Stability and performance first, features after (user decision 2026-12-05).
+- Any engine behaviour change needs a new test (`tests/test_statemachine.py` / `tests/test_engine.py`). Run
+  `python3.12 -m unittest discover -s tests` (needs flask, requests, pyyaml, ruamel.yaml, `hashlib.scrypt`) before reporting done.
+- Behaviour change -> update the matching `docs/*.md` (Vietnamese) and README if needed.
+- At the end of every chat that changes code, config, decisions or review state: update `memory/MEMORY.md` (state + one journal line), and `memory/REVIEW.md` if it touches a defect.
+- Code, comments, logs, echo strings in English. Reply to the user in Vietnamese.
+- Never put bot tokens or passwords into git, memory or docs. `config/` (real projects) is git-ignored. `tar` from the Mac needs `COPYFILE_DISABLE=1`.
+- Never run two engines for the same project at once (duplicate sends).
+- The old engine (run.py, web.py, Mongo/JSON state), demo/, packaging (.deb), web mock-ups and Codex review harness were removed on 2026-12-05;
+  a backup tarball lives outside the repo. Git history holds the tracked parts.
