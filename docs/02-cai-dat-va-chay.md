@@ -11,7 +11,7 @@
 | SQLite | ≥ 3.24 (WAL) |
 | Mạng | engine → Prometheus (`host:port` của từng replica), engine → `api.telegram.org` (hoặc qua proxy) |
 
-Không cần MongoDB. `pymongo` trong `requirements.txt` là của engine cũ và không còn được `alm` dùng.
+Không cần MongoDB (engine cũ dùng, `alm` không dùng).
 
 ## 2. Cấu hình tối thiểu
 

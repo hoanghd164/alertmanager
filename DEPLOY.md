@@ -14,7 +14,7 @@ Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã b�
 cat > /root/env-alm.sh <<'EOF'
 export H=/opt/alm                                   # ALM_HOME: code, venv, config, db, log
 export N=vng                                        # project name: config/$N/, db/$N.sqlite
-export PROM1=10.0.0.1:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
+export PROM1=10.10.99.251:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
 export PROM2=''                                     # optional (leave empty if the cluster has one replica)
 export PROM3=''                                     # optional
 export CLUSTER=CEPH-HCM01                           # datasource group name
@@ -65,12 +65,12 @@ apt update && apt install -y git python3-venv
   && git -C /tmp/alm-src log --oneline -1            # must equal the commit you pushed
 chown -R alm:alm "$H"
 sudo -u alm python3 -m venv "$H/venv"
-sudo -u alm "$H/venv/bin/pip" install flask requests pyyaml ruamel.yaml waitress
+sudo -u alm "$H/venv/bin/pip" install -r "$H/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
 sudo -u alm "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
 ls "$H" "$H/bin"
 ```
 
-Không dùng `requirements.txt` để cài nếu thấy `pymongo` trong đó (thuộc engine cũ); lệnh `pip install` ở trên là danh sách đúng. Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
+Có thể xoá `/tmp/alm-src` sau khi kiểm commit.
 
 ## 4. Lệnh `alm` cho root
 

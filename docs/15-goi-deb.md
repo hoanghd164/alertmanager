@@ -28,7 +28,7 @@ sudo -u alm mkdir -p /opt/alm/config /opt/alm/db /opt/alm/log
 sudo chmod 700 /opt/alm/db                 # chứa .web_secret và DB
 ```
 
-Không dùng `requirements.txt` ở thư mục gốc cho `alm`: file đó còn `pymongo` của engine cũ. Thư viện `alm` import thực tế: `flask`, `requests`, `yaml`
+Cài thư viện bằng `pip install -r requirements.txt` (kèm `waitress` nếu muốn). Thư viện `alm` import thực tế: `flask`, `requests`, `yaml`
 (PyYAML), `ruamel.yaml`; `waitress` tuỳ chọn. Python ≥ 3.8 (đã chạy test trên 3.10 và 3.12).
 
 Sau đó tạo `config/projects.yml` và project đầu tiên (`alm project create`, hoặc sao chép/`alm config migrate`, [18](18-migrate-tu-ban-cu.md)), rồi:
