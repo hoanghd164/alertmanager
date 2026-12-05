@@ -18,7 +18,7 @@ Python 3.8+ cú pháp, chỉ `unittest`. Không gửi Telegram thật; mọi I/O
 | `tests/test_notify.py` | route, render, digest, Telegram thật qua `tests/fake_telegram.py` (429, 400, 5xx, timeout, drop, split, pacing, TTL) |
 | `tests/test_config.py` | load/lint/ghi YAML trên `tests/fixtures/proj_ok`, `proj_bad`, `shared` |
 | `tests/test_docs_examples.py` | ví dụ trong `docs/*.md` (mục 2) |
-| `tests/test_service.py`, `test_cli.py`, `test_web.py`, `test_auth.py`, `test_supervisor.py`, `test_bench_smoke.py` | lớp service, CLI, web API, xác thực, supervisor, harness bench ([19 §1](19-kiem-thu-va-benchmark.md#1-bộ-test-tự-động)) |
+| `tests/test_service.py`, `test_cli.py`, `test_web.py`, `test_auth.py`, `test_supervisor.py`, `test_bench_smoke.py` | lớp service, CLI, web API, xác thực, supervisor, harness bench ([18 §1](18-kiem-thu-va-benchmark.md#1-bộ-test-tự-động)) |
 
 Thời gian (nhắc lại, mute flapping, hết `expire`...) chạy trên `FakeClock`, vài mili giây.
 
@@ -73,7 +73,7 @@ for row in statemachine.simulate(rule, [50, 90, 90, 90, 50, 50, 50], 30):
 | query thật, không đổi state, không gửi | `alm rule test ID [--group G]` |
 | tin Telegram thật tới chat thử | `alm notify test NAME [--message TEXT]` |
 | chạy engine với Prometheus giả | `tests/fake_prometheus.py` (`FakePrometheus`) trong test tích hợp; farm giả quy mô lớn trong `bench/` |
-| đo hiệu năng | `bench/run_bench.py` ([19 §3](19-kiem-thu-va-benchmark.md#3-benchmark-engine-bench)) |
-| toàn hệ thống bằng tiến trình thật | `bench/e2e_lab.py` ([19 §4](19-kiem-thu-va-benchmark.md#4-e2e-toàn-hệ-thống-benche2e_labpy)) |
+| đo hiệu năng | `bench/run_bench.py` ([18 §3](18-kiem-thu-va-benchmark.md#3-benchmark-engine-bench)) |
+| toàn hệ thống bằng tiến trình thật | `bench/e2e_lab.py` ([18 §4](18-kiem-thu-va-benchmark.md#4-e2e-toàn-hệ-thống-benche2e_labpy)) |
 
-Bộ test mở rộng (service, CLI, web, supervisor, bench smoke) và số kết quả đã ghi nhận: [19](19-kiem-thu-va-benchmark.md).
+Bộ test mở rộng (service, CLI, web, supervisor, bench smoke) và số kết quả đã ghi nhận: [18](18-kiem-thu-va-benchmark.md).

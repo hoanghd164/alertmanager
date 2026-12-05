@@ -79,14 +79,14 @@ Hệ quả:
 - Chỉ series **không OK** có dòng trong `series`. 200 000 series Prometheus bình thường **không** tốn dòng nào; kích thước
   phụ thuộc số series đang pending/firing/nodata/closed cùng lúc, không phải tổng số series.
 - Cảnh báo bão (ví dụ 10 000 series cùng firing): ≈ 2,5 MB DB, ≈ 9 MB RAM cho entry.
-- Cột `value` chỉ ghi lại khi đổi/mỗi 300 s ⇒ firing lâu không gây ghi mỗi vòng. Số ghi/phút thực tế: (chưa đo riêng số ghi/giây; ở bench, SQLite tốn 0,02-0,03 s mỗi loop kể cả ~158k series/loop, xem [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng))
+- Cột `value` chỉ ghi lại khi đổi/mỗi 300 s ⇒ firing lâu không gây ghi mỗi vòng. Số ghi/phút thực tế: (chưa đo riêng số ghi/giây; ở bench, SQLite tốn 0,02-0,03 s mỗi loop kể cả ~158k series/loop, xem [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng))
 
 Đo một phần (xem [14 §5](14-van-hanh.md#5-năng-lực)):
 
 - RAM tạm cho mỗi vòng (parse kết quả query lớn, `drop_labels`, gộp series).
 - `_skey_cache` trong engine: cache `skey` cho **mọi** series được đánh giá (không chỉ series xấu), cắt về rỗng khi quá
-  3 000 000 mục. Mỗi mục chứa tuple đầy đủ label nên có thể lớn khi số series × số rule lớn. Đo ở bench: RSS tới 259 MB (Mac) / 284 MB (lab) với ~199k series, ≈ 1,2 KB mỗi series được theo dõi (gồm cả cache này; chưa tách riêng; điều kiện: [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
-- Thời gian một tick, CPU, số request mỗi tick: đã đo ở hai quy mô trên Mac và máy lab, xem [14 §5](14-van-hanh.md#5-năng-lực) và [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng) (chưa đo: RAM tạm theo từng giai đoạn của một vòng).
+  3 000 000 mục. Mỗi mục chứa tuple đầy đủ label nên có thể lớn khi số series × số rule lớn. Đo ở bench: RSS tới 259 MB (Mac) / 284 MB (lab) với ~199k series, ≈ 1,2 KB mỗi series được theo dõi (gồm cả cache này; chưa tách riêng; điều kiện: [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
+- Thời gian một tick, CPU, số request mỗi tick: đã đo ở hai quy mô trên Mac và máy lab, xem [14 §5](14-van-hanh.md#5-năng-lực) và [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng) (chưa đo: RAM tạm theo từng giai đoạn của một vòng).
 
 ## 5. Sao lưu và khôi phục
 

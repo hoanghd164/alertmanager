@@ -456,32 +456,9 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/rules/import", ("POST",))
     def r_rule_import(ctx):
-        """Import rules from YAML text ({rules: [...]} or a bare list). Each rule goes through service.rule_save."""
-        import yaml
+        """Import rules from YAML text ({rules: [...]} or a bare list); the logic lives in service.rule_import."""
         d = body()
-        text = str(d.get("text") or "")
-        if not text.strip() or len(text) > 500000:
-            raise ApiError("invalid", "text is empty or too large", 400)
-        try:
-            doc = yaml.safe_load(text)
-        except yaml.YAMLError as e:
-            raise ApiError("invalid", "YAML error: %s" % str(e).splitlines()[0][:200], 400)
-        items = doc.get("rules") if isinstance(doc, dict) else doc
-        if not isinstance(items, list) or not items or len(items) > 500 or not all(isinstance(x, dict) for x in items):
-            raise ApiError("invalid", "expected a list of rules (or a `rules:` key)", 400)
-        have = set(r["id"] for r in service.rules(ctx))
-        out = {"imported": [], "skipped": [], "errors": []}
-        for it in items:
-            rid = str(it.get("id") or "")
-            try:
-                if rid in have and not d.get("overwrite"):
-                    out["skipped"].append(rid)
-                    continue
-                service.rule_save(ctx, it, orig_id=rid if rid in have else None)
-                out["imported"].append(rid)
-            except ServiceError as e:
-                out["errors"].append({"id": rid, "error": e.message})
-        return out
+        return service.rule_import(ctx, d.get("text"), overwrite=bool(d.get("overwrite")))
 
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):

@@ -145,7 +145,7 @@ Công cụ vận hành:
 - **Web console** (`alm web`): overview, alerts, rules (editor + lint + simulate), endpoints/targets, notify, silences, logs, test lab, settings:
   [11](11-giao-dien-web.md). Web và CLI dùng chung lớp `alm/service.py`.
 - Cài đặt thủ công và systemd unit mẫu: [15](15-cai-dat-thu-cong.md).
-  Kiểm thử và số đo benchmark: [19](19-kiem-thu-va-benchmark.md).
+  Kiểm thử và số đo benchmark: [18](18-kiem-thu-va-benchmark.md).
 
 
 Đi theo thứ tự: [04](04-cau-hinh.md) cấu hình → [05](05-viet-rule.md) viết rule →

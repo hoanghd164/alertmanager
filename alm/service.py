@@ -715,6 +715,34 @@ def rule_delete(ctx, id) -> Dict[str, Any]:
     return {"closed_alerts": closed, "dependents": deps}
 
 
+def rule_import(ctx, text, overwrite=False) -> Dict[str, Any]:
+    """Import rules from YAML text ({rules: [...]} or a bare list). Each rule goes through rule_save (lint, backup, reload)."""
+    import yaml
+    text = str(text or "")
+    if not text.strip() or len(text) > 500000:
+        raise _err("invalid", "text is empty or too large")
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise _err("invalid", "YAML error: %s" % str(e).splitlines()[0][:200])
+    items = doc.get("rules") if isinstance(doc, dict) else doc
+    if not isinstance(items, list) or not items or len(items) > 500 or not all(isinstance(x, dict) for x in items):
+        raise _err("invalid", "expected a list of rules (or a `rules:` key)")
+    have = set(r["id"] for r in rules(ctx))
+    out: Dict[str, Any] = {"imported": [], "skipped": [], "errors": []}
+    for it in items:
+        rid = str(it.get("id") or "")
+        try:
+            if rid in have and not overwrite:
+                out["skipped"].append(rid)
+                continue
+            rule_save(ctx, it, orig_id=rid if rid in have else None)
+            out["imported"].append(rid)
+        except ServiceError as e:
+            out["errors"].append({"id": rid, "error": e.message})
+    return out
+
+
 def rule_set_enabled(ctx, id, enabled) -> Dict[str, Any]:
     if ctx.project().rule(id) is None:
         raise _err("not_found", "rule '%s' not found" % id)

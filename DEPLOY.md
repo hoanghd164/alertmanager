@@ -6,7 +6,7 @@ Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã b�
 
 > ⚠️ Không chạy `alm engine run -p X` bằng tay song song với supervisor đã bật `X`: tin gửi trùng. Bước 8 đầu tiên chạy ở chế độ **không gửi** (`send_msg: false`), bật gửi thật ở bước 9.
 
-> ⚠️ Chưa kiểm chứng trên máy thật: các unit systemd (bước 7) và cách vào web qua SSH tunnel. Đã kiểm chứng bằng test và benchmark: engine, CLI, web (xem `docs/19-kiem-thu-va-benchmark.md`).
+> ⚠️ Chưa kiểm chứng trên máy thật: các unit systemd (bước 7) và cách vào web qua SSH tunnel. Đã kiểm chứng bằng test và benchmark: engine, CLI, web (xem `docs/18-kiem-thu-va-benchmark.md`).
 
 ## 0. Biến dùng chung
 

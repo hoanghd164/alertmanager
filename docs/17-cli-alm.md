@@ -47,7 +47,8 @@ Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` 
 
 - Lệnh **đọc** mở SQLite chỉ-đọc. Lệnh **ghi** chỉ ghi các bảng `control`, `silences`, `users` hoặc file YAML qua `alm.config`;
   trạng thái alert/events chỉ engine ghi.
-- Lệnh phá huỷ (`state prune`, `state reset`, `user del`, `db vacuum`) mặc định là **dry-run**, cần `--yes` mới làm thật.
+- Lệnh phá huỷ (`state prune`, `state reset`, `user del`, `db vacuum`, `rule rm`, `notify rm`, `endpoint rm`, `endpoint group rm`) mặc định là **dry-run**, cần `--yes` mới làm thật.
+- Lệnh sửa config (`rule add|set|edit|...`, `notify add|set|...`, `endpoint add|...`, `config set|...`) gọi đúng hàm của lớp `service` mà web console dùng: kiểm lint trước khi ghi, ghi file YAML có `.backup/`, rồi báo engine nạp lại. Lỗi lint thì **không ghi gì** (thêm `-v` để xem từng lỗi).
 - Lệnh điều khiển engine (`engine reload|pause|resume`, `state prune|reset --yes`) đặt một dòng vào bảng `control`; engine
   xử lý ở tick kế tiếp. Không có engine chạy thì yêu cầu nằm chờ và được xử lý khi engine khởi động. Thêm `--wait` để chờ
   engine xác nhận (tối đa `control_timeout`, mặc định 30 s).
@@ -57,11 +58,11 @@ Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` 
 | Nhóm | Lệnh |
 |---|---|
 | Trạng thái | `status`, `health [detail]`, `watch`, `top` |
-| Config | `config check|show|diff` |
-| Rule | `rule list|show|find|lint|test|simulate`, `sim FILE` |
+| Config | `config check|show|diff|get|set|unset|console` |
+| Rule | `rule list|show|find|lint|test|simulate|add|edit|set|rm|enable|disable|copy|import|export`, `sim FILE` |
 | Alert | `alert list|show` |
-| Datasource | `endpoint list|show|check|history|stats|maintenance|clear` (bí danh `ds`), `target summary|list|coverage|show` |
-| Gửi tin | `notify list|show|test`, `silence list|add|rm` |
+| Datasource | `endpoint list|show|check|history|stats|maintenance|clear|add|set|rm`, `endpoint group add|set|rm` (bí danh `ds`), `target summary|list|coverage|show` |
+| Gửi tin | `notify list|show|test|add|set|rm|check`, `silence list|add|set|rm|expire|preview` |
 | State | `state orphans|prune|reset` |
 | Điều khiển | `engine run|reload|pause|resume`, `supervisor`, `web` |
 | Quản trị | `project list|enable|disable|default|create`, `user list|add|passwd|del|lock|unlock`, `db backup|info|vacuum`, `logs`, `version` |
@@ -213,6 +214,29 @@ no differences against the last backup
 ```
 
 
+### Ghi cấu hình: `config get | set | unset | console`
+
+```
+alm config get [KEY]              in một giá trị (khoá lồng nhau dùng dấu chấm, tính từ khối `default:` của main.yml) hoặc tất cả
+alm config set KEY=VALUE...       đổi giá trị (VALUE là YAML), ví dụ msg.send_msg=true flapping.max_reopens=5
+alm config unset KEY...           bỏ khoá (quay về mặc định có sẵn)
+alm config console [--title T] [--language en|vi] [--theme auto|light|dark]    tuỳ chọn web console; không tham số = in ra
+```
+
+Các khoá nằm ở `default:` của `main.yml` ([04](04-cau-hinh.md)); `datasources` và `rules` không phải setting (dùng `endpoint ...` và `rule ...`).
+Khoá sai kiểu hoặc không hợp lệ bị từ chối trước khi ghi. Các khoá không hot reload (cột "Nóng" ở [04](04-cau-hinh.md)) cần restart engine.
+
+```text
+$ alm config get msg.send_msg
+False
+$ alm config set msg.send_msg=true flapping.max_reopens=5
+settings updated: msg.send_msg, flapping.max_reopens
+$ alm config unset flapping.max_reopens
+settings removed (built-in default applies): flapping.max_reopens
+$ alm config console --title "Ops Alerts"
+console options: title=Ops Alerts, language=en, theme=auto
+```
+
 ## 5. Rule
 
 | Lệnh | Việc |
@@ -355,6 +379,55 @@ summary: 3 message(s) · held/suppressed absent samples: 6
 
 Exit 0; 2 nếu một `rule:` trong kịch bản không có trong project; 3 nếu không đọc được file, YAML hỏng hoặc thiếu danh sách `series:`.
 
+### Ghi rule: `add | edit | set | rm | enable | disable | copy | import | export`
+
+```
+alm rule add -f FILE|-                       tạo rule từ YAML (một rule, danh sách, hoặc khoá `rules:`)
+alm rule edit ID                             mở $EDITOR với YAML của rule, kiểm lint rồi lưu
+alm rule set ID KEY=VALUE... [--unset KEY]   đổi từng trường (VALUE là YAML; khoá lồng nhau dùng dấu chấm)
+alm rule rm ID [--yes]                       xoá (dry-run mặc định)
+alm rule enable ID | disable ID              bật / tắt
+alm rule copy ID NEW_ID [--enable]           nhân bản (bản sao TẮT trừ khi có --enable, tránh báo trùng)
+alm rule import FILE|- [--overwrite]         nhập nhiều rule từ YAML (id đã có bị bỏ qua)
+alm rule export [ID...] [-o FILE] [--force]  in YAML (tất cả hoặc theo id); đích đã có thì cần --force
+```
+
+`set` đọc rule hiện tại, áp các cặp `KEY=VALUE`, rồi lưu qua đúng đường kiểm lint của web. `VALUE` được parse như YAML nên số, danh sách và map đều
+được: `for=5m`, `groups='CEPH.*'`, `notify.default=escalate`, `'levels={75: warning, 95: critical}'`, `depends_on='[]'`. `--unset KEY` bỏ một khoá.
+Đổi `id` bằng `rule set ID id=NEW_ID` (hoặc sửa dòng `id:` trong `rule edit`). Rule đang được rule khác `depends_on` thì không đổi tên và không xoá được.
+
+```text
+$ alm rule add -f rule.yml
+rule mem-used created in rules/r.yml
+(exit 0)
+
+$ alm rule set mem-used for=5m notify.default=escalate
+rule mem-used updated (for, notify.default)
+(exit 0)
+
+$ alm rule copy disk disk-copy
+rule disk copied to disk-copy (disabled: use `alm rule enable disk-copy` when ready)
+(exit 0)
+
+$ alm rule rm node-down
+DRY RUN - rule node-down would be deleted (rules/r.yml); 1 open alert(s) would close silently; rules depending on it: child. Re-run with --yes.
+(exit 0)
+
+$ alm rule rm node-down --yes
+alm: rules child depend on 'node-down'; change them first
+(exit 2)
+
+$ alm rule rm mem-used --yes
+rule mem-used deleted; 0 open alert(s) closed silently
+(exit 0)
+
+$ alm rule import rules.yml
+imported 0, skipped 1 (already exist: use --overwrite), errors 0
+(exit 0)
+```
+
+`import`/`add` exit 2 nếu có rule bị từ chối (lint, trùng id); `edit` cần `$EDITOR` hoặc `$VISUAL` (không có ⇒ exit 3). `export` ra YAML `rules:` mà `import` đọc lại được.
+
 ## 6. Alert
 
 ### `alm alert list [--firing --pending --nodata --silenced --inhibited --closed] [--group G] [--rule R] [--severity S] [--limit N]`
@@ -455,6 +528,31 @@ host h2
   parent rules: node-down
 ```
 
+### Ghi datasource: `endpoint add | set | rm`, `endpoint group add | set | rm`
+
+```
+alm endpoint group add NAME HOST:PORT... [--canary QUERY]...   tạo group (1 đến N replica Prometheus)
+alm endpoint group set NAME [--rename NEW] [--canary Q]... [--no-canary]
+alm endpoint group rm NAME [--yes]                              xoá group (alert của nó đóng IM LẶNG; dry-run mặc định)
+alm endpoint add GROUP HOST:PORT [--priority N] [--note TEXT]
+alm endpoint set GROUP HOST:PORT [--priority N] [--note TEXT] [--rename NEW_HOST:PORT]
+alm endpoint rm GROUP HOST:PORT [--yes]                         không xoá được endpoint cuối cùng của group
+```
+
+`group set --rename` giữ nguyên canary của group. `endpoint set` chỉ đổi các trường được nêu (ghi chú và ưu tiên còn lại giữ nguyên).
+Bảo trì một endpoint vẫn dùng `endpoint maintenance` / `endpoint clear`.
+
+```text
+$ alm endpoint group add G3 10.0.3.1:9090 10.0.3.2:9090 --canary 'count(up)'
+group G3 created with 2 endpoint(s)
+$ alm endpoint add G3 10.0.3.3:9090 --priority 5 --note spare
+endpoint 10.0.3.3:9090 added to group G3
+$ alm endpoint rm G3 10.0.3.3:9090
+DRY RUN - endpoint 10.0.3.3:9090 would be removed from group G3 (the group has 3 endpoint(s)). Re-run with --yes.
+$ alm endpoint group rm G3
+DRY RUN - group G3 would be deleted; its alerts close silently and rules matching only this group stop evaluating. Re-run with --yes.
+```
+
 ## 8. Notify và silence
 
 ### `alm notify list|show NAME|test NAME [--message TEXT]`
@@ -512,6 +610,56 @@ silence s-1 deleted
 $ alm silence add
 alm: give exactly one of --for and --until
 (exit 3)
+```
+
+### Ghi notify: `add | set | rm | check`
+
+```
+alm notify add bot NAME --token-stdin [--proxy default|none|URL]
+alm notify add receiver NAME --bot BOT --chat-id ID [--topic-id N]
+alm notify add group NAME --members NAME...
+alm notify add contact NAME --value @handle
+alm notify set KIND NAME [cùng các tuỳ chọn] [--rename NEW]    chỉ trường được nêu thay đổi
+alm notify rm KIND NAME [--yes]                                 dry-run mặc định; từ chối khi đang được dùng
+alm notify check BOT                                            gọi getMe: token còn dùng được không
+```
+
+`KIND` là `bot`, `receiver`, `group` hoặc `contact`. **Token bot chỉ đọc từ stdin** (`--token-stdin`, một dòng; không nhập được trên dòng lệnh để khỏi lọt vào
+shell history); không có `--token-stdin` khi `add bot` thì hỏi trên TTY. `set bot` không có `--token-stdin` thì giữ token cũ. Tên receiver/group không được trùng nhau (cùng không gian tên, rule
+trỏ bằng tên). Đổi tên receiver tự cập nhật các group chứa nó. Tin `notify test` luôn gửi thật, kể cả khi `msg.send_msg: false`.
+
+```text
+$ echo '222222:EXAMPLE-TOKEN' | alm notify add bot tg2 --token-stdin
+bot tg2 created
+$ alm notify add receiver dev --bot tg2 --chat-id -1003 --topic-id 7
+receiver dev created
+$ alm notify add group devs --members dev ops
+group devs created
+$ alm notify set receiver dev --chat-id -1004
+receiver dev updated
+$ alm notify rm receiver dev
+DRY RUN - receiver dev would be deleted; in use by group:devs (the delete will be refused). Re-run with --yes.
+$ alm notify rm group team --yes
+alm: group 'team' is in use by rule:disk, rule:node-down, rule:child, setting:rule_defaults
+(exit 2)
+```
+
+### Ghi silence: `set | expire | preview`
+
+```
+alm silence set ID [--rule R] [--match LABEL=REGEX]... [--for D | --until T] [--reason TEXT] [--by WHO]   chỉ trường được nêu thay đổi (--match thay cả bộ lọc)
+alm silence expire ID                                                                                      kết thúc ngay (vẫn còn trong danh sách ở dạng hết hạn)
+alm silence preview [--rule R] [--match LABEL=REGEX]...                                                     bộ lọc này khớp bao nhiêu series đang có
+```
+
+```text
+$ alm silence preview --rule disk --match host=a
+matches 1 current series
+  disk  G1  a
+$ alm silence set s-1 --reason maintenance --for 4h
+silence s-1 updated, until 2026-12-06 04:00:00
+$ alm silence expire s-1
+silence s-1 expired
 ```
 
 ## 9. State

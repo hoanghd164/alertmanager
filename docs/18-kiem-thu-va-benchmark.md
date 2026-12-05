@@ -1,4 +1,4 @@
-# 19 · Kiểm thử và benchmark
+# 18 · Kiểm thử và benchmark
 
 Tài liệu này gom cách chạy mọi lớp kiểm thử của `alm` và các **số đo thật** đã có. Test ví dụ trong docs và `simulate`: [13](13-kiem-thu.md).
 

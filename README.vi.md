@@ -19,7 +19,7 @@ Cài từ mã nguồn: xem [DEPLOY.md](DEPLOY.md) (từng bước) và [docs/15]
 7. **Notify** = bot (token) -> receiver (chat + topic) -> group (nhiều receiver); rule trỏ tới group hoặc receiver.
 8. State chỉ nằm trong SQLite; engine là bên ghi duy nhất. CLI và web đọc, còn ghi thì xếp yêu cầu vào bảng `control` hoặc sửa file YAML.
 9. `alm supervisor` chạy một engine cho mỗi project `enabled`; `alm web` phục vụ console.
-10. Việc gì làm được trên console đều làm được bằng `alm`, và mỗi panel của console hiện lệnh tương ứng.
+10. Việc gì làm được trên console đều làm được bằng `alm` (rule, notify, datasource, settings, silence, state, project, DB, log). Quản lý user của console chỉ có trên CLI (`alm user ...`); console chỉ cho mỗi người đổi mật khẩu của mình.
 
 ## Chạy thử trên laptop (không cần Prometheus hay Telegram thật)
 
@@ -83,7 +83,7 @@ python tests/test_docs_examples.py --regen    # sinh lại các khối ví dụ 
 Engine thật với farm Prometheus giả (`bench/`): trên Mac (Python 3.12), 10 group × 3 replica, 60 rule, ~50k series mỗi 10 s: loop p50 0,52 s / p95 0,76 s,
 ~7 % một core, RSS 44-95 MB; 20 × 3, 200 rule, ~199k series mỗi 15 s: p50 2,23 s / p95 3,56 s (3 loop ổn định), RSS tới 259 MB.
 Trên máy lab dùng chung cùng cấu hình chậm hơn (trung bình 1,92 s và 9,9 s mỗi loop). Fetch (HTTP + parse JSON) chiếm phần lớn; evaluate chạy một luồng, tăng tuyến tính theo số series.
-Điều kiện và lưu ý: [docs/19](docs/19-kiem-thu-va-benchmark.md).
+Điều kiện và lưu ý: [docs/18](docs/18-kiem-thu-va-benchmark.md).
 
 ## Tài liệu
 
@@ -96,4 +96,4 @@ Trên máy lab dùng chung cùng cấu hình chậm hơn (trung bình 1,92 s và
 | [docs/07](docs/07-co-che-canh-bao.md), [08](docs/08-chong-spam.md), [16](docs/16-flow-levels-states.md) | state machine, chống spam, vì sao có/không có tin |
 | [docs/09](docs/09-nguon-du-lieu.md), [10](docs/10-notify.md) | datasource và failover, notify |
 | [docs/12](docs/12-log-va-luu-tru.md), [14](docs/14-van-hanh.md) | log và lưu trữ, vận hành và xử lý sự cố |
-| [docs/15](docs/15-cai-dat-thu-cong.md), [19](docs/19-kiem-thu-va-benchmark.md) | cài thủ công, test và benchmark |
+| [docs/15](docs/15-cai-dat-thu-cong.md), [18](docs/18-kiem-thu-va-benchmark.md) | cài thủ công, test và benchmark |

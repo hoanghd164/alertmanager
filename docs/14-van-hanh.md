@@ -111,7 +111,7 @@ Nâng cấp hiện làm thủ công ([15](15-cai-dat-thu-cong.md)): `alm db back
 
 ## 5. Năng lực
 
-Số đo thật từ `bench/run_bench.py` (engine thật, Prometheus/Telegram giả; điều kiện đầy đủ và cách đọc ở [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
+Số đo thật từ `bench/run_bench.py` (engine thật, Prometheus/Telegram giả; điều kiện đầy đủ và cách đọc ở [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
 **Chỉ là chỉ báo**: chỉ 3-4 loop ổn định ở quy mô lớn, máy lab dùng chung và ồn; không ngoại suy ra ngoài các cấu hình dưới đây.
 
 | Đại lượng | Mac (Py 3.12, load 4-6) | Lab OPENSTACK-NODE-001 (Py 3.10, load ~7, nice + CPUQuota 8 core) |
@@ -163,6 +163,6 @@ Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết t
 | 9 | `alm/channels/telegram.py:60` vs `alm/config.py:1005` | `TelegramChannel.validate` cho phép `chat_id: @channelname`; lớp config chỉ nhận số | `chat_id: "@news"` bị lint từ chối |
 | 10 | `alm/statemachine.py:507` | dòng "No data" của `simulate` hiện `last 80.0%`, tin thật hiện `last value 80 %` (chỉ khác hiển thị trong mô phỏng) | |
 | 11 | `alm/engine.py` (PLAN) | override theo rule cho `flapping.window_seconds` (PLAN lượt 4) chưa có; `flapping` chỉ ở `main.yml` | |
-| 12 | `alm/engine.py:64,264` | `_skey_cache` cache cho **mọi** series được đánh giá; chỉ cắt khi > 3 000 000 mục; chưa đo riêng RAM của cache | RSS tổng đã đo ở bench: 259-284 MB với ~199k series ([19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)) |
+| 12 | `alm/engine.py:64,264` | `_skey_cache` cache cho **mọi** series được đánh giá; chỉ cắt khi > 3 000 000 mục; chưa đo riêng RAM của cache | RSS tổng đã đo ở bench: 259-284 MB với ~199k series ([18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)) |
 | 13 | thiết kế | alert bị silence/pause nuốt không được gửi lại khi hết silence nếu band không đổi (có chủ đích trong code, nhưng có thể gây bất ngờ) | [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine) |
 | 14 | `alm/engine.py:482` | `N` tính theo `every` của rule, trong khi thực tế đánh giá mỗi `interval`: rule `every: 10s` với `interval: 30` tính `N` theo 10 s nhưng mẫu đến mỗi 30 s ⇒ báo chậm gấp ba (lint chỉ cảnh báo) | |

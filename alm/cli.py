@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import yaml
 
-from . import __version__, migrate, paths, service
+from . import __version__, cli_write, paths, service
 from .service import Context, ServiceError
 from .util import fmt_duration, fmt_ts, parse_duration
 
@@ -169,15 +169,11 @@ def build_parser():
     t.add_argument("--once", action="store_true")
     t.add_argument("--interval", type=float, default=2.0)
 
-    c = P(sub, "config", "check / show / diff / migrate").add_subparsers(dest="sub", parser_class=_Parser, metavar="SUB")
+    c = P(sub, "config", "check / show / diff / get / set / unset / console").add_subparsers(dest="sub", parser_class=_Parser, metavar="SUB")
     cc = P(c, "check", "validate config and probe bots/datasources")
     cc.add_argument("--no-network", action="store_true")
     P(c, "show", "effective settings (secrets masked)")
     P(c, "diff", "config on disk vs last backup and vs the running engine")
-    cm = P(c, "migrate", "convert a legacy config directory")
-    cm.add_argument("--from", dest="src", required=True, metavar="LEGACY_DIR")
-    cm.add_argument("--to", dest="dst", required=True, metavar="NEW_DIR")
-    cm.add_argument("--overwrite", action="store_true")
 
     r = P(sub, "rule", "rules").add_subparsers(dest="sub", parser_class=_Parser, metavar="SUB")
     P(r, "list", "all rules")
@@ -267,6 +263,8 @@ def build_parser():
     x.add_argument("--by", help="who (default: $USER)")
     x = P(sl, "rm", "delete a silence")
     x.add_argument("id")
+
+    cli_write.add_parsers(P, r, n, e, sl, c)
 
     st = P(sub, "state", "alert state maintenance (dry-run unless --yes)").add_subparsers(dest="sub", parser_class=_Parser, metavar="SUB")
     P(st, "orphans", "entries nobody evaluates").add_argument("--older", default="0")
@@ -587,33 +585,9 @@ def cmd_config(args, ctx, o):
         return EXIT_OK
     if sub == "diff":
         return _config_diff(args, ctx, o)
-    if sub == "migrate":
-        try:
-            rep = migrate.convert(args.src, args.dst, overwrite=args.overwrite)
-        except migrate.MigrateError as e:
-            raise ServiceError("invalid", str(e))
-        chk = []
-        try:
-            from . import config as cfgmod
-            proj = cfgmod.load_project(args.dst)
-            errs, warns = cfgmod.lint(proj)
-            chk = [("FAIL", m) for m in errs] + [("WARN", m) for m in warns]
-        except Exception as e:
-            chk = [("FAIL", m) for m in (getattr(e, "problems", None) or [str(e)])]
-        bad = [m for s, m in chk if s == "FAIL"]
-        if o.json:
-            o.dump({"converted": rep.rules_converted, "skipped": rep.rules_skipped, "files": rep.files, "problems": rep.problems,
-                    "notes": rep.notes, "check": [{"status": s, "detail": m} for s, m in chk]})
-        else:
-            o.p("converted %d rule(s), skipped %d; wrote %s into %s" % (rep.rules_converted, rep.rules_skipped, ", ".join(rep.files), args.dst))
-            o.p("notify.yml holds the bot tokens (mode 0600); they are not shown here")
-            for m in rep.messages:
-                o.p("  " + m)
-            for s, m in chk:
-                o.p("  [%s] %s" % (s, m))
-            o.p("next: alm -c %s -p %s config check" % (os.path.dirname(os.path.abspath(args.dst)), os.path.basename(os.path.abspath(args.dst))))
-        return EXIT_ERR if bad else (EXIT_WARN if rep.problems else EXIT_OK)
-    raise UsageError("config: choose check, show, diff or migrate")
+    if sub in cli_write.CONFIG_SUBS:
+        return cli_write.config(args, ctx, o)
+    raise UsageError("config: choose check, show, diff, get, set, unset or console")
 
 
 def _config_diff(args, ctx, o):
@@ -674,6 +648,8 @@ def _levels_text(r):
 
 def cmd_rule(args, ctx, o):
     sub = args.sub
+    if sub in cli_write.RULE_SUBS:
+        return cli_write.rule(args, ctx, o)
     if sub == "list":
         rl = service.rules(ctx)
         if o.json:
@@ -954,6 +930,8 @@ def _since_arg(v):
 
 def cmd_endpoint(args, ctx, o):
     sub = args.sub
+    if sub in cli_write.ENDPOINT_SUBS:
+        return cli_write.endpoint(args, ctx, o)
     if sub == "list":
         r = service.endpoints(ctx)
         if o.json:
@@ -1089,6 +1067,8 @@ def cmd_target(args, ctx, o):
 
 
 def cmd_notify(args, ctx, o):
+    if args.sub in cli_write.NOTIFY_SUBS:
+        return cli_write.notify(args, ctx, o)
     if args.sub == "list":
         n = service.notify_get(ctx)
         if o.json:
@@ -1134,6 +1114,8 @@ def cmd_notify(args, ctx, o):
 
 
 def cmd_silence(args, ctx, o):
+    if args.sub in cli_write.SILENCE_SUBS:
+        return cli_write.silence(args, ctx, o)
     if args.sub == "list":
         s = service.silences(ctx, active_only=not args.all)
         if o.json:
@@ -1405,9 +1387,7 @@ def main(argv: Optional[Sequence[str]] = None, ctx_factory: Optional[Callable[[A
         return EXIT_USAGE
     o = Out(args)
     fn = COMMANDS[args.cmd]
-    if args.cmd in ("config",) and getattr(args, "sub", None) == "migrate":
-        ctx = None
-    elif args.cmd == "version":
+    if args.cmd == "version":
         ctx = None
     else:
         ctx = ctx_factory(args) if ctx_factory else Context(project=args.project, config_dir=args.config_dir)

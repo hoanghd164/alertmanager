@@ -210,27 +210,6 @@ class ConfigCmds(CliEnv):
         rc, out, _ = self.run_cli("config", "diff", ctx=c)
         self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", out)
 
-    def test_migrate_command(self):
-        legacy = os.path.join(self.tmp, "legacy")
-        os.makedirs(legacy)
-        with open(os.path.join(legacy, "main.yml"), "w") as f:
-            f.write("default:\n  interval: 30\n  rule_defaults:\n    notify: {bot_id: '111111:AAAAAAAAAAAAAAAAAAAAAAAA', chat_id: -100123}\n    verify: 2\n"
-                    "  datasources:\n    prometheus:\n      G: ['127.0.0.1:9090']\nrules:\n  - title: Old Style\n    query: foo\n    compare: '!='\n    values: {}\n"
-                    "  - title: Disk Full\n    query: disk\n    levels: {80: warning}\n    verify: 3\n    resend: 4\n")
-        dst = os.path.join(self.tmp, "new", "mig")
-        rc, out, err = self.run_cli("config", "migrate", "--from", legacy, "--to", dst)
-        self.assertEqual(rc, 1)                                    # something could not be converted
-        self.assertIn("converted 1 rule(s), skipped 1", out)
-        self.assertIn("old compare/values/alerts format", out)
-        self.assertNotIn("AAAAAAAAAAAA", out + err)
-        rc, d, _ = self.j("config", "migrate", "--from", legacy, "--to", dst + "2")
-        self.assertEqual(d["converted"], 1)
-        rc, out, err = self.run_cli("config", "migrate", "--from", legacy, "--to", dst)
-        self.assertEqual(rc, 3)                                    # refuses to overwrite
-        self.assertIn("refusing", err)
-        rc, out, err = self.run_cli("config", "migrate", "--from", os.path.join(self.tmp, "nope"), "--to", dst + "3")
-        self.assertEqual(rc, 3)
-
 
 class RuleCmds(CliEnv):
     def test_list_show_find(self):

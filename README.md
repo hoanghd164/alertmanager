@@ -19,7 +19,7 @@ Install from source: see [DEPLOY.md](DEPLOY.md) (step by step) and [docs/15](doc
 7. **Notify** = bot (token) -> receiver (chat + topic) -> group (several receivers); rules point at a group or receiver.
 8. State lives only in SQLite; the engine is its only writer. CLI and web read it and write requests to a `control` table or the YAML files.
 9. `alm supervisor` runs one engine process per enabled project; `alm web` serves the console.
-10. Everything you can do in the console you can do with `alm`, and each console panel shows the equivalent command.
+10. Everything you can do in the console you can do with `alm` (rules, notify, datasources, settings, silences, state, projects, DB, logs). Managing console users is CLI-only (`alm user ...`); the console only lets each person change their own password.
 
 ## Quick start on a laptop (no real Prometheus or Telegram)
 
@@ -83,7 +83,7 @@ python tests/test_docs_examples.py --regen    # regenerate generated example blo
 Real engine against a fake Prometheus farm (`bench/`): on a Mac (Python 3.12) 10 groups x 3 replicas, 60 rules, ~50k series every 10 s took p50 0.52 s / p95 0.76 s per loop
 at ~7 % of one core and 44-95 MB RSS; 20 x 3, 200 rules, ~199k series every 15 s took p50 2.23 s / p95 3.56 s (3 steady loops) and up to 259 MB RSS.
 On the shared lab server the same shapes were slower (1.92 s mean and 9.9 s mean per loop). Fetching (HTTP + JSON parse) dominates, evaluation is single-threaded and linear in series.
-Conditions and caveats: [docs/19](docs/19-kiem-thu-va-benchmark.md).
+Conditions and caveats: [docs/18](docs/18-kiem-thu-va-benchmark.md).
 
 ## Documentation (Vietnamese)
 
@@ -96,4 +96,4 @@ Conditions and caveats: [docs/19](docs/19-kiem-thu-va-benchmark.md).
 | [docs/07](docs/07-co-che-canh-bao.md), [08](docs/08-chong-spam.md), [16](docs/16-flow-levels-states.md) | state machine, anti-spam, why a message was or was not sent |
 | [docs/09](docs/09-nguon-du-lieu.md), [10](docs/10-notify.md) | datasources and failover, notify |
 | [docs/12](docs/12-log-va-luu-tru.md), [14](docs/14-van-hanh.md) | logs and storage, operations and troubleshooting |
-| [docs/15](docs/15-cai-dat-thu-cong.md), [19](docs/19-kiem-thu-va-benchmark.md) | manual install, tests and benchmark |
+| [docs/15](docs/15-cai-dat-thu-cong.md), [18](docs/18-kiem-thu-va-benchmark.md) | manual install, tests and benchmark |

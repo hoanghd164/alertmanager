@@ -24,7 +24,7 @@ Quy ước: `(chưa kiểm chứng)` = không xác nhận được trong code/te
 | 15 | [Cài đặt thủ công](15-cai-dat-thu-cong.md) | bố cục cài đặt, systemd unit mẫu có hardening |
 | 16 | [Flow `levels` và `states`](16-flow-levels-states.md) | vì sao có/không có tin, khởi động lại, `silence_existing`, No data |
 | 17 | [CLI `alm`](17-cli-alm.md) | mọi lệnh, cờ, exit code, đầu ra thật |
-| 19 | [Kiểm thử và benchmark](19-kiem-thu-va-benchmark.md) | chạy test, bench, e2e, quy trình máy lab, số đo thật |
+| 18 | [Kiểm thử và benchmark](18-kiem-thu-va-benchmark.md) | chạy test, bench, e2e, quy trình máy lab, số đo thật |
 
 ## Tra nhanh
 
@@ -43,7 +43,7 @@ Quy ước: `(chưa kiểm chứng)` = không xác nhận được trong code/te
 | cephadm (3 Prometheus, 1 con có data) | [09 §3](09-nguon-du-lieu.md#3-canary-và-trường-hợp-cephadm) |
 | sao lưu / khôi phục DB | [12 §5](12-log-va-luu-tru.md#5-sao-lưu-và-khôi-phục) |
 | tra một lệnh `alm` / exit code | [17](17-cli-alm.md) |
-| số đo hiệu năng (loop, RSS) | [14 §5](14-van-hanh.md#5-năng-lực), [19 §3.1](19-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng) |
+| số đo hiệu năng (loop, RSS) | [14 §5](14-van-hanh.md#5-năng-lực), [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng) |
 | đặt console sau nginx HTTPS | [11 §7](11-giao-dien-web.md#7-reverse-proxy-ví-dụ-nginx-chưa-kiểm-chứng) |
 | hạn chế/bug đã biết của code | [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại) |
 
