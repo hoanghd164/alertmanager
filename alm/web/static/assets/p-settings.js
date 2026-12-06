@@ -31,8 +31,18 @@
     if (Array.isArray(t)) return '<select data-k="' + esc(p) + '" data-t="sel"' + (isAdmin() ? '' : ' disabled') + '>' + t.map(function (o) { return '<option' + (String(o) === String(v) ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>';
     return '<input data-k="' + esc(p) + '" data-t="' + esc(t) + '" class="' + (t === 'num' ? 'mono' : '') + '" value="' + esc(v == null ? '' : v) + '"' + (isAdmin() ? '' : ' disabled') + '>';
   }
+  function spamHelp() {
+    return '<div class="banner info" id="help-spam" hidden style="display:none;margin-bottom:12px;flex-direction:column">' +
+      '<div>' + T('Two independent protections against two kinds of spam.') + '</div>' +
+      '<div style="margin-top:8px"><b>' + T('Digest (horizontal spam)') + '</b> · <code>digest.threshold</code>, <code>digest.max_items</code><br>' +
+      T('If one loop produces more than "Digest threshold" messages of the same rule, kind, severity and chat, they are merged into one digest listing at most "Digest lines" lines.') + '</div>' +
+      '<div style="margin-top:8px"><b>' + T('Flapping (vertical spam)') + '</b> · <code>flapping.window_seconds</code>, <code>flapping.max_reopens</code>, <code>flapping.mute_seconds</code><br>' +
+      T('For one alert that keeps going Resolved then bad again. Failing again within "Flapping window" after Resolved is a reopen (message tagged Flapping). After "Max reopens" reopens, one "Flapping muted" message is sent and the series stays silent for "Mute time"; its Resolved message is held until the mute ends.') + '</div>' +
+      '<div style="margin-top:8px" class="muted">' + T('The two do not depend on each other, but Flapping messages are normal messages, so many flapping alerts at once can still be merged by a digest.') + '</div></div>';
+  }
   function sec(id, ttl, rows) {
-    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3></div>' + rows.map(function (r) { return '<div class="setrow"><div><b>' + esc(r[1]) + '</b><div class="d">' + esc(r[2]) + '</div></div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
+    var help = id === 'spam' ? '<span class="sp"></span><button class="btn sm" data-help="spam" aria-label="' + esc(T('Explain')) + '" title="' + esc(T('Explain')) + '">?</button>' : '';
+    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3>' + help + '</div>' + (id === 'spam' ? spamHelp() : '') + rows.map(function (r) { return '<div class="setrow"><div><b>' + esc(r[1]) + '</b><div class="d">' + esc(r[2]) + '</div></div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
   }
   var typeOf = {}; SECS.forEach(function (s) { s[2].forEach(function (r) { typeOf[r[0]] = r[3]; }); }); CONSOLE_ROWS.forEach(function (r) { typeOf['#' + r[0]] = r[3]; });
   function setDirty() { var n = Object.keys(DIRTY).length; var b = $('savebar'); b.hidden = !n; b.style.display = n ? 'flex' : 'none'; }
@@ -73,6 +83,7 @@
       S = r[0].default; CONSOLE = r[0].console || {}; DIRTY = {}; setDirty();
       var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
       $('secs').innerHTML = all; hydrate($('secs'));
+      $('secs').onclick = function (e) { var b = e.target.closest ? e.target.closest('[data-help]') : null; if (!b) return; var h = $('help-' + b.getAttribute('data-help')); if (h) { var open = h.style.display === 'none'; h.hidden = !open; h.style.display = open ? 'flex' : 'none'; } };
       var nav = SECS.map(function (s) { return [s[0], s[1]]; }).concat([['console', T('Console')], ['projects', T('Projects')], ['users', T('Users')], ['maint', T('Maintenance')]]);
       $('snav').innerHTML = nav.map(function (n) { return '<a href="#s-' + n[0] + '" data-n="' + n[0] + '">' + esc(n[1]) + '</a>'; }).join('');
       wire(r[1]);
