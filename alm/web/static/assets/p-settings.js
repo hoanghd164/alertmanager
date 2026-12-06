@@ -31,18 +31,42 @@
     if (Array.isArray(t)) return '<select data-k="' + esc(p) + '" data-t="sel"' + (isAdmin() ? '' : ' disabled') + '>' + t.map(function (o) { return '<option' + (String(o) === String(v) ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>';
     return '<input data-k="' + esc(p) + '" data-t="' + esc(t) + '" class="' + (t === 'num' ? 'mono' : '') + '" value="' + esc(v == null ? '' : v) + '"' + (isAdmin() ? '' : ' disabled') + '>';
   }
-  function spamHelp() {
-    return '<div class="banner info" id="help-spam" hidden style="display:none;margin-bottom:12px;flex-direction:column">' +
-      '<div>' + T('Two independent protections against two kinds of spam.') + '</div>' +
-      '<div style="margin-top:8px"><b>' + T('Digest (horizontal spam)') + '</b> · <code>digest.threshold</code>, <code>digest.max_items</code><br>' +
-      T('If one loop produces more than "Digest threshold" messages of the same rule, kind, severity and chat, they are merged into one digest listing at most "Digest lines" lines.') + '</div>' +
-      '<div style="margin-top:8px"><b>' + T('Flapping (vertical spam)') + '</b> · <code>flapping.window_seconds</code>, <code>flapping.max_reopens</code>, <code>flapping.mute_seconds</code><br>' +
-      T('For one alert that keeps going Resolved then bad again. Failing again within "Flapping window" after Resolved is a reopen (message tagged Flapping). After "Max reopens" reopens, one "Flapping muted" message is sent and the series stays silent for "Mute time"; its Resolved message is held until the mute ends.') + '</div>' +
-      '<div style="margin-top:8px" class="muted">' + T('The two do not depend on each other, but Flapping messages are normal messages, so many flapping alerts at once can still be merged by a digest.') + '</div></div>';
-  }
+  var HELP = {
+    "interval": T("The engine tick. A rule's `every` is raised to this value if lower (that is the warning you see in rule lint); a larger `every` runs only on the ticks that fall due. Smaller = faster detection but more Prometheus queries. Keep it at or above your scrape interval."),
+    "startup.silence_existing": T("On the first evaluation of a rule with empty state (fresh install, after Reset state), conditions that are already bad are recorded silently instead of announced, so you do not get a storm of old problems. If such a series later gets worse, its first message is sent normally. Off = everything already firing is announced at once."),
+    "notify_band_change": T("What to send when an open alert moves to another level band. up_only (default): only escalations are sent; a step down is recorded silently, so recipients may not see it. improving: a step down sends a message labelled \"Improving \u2b07\ufe0f (was \u2192 now)\", the clearest option. both: a step down is sent like a normal alert, indistinguishable from an escalation except by its value. A rule can override it with `band_change`."),
+    "msg.send_msg": T("Master switch for alerts only. Off = the engine still evaluates and logs every decision but sends nothing (useful for staging or maintenance). Test messages from Notify are always sent regardless of this switch."),
+    "msg.form_msg": T("Telegram text format. markdown: monospace code block (default, aligned columns). html: table-like layout. text: plain, no formatting. Change it only if your clients render one of them badly."),
+    "msg.telegram_workers": T("Number of threads sending to Telegram in parallel. More threads drain a backlog faster, but the per-chat rate below still caps each chat."),
+    "msg.queue_max_size": T("Upper bound of the outgoing queue while Telegram is slow or unreachable."),
+    "msg.queue_max_age_seconds": T("A queued message older than this is dropped instead of sent. After a long Telegram outage you do not want to receive hour-old alerts as if they were new."),
+    "msg.per_chat_rate": T("Maximum messages per minute to one chat. Telegram limits groups to about 20 per minute; messages above the rate wait in the queue and are paced out instead of being rejected."),
+    "telegram_proxies.enable": T("Send Telegram traffic through an HTTP proxy. alm ignores the HTTP_PROXY / HTTPS_PROXY environment variables on purpose, so this setting (with address and port below) is the only way to use a proxy. It applies to api.telegram.org only."),
+    "datasource_notify": T("Receiver or group that gets \"Datasource switched / down\" messages (leader changes). Empty = nobody is told; the event is only logged."),
+    "datasource_policy.probe_interval": T("How often every Prometheus endpoint is probed: a readiness check, its latency and a small canary query. Accepts durations such as 15s or 1m. All the counters below (\u2026after probes) count these probes."),
+    "datasource_policy.promote_after": T("A better-ranked endpoint takes over as leader only after passing this many probes in a row, and (next option) after being healthy long enough. This stops the leader from switching back and forth."),
+    "datasource_policy.promote_min_seconds": T("The candidate must also have stayed healthy for at least this many seconds before it is promoted. Both this and \"Promote after\" must be satisfied."),
+    "datasource_policy.unhealthy_after": T("Consecutive failed probes before the leader is declared unhealthy and the engine switches to another endpoint."),
+    "datasource_policy.nodata_after": T("Consecutive probes where the canary query returns nothing before the leader is treated as having no data (Prometheus is up but empty, for example right after a restart) and the engine switches."),
+    "datasource_policy.latency_ratio": T("Latency switch needs three conditions together: the leader's smoothed latency is more than this many times the best alternative, it is slower by at least \"Latency min. difference\", and this lasts for \"Latency for\". Any one missing = no switch."),
+    "datasource_policy.latency_min_diff_ms": T("Absolute floor for the latency switch: the leader must be slower than the best alternative by at least this many milliseconds, so two very fast endpoints (5 ms vs 12 ms) never trigger a switch just because of the ratio."),
+    "datasource_policy.latency_for": T("How long the slow condition must hold continuously before switching (duration, e.g. 5m). Filters out short latency spikes."),
+    "datasource_policy.min_active_seconds": T("Minimum time a leader is kept before a latency-based switch is allowed. Failures (unhealthy, no data) can still switch earlier."),
+    "datasource_policy.failover_grace_loops": T("After a switch, the first N loops do not count absent series or \"No data\", because the new endpoint may need a moment to return the same data. Avoids a burst of false No-data alerts right after a failover."),
+    "datasource_policy.timeout_seconds": T("HTTP timeout of each Prometheus request (queries and probes)."),
+    "datasource_policy.max_workers": T("Size of the thread pool for Prometheus queries and probes. Raise it if loops take long with many rules; lower it to go easier on Prometheus."),
+    "datasource_policy.max_series": T("Per-query series cap. A larger answer is truncated and flagged (the rule shows as capped) to protect memory. Raise it only if a rule legitimately matches that many series."),
+    "digest.threshold": T("Merges messages sent in the same loop. If one loop produces more than this many messages of the same rule, kind, severity and chat, they become one digest. 0 = off. Independent of the flapping options: it counts messages across series in one loop, not repeats of one alert."),
+    "digest.max_items": T("How many lines a digest lists; the rest is summarised as a count."),
+    "flapping.window_seconds": T("Flapping is one alert going Resolved and then bad again and again. Failing again within this many seconds after Resolved counts as a reopen, and the message is tagged Flapping."),
+    "flapping.max_reopens": T("After this many reopens inside the window, one \"Flapping muted\" message is sent and the series goes silent for \"Mute time\". Its Resolved message is held until the mute ends."),
+    "flapping.mute_seconds": T("How long a flapping series stays muted. Messages held during the mute are not lost: Resolved is delivered after it ends."),
+    "logging.rotate": T("size: rotate when the file reaches \"Max size\" and keep \"Files kept\" old files. daily: new file each day. none: never rotate (the file grows forever)."),
+    "healthcheck.enable": T("Sends a \"still running\" message with counts at the times below, so silence can be told apart from a dead engine. Pair it with an external check if you need to know the whole host is down."),
+    "healthcheck.schedules": T("Daily times in HH:MM, comma separated, for example 08:00, 23:00.")
+  };
   function sec(id, ttl, rows) {
-    var help = id === 'spam' ? '<span class="sp"></span><button class="btn sm" data-help="spam" aria-label="' + esc(T('Explain')) + '" title="' + esc(T('Explain')) + '">?</button>' : '';
-    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3>' + help + '</div>' + (id === 'spam' ? spamHelp() : '') + rows.map(function (r) { return '<div class="setrow"><div><b>' + esc(r[1]) + '</b><div class="d">' + esc(r[2]) + '</div></div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
+    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3></div>' + rows.map(function (r) { var hp = HELP[r[0]]; return '<div class="setrow"><div><b>' + esc(r[1]) + '</b>' + (hp ? ' <button class="qbtn" data-help="' + esc(r[0]) + '" aria-label="' + esc(T('Explain')) + '" title="' + esc(T('Explain')) + '">?</button>' : '') + '<div class="d">' + esc(r[2]) + '</div>' + (hp ? '<div class="hx">' + esc(hp) + '</div>' : '') + '</div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
   }
   var typeOf = {}; SECS.forEach(function (s) { s[2].forEach(function (r) { typeOf[r[0]] = r[3]; }); }); CONSOLE_ROWS.forEach(function (r) { typeOf['#' + r[0]] = r[3]; });
   function setDirty() { var n = Object.keys(DIRTY).length; var b = $('savebar'); b.hidden = !n; b.style.display = n ? 'flex' : 'none'; }
@@ -83,7 +107,7 @@
       S = r[0].default; CONSOLE = r[0].console || {}; DIRTY = {}; setDirty();
       var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
       $('secs').innerHTML = all; hydrate($('secs'));
-      $('secs').onclick = function (e) { var b = e.target.closest ? e.target.closest('[data-help]') : null; if (!b) return; var h = $('help-' + b.getAttribute('data-help')); if (h) { var open = h.style.display === 'none'; h.hidden = !open; h.style.display = open ? 'flex' : 'none'; } };
+      $('secs').onclick = function (e) { var b = e.target.closest ? e.target.closest('[data-help]') : null; if (!b) return; var x = b.closest('.setrow').querySelector('.hx'); if (x) x.classList.toggle('open'); };
       var nav = SECS.map(function (s) { return [s[0], s[1]]; }).concat([['console', T('Console')], ['projects', T('Projects')], ['users', T('Users')], ['maint', T('Maintenance')]]);
       $('snav').innerHTML = nav.map(function (n) { return '<a href="#s-' + n[0] + '" data-n="' + n[0] + '">' + esc(n[1]) + '</a>'; }).join('');
       wire(r[1]);
