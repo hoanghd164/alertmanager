@@ -65,8 +65,9 @@
     "healthcheck.enable": T("Sends a \"still running\" message with counts at the times below, so silence can be told apart from a dead engine. Pair it with an external check if you need to know the whole host is down."),
     "healthcheck.schedules": T("Daily times in HH:MM, comma separated, for example 08:00, 23:00.")
   };
+  function keyOf(p) { return p.charAt(0) === '#' ? 'projects.yml › web.' + p.slice(1) : 'main.yml › default.' + p; }
   function sec(id, ttl, rows) {
-    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3></div>' + rows.map(function (r) { var hp = HELP[r[0]]; return '<div class="setrow"><div><span class="qw"><b>' + esc(r[1]) + '</b>' + (hp ? '<button class="qbtn" data-help="' + esc(r[0]) + '" aria-label="' + esc(T('Explain')) + '" title="' + esc(T('Explain')) + '">?</button><div class="hx" role="tooltip">' + esc(hp) + '</div>' : '') + '</span><div class="d">' + esc(r[2]) + '</div></div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
+    return '<div class="card" id="s-' + id + '"><div class="card-head"><h3>' + esc(ttl) + '</h3></div>' + rows.map(function (r) { var hp = HELP[r[0]]; return '<div class="setrow"><div>' + qlabel('<b>' + esc(r[1]) + '</b>', keyOf(r[0]), hp) + '<div class="d">' + esc(r[2]) + '</div></div><div>' + ctl(r[0], r[3]) + '</div></div>'; }).join('') + '</div>';
   }
   var typeOf = {}; SECS.forEach(function (s) { s[2].forEach(function (r) { typeOf[r[0]] = r[3]; }); }); CONSOLE_ROWS.forEach(function (r) { typeOf['#' + r[0]] = r[3]; });
   function setDirty() { var n = Object.keys(DIRTY).length; var b = $('savebar'); b.hidden = !n; b.style.display = n ? 'flex' : 'none'; }
@@ -107,11 +108,6 @@
       S = r[0].default; CONSOLE = r[0].console || {}; DIRTY = {}; setDirty();
       var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
       $('secs').innerHTML = all; hydrate($('secs'));
-      $('secs').onclick = function (e) {
-        var b = e.target.closest ? e.target.closest('[data-help]') : null, x = b ? b.parentNode.querySelector('.hx') : null, was = x && x.classList.contains('open');
-        Array.prototype.forEach.call($('secs').querySelectorAll('.hx.open'), function (n) { n.classList.remove('open'); });
-        if (x && !was) x.classList.add('open');
-      };
       var nav = SECS.map(function (s) { return [s[0], s[1]]; }).concat([['console', T('Console')], ['projects', T('Projects')], ['users', T('Users')], ['maint', T('Maintenance')]]);
       $('snav').innerHTML = nav.map(function (n) { return '<a href="#s-' + n[0] + '" data-n="' + n[0] + '">' + esc(n[1]) + '</a>'; }).join('');
       wire(r[1]);

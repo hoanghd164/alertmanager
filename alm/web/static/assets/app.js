@@ -178,7 +178,7 @@ var ICONS = {
         else if (x.type === 'textarea') inp = '<textarea id="' + id + '" data-k="' + esc(x.k) + '" rows="' + num(x.rows || 3) + '" placeholder="' + esc(x.ph || '') + '" class="mono">' + esc(v) + '</textarea>';
         else if (x.type === 'multi') inp = '<div class="chips" data-multi="' + esc(x.k) + '">' + (x.options.map(function (p) { return '<button type="button" class="chip ' + ((vals[x.k] || []).indexOf(p[0]) >= 0 ? 'on' : '') + '" data-v="' + esc(p[0]) + '">' + esc(p[1]) + '</button>'; }).join('') || '<span class="muted">' + T('none defined yet') + '</span>') + '</div>';
         else inp = '<input id="' + id + '" data-k="' + esc(x.k) + '" type="' + (x.type === 'password' ? 'password' : 'text') + '" value="' + esc(v) + '" placeholder="' + esc(x.ph || '') + '" ' + (x.mono ? 'class="mono"' : '') + ' autocomplete="off">';
-        return '<div class="field" style="grid-column:span ' + num(x.span || 2) + '"><label for="' + id + '">' + esc(x.label) + (x.req ? ' *' : '') + '</label>' + inp + (x.hint ? '<div class="hint">' + x.hint + '</div>' : '') + '<div class="err" data-err="' + esc(x.k) + '" hidden></div></div>';
+        return '<div class="field" style="grid-column:span ' + num(x.span || 2) + '"><label for="' + id + '">' + (window.FH_LOOKUP && window.FH_LOOKUP(x) ? window.FH_LOOKUP(x) : esc(x.label)) + (x.req ? ' *' : '') + '</label>' + inp + (x.hint ? '<div class="hint">' + x.hint + '</div>' : '') + '<div class="err" data-err="' + esc(x.k) + '" hidden></div></div>';
       };
       var m = openModal('<div class="row" style="margin-bottom:14px"><h3 class="grow">' + esc(o.title) + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
         (o.banner ? '<div class="banner info" style="margin-bottom:14px">' + icon('eye') + '<div>' + o.banner + '</div></div>' : '') +
@@ -321,5 +321,47 @@ var ICONS = {
       var go = function () { document.documentElement.lang = window.I18N.lang; fn(); hydrate(); };
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go();
     }
+  };
+})();
+
+(function () {
+  'use strict';
+  /* qlabel(labelHtml, yamlKey, helpText, under): label + "?" button + popover + the config key it maps to */
+  window.qlabel = function (label, key, help, under) {
+    return '<span class="qw">' + label + (help ? '<button type="button" class="qbtn" data-q aria-label="' + esc(T('Explain')) + '" title="' + esc(T('Explain')) + '">?</button><span class="hx' + (under ? ' under' : '') + '" role="tooltip">' + esc(help) + '</span>' : '') + '</span>' + (key ? '<code class="kp" title="' + esc(T('Matching key in the config file')) + '">' + esc(key) + '</code>' : '');
+  };
+  var closeQ = function () { Array.prototype.forEach.call(document.querySelectorAll('.hx.open'), function (n) { n.classList.remove('open'); }); };
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('[data-q]') : null, x = b ? b.parentNode.querySelector('.hx') : null, was = x && x.classList.contains('open');
+    if (e.target.closest && e.target.closest('.hx')) return;
+    closeQ(); if (x && !was) x.classList.add('open');
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeQ(); });
+})();
+
+(function () {
+  'use strict';
+  var FH = {
+    "Name": ["channels.<name> | receivers.<name> | groups.<name> | contacts.<name>", T("Name used by rules to refer to this item. Receivers and groups share one namespace, so a group cannot have the same name as a receiver.")],
+    "Bot token": ["channels.<name>.bot_token", T("Token from BotFather. It is stored in notify.yml and never shown again; leave it empty when editing to keep the current one.")],
+    "Proxy": ["channels.<name>.proxy", T("Empty or default = use the proxy from Settings. none = connect directly. Or a proxy URL (scheme, host and port) for this bot only.")],
+    "Bot": ["receivers.<name>.channel", T("Which bot (channel) sends the messages of this receiver.")],
+    "Chat id": ["receivers.<name>.chat_id", T("Telegram chat that receives the messages. Groups and supergroups are negative numbers such as -1001234567890. Add the bot to the chat first, then read the id from getUpdates.")],
+    "Topic id (optional)": ["receivers.<name>.topic_id", T("Only for forum-style supergroups: id of the topic to post into. Empty = the main chat.")],
+    "Receivers": ["groups.<name>", T("The receivers that get every message sent to this group. One message is delivered to each member, so a group is the way to alert several chats at once.")],
+    "Telegram handle": ["contacts.<name>", T("The @username mentioned in the message. A rule lists contact names, and the handle is what appears in the text.")],
+    "Group name": ["datasources.prometheus.<GROUP>", T("A datasource group, normally one Prometheus cluster with several replicas. Rules pick groups with their `groups` regex.")],
+    "Canary queries (one per line)": ["datasources.canary.<GROUP>", T("A replica is eligible for leader only if each query returns at least one series. This avoids electing a replica that is up but empty. Empty = health checks only.")],
+    "Endpoints (one per line, host:port)": ["datasources.prometheus.<GROUP>[].endpoint", T("Prometheus replicas of this group. The engine queries one leader and fails over to another according to the datasource policy in Settings.")],
+    "Endpoint (host:port)": ["datasources.prometheus.<GROUP>[].endpoint", T("Address of the Prometheus replica as host:port, without the URL scheme.")],
+    "Priority": ["datasources.prometheus.<GROUP>[].priority", T("Higher is preferred as leader. 0 = no preference: the current leader stays until it fails (sticky).")],
+    "Note": ["datasources.prometheus.<GROUP>[].note", T("Free text for people (where the replica lives, who owns it). Not used by the engine.")],
+    "Until": ["datasources.prometheus.<GROUP>[].maintenance_until", T("The endpoint is skipped as leader until this time, so you can restart or upgrade it without a failover alert storm. It is written into main.yml and ends by itself.")]
+  };
+  /* formModal fields keep their EN label in x.label (already translated by T); look the help up by the untranslated key x.hk or by label */
+  window.FH_LOOKUP = function (x) {
+    var h = FH[x.hk || x.label];
+    if (!h) { for (var k in FH) { if (T(k) === x.label) { h = FH[k]; break; } } }
+    return h ? qlabel(esc(x.label), h[0], h[1], true) : '';
   };
 })();

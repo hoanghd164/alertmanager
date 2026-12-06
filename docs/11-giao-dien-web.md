@@ -141,3 +141,7 @@ Lưu ý:
 Danh sách route, mã lỗi và mô hình bảo mật: `memory/API.md` (thiết kế) và `alm/web/app.py` (thực tế). Lỗi luôn có dạng
 `{"error": {"code", "message", "details"}}` với mã HTTP: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `unavailable` 503, `internal` 500,
 `too_many_attempts` 429, `must_change_password` 403. Mọi route nhận `?project=NAME` (mặc định: project mặc định).
+
+## Nút `?` và key cấu hình
+
+Trong **Settings**, form **Rule**, form **Notify** và **Endpoints**, mỗi mục quan trọng có nút `?` cạnh tên: bấm để xem giải thích (bấm ra ngoài hoặc Esc để đóng). Dưới tên mục là **key tương ứng trong file config** (ví dụ `main.yml › default.digest.threshold`, `receivers.<name>.chat_id`, `on_absent.mode`), dùng để đối chiếu khi sửa tay YAML hoặc dùng CLI.

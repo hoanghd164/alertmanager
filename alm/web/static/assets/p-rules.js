@@ -78,7 +78,34 @@
     var routes = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
     var dis = ro ? ' disabled' : '';
     var sel = function (f, opts, val, attr) { return '<select data-f="' + f + '"' + dis + (attr || '') + '>' + opts.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>'; };
-    var field = function (label, html, span, hint) { return '<div class="field" style="grid-column:span ' + num(span || 2) + '"><label>' + label + '</label>' + html + (hint ? '<div class="hint">' + hint + '</div>' : '') + '</div>'; };
+    var RH = {
+      "id": ["id", T("Stable identifier of the rule. Alert state, silences and history follow the id, not the title, so renaming the id makes a new rule and leaves the old state orphaned.")],
+      "title": ["title", T("Human name shown in messages and lists. Safe to change at any time.")],
+      "type": ["levels | states", T("levels: a number compared with thresholds (CPU %, disk %). states: a code or status mapped to names (up/down, HTTP 4xx/5xx). In the YAML there is no `type` key: the rule has either `levels` or `states`.")],
+      "enable": ["enable", T("Off = the rule is not evaluated and sends nothing. Use it to park a rule without deleting it.")],
+      "query": ["query", T("PromQL returning one value per series. Do not filter with a comparison (> 90) in the query: when the value is fine the series would vanish and the rule could not tell \"OK\" from \"no data\". Let the levels do the comparing.")],
+      "levels": ["levels", T("Thresholds mapped to a severity, for example 75 → warning, 90 → critical. The highest threshold reached is the current band. Operator is `when` (default: value above or equal).")],
+      "unit": ["unit, hysteresis", T("Unit is only text printed after the value (%, ms…). Hysteresis stops flapping around a threshold on the way down: a band is left only when the value drops below (threshold − hysteresis), and Resolved follows the same rule. With 75 and hysteresis 3, it stays in band 75 until the value is under 72. It has no effect going up.")],
+      "states": ["states, bad", T("Maps a value to a name, then bad maps a name to a severity (ok = not bad). Ranges such as 4xx or 5xx are allowed for HTTP-like codes.")],
+      "for": ["for", T("How long a bad condition must last before the alert fires. It is counted in samples: N = for ÷ max(every, engine interval), rounded up. With for 2m and interval 30s you need 4 bad samples in a row; a good sample resets the count. Recovery uses the same N good samples before Resolved.")],
+      "repeat": ["repeat", T("Reminder period while the alert stays open (for example 6h). Empty or 0 = no reminders, the alert is announced once.")],
+      "every": ["every", T("Evaluation period of this rule. It cannot be faster than the engine interval (Settings → Loop interval): a smaller value is raised to it and lint warns you. A larger value makes the rule run only on the loops that fall due.")],
+      "groups": ["groups", T("Regex matched against the whole datasource group (cluster) name. `.*` = every group; `CEPH-.*` = only the Ceph clusters. The rule is evaluated once per matching group.")],
+      "on_absent": ["on_absent.mode", T("What to do when a series that was bad disappears (exporter down, host removed, label changed). nodata: keep the alert open and send \"No data\". resolve: treat it as recovered.")],
+      "expire": ["on_absent.expire", T("A No-data entry is closed silently (no message) after this long, so removed hosts do not stay open forever. Default 24h.")],
+      "drop": ["drop_labels", T("Labels removed from the series identity and the message. Series that differ only by a dropped label become one alert, so do not drop a label that tells hosts apart. The default list (job, instance, prometheus, …) comes from rule_defaults in Settings/main.yml.")],
+      "depends_on": ["depends_on", T("Parent rules. While a parent is pending or firing for the same target (see match_on) in the same group, this rule's messages are held, so you get one \"Node down\" instead of fifty child alerts.")],
+      "match_on": ["match_on", T("Labels that must be equal on parent and child to count as the same target, for example hostname. Both rules must still carry the label after drop_labels.")],
+      "notify": ["notify (or notify.default)", T("Receiver or group that gets the messages. If you also pick a critical target below, the YAML becomes notify: {default: …, critical: …}.")],
+      "notify_crit": ["notify.critical", T("Optional separate receiver or group for critical severity (for example the on-call chat). Empty = critical goes to the same place as the rest.")],
+      "contacts": ["contacts", T("People mentioned (@user) in the message so Telegram notifies them personally. Names come from the Notify page (contacts).")],
+      "message": ["message", T("Custom text template for this rule. Placeholders: {{ value }}, {{ unit }}, {{ state }}, {{ labels.x }}. Empty = the default message.")],
+      "runbook": ["runbook", T("Link to the procedure for this alert, added to the message so whoever is on duty knows what to do.")]
+    };
+    var field = function (label, html, span, hint) {
+      var mk = /data-(?:f|multi|swf)="(\w+)"/.exec(html), nm = html.indexOf('data-lv=') >= 0 ? 'levels' : html.indexOf('data-st=') >= 0 ? 'states' : (mk ? mk[1] : ''), h = RH[nm];
+      return '<div class="field" style="grid-column:span ' + num(span || 2) + '"><label>' + (h ? qlabel(label, h[0], h[1], true) : label) + '</label>' + html + (hint ? '<div class="hint">' + hint + '</div>' : '') + '</div>';
+    };
     var inp = function (f, ph, mono) { return '<input data-f="' + f + '" type="text" value="' + esc(m[f]) + '" placeholder="' + esc(ph || '') + '" ' + (mono ? 'class="mono"' : '') + dis + ' autocomplete="off">'; };
     var chipsOf = function (k, opts) { return '<div class="chips" data-multi="' + k + '">' + (opts.map(function (p) { return '<button type="button" class="chip ' + (m[k].indexOf(p[0]) >= 0 ? 'on' : '') + '" data-v="' + esc(p[0]) + '"' + dis + '>' + esc(p[1]) + '</button>'; }).join('') || '<span class="muted">' + T('none') + '</span>') + '</div>'; };
     var sevOpts = SEVS.map(function (s) { return [s, s]; });
