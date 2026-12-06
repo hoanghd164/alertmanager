@@ -263,7 +263,7 @@ textarea, input { color: var(--text); } textarea { font-family: inherit; } texta
 
 .qbtn { width: 18px; height: 18px; padding: 0; margin-left: 6px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1; cursor: pointer; vertical-align: middle; }
 .qbtn:hover { color: var(--text); border-color: var(--muted); }
-.qw { position: relative; display: inline-block; }
+.qw { position: relative; display: inline-block; white-space: nowrap; } .setrow .qw b { display: inline; }
 .hx { display: none; position: absolute; z-index: 30; left: calc(100% + 8px); top: -6px; width: min(380px, 55vw); padding: 10px 12px; border-radius: 10px; background: var(--card); border: 1px solid var(--info); box-shadow: 0 8px 24px rgba(0,0,0,.18); font-size: 12.5px; line-height: 1.55; font-weight: 400; white-space: normal; }
 .hx.open { display: block; }
-@media (max-width: 700px) { .qw { display: block; } .hx { position: static; width: auto; margin-top: 8px; box-shadow: none; background: var(--info-soft); } }
+@media (max-width: 700px) { .qw { display: block; white-space: normal; } .hx { position: static; width: auto; margin-top: 8px; box-shadow: none; background: var(--info-soft); } }
