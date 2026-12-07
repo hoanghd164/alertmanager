@@ -67,6 +67,9 @@ def setup_logging(project, base=None, console=None):
     d = paths.log_dir(base, s)
     os.makedirs(d, exist_ok=True)
     level = getattr(logging, str(s.get("level", "info")).upper(), logging.INFO)
+    only = _level_set(s.get("levels"))                      # exactly these levels (a non-empty `levels` list) instead of "this level and above"
+    if only:
+        level = min(only)
     root = logging.getLogger()
     root.setLevel(level)
     for h in list(root.handlers):
@@ -81,12 +84,36 @@ def setup_logging(project, base=None, console=None):
     else:
         fh = logging.handlers.RotatingFileHandler(path, maxBytes=int(float(s.get("max_mb", 10)) * 1048576), backupCount=int(s.get("backups", 7)), encoding="utf-8")
     fh.setFormatter(fmt)
+    if only:
+        fh.addFilter(_OnlyLevels(only))
     root.addHandler(fh)
     if console if console is not None else bool(s.get("console", True)):
         ch = logging.StreamHandler(sys.stderr)
         ch.setFormatter(fmt)
+        if only:
+            ch.addFilter(_OnlyLevels(only))
         root.addHandler(ch)
     return path
+
+
+def _level_set(names):
+    """{'info', 'error'} -> {logging.INFO, logging.ERROR}; anything unknown is ignored; empty/None -> empty set (use the threshold)."""
+    out = set()
+    for n in names if isinstance(names, (list, tuple)) else ():
+        v = getattr(logging, str(n).strip().upper(), None)
+        if isinstance(v, int):
+            out.add(v)
+    return out
+
+
+class _OnlyLevels(logging.Filter):
+    """Pass a record only when its level is one of the chosen ones (the root level is set to the lowest chosen)."""
+    def __init__(self, levels):
+        super().__init__()
+        self.levels = frozenset(levels)
+
+    def filter(self, record):
+        return record.levelno in self.levels
 
 
 def build_engine(project_dir, base=None, clock=None, with_workers=True):

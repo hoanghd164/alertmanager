@@ -19,16 +19,28 @@
       ['datasource_policy.latency_min_diff_ms', T('Latency min. difference (ms)'), T('…and at least this much slower…'), 'num'], ['datasource_policy.latency_for', T('Latency for'), T('…continuously for this long.'), 'text'],
       ['datasource_policy.min_active_seconds', T('Keep leader at least (s)'), T('No switch back and forth faster than this.'), 'num'], ['datasource_policy.failover_grace_loops', T('Grace loops after a switch'), T('No "No data" counting right after a switch.'), 'num'],
       ['datasource_policy.timeout_seconds', T('Query timeout (s)'), T('Per HTTP query.'), 'num'], ['datasource_policy.max_workers', T('Fetch threads'), T('Parallel Prometheus queries.'), 'num'], ['datasource_policy.max_series', T('Max series per query'), T('Larger answers are truncated.'), 'num']]],
-    ['logging', T('Logging'), [['logging.level', T('Level'), '', ['debug', 'info', 'warning', 'error']], ['logging.rotate', T('Rotation'), '', ['size', 'daily', 'none']], ['logging.max_mb', T('Max size (MB)'), '', 'num'], ['logging.backups', T('Files kept'), '', 'num']]],
+    ['logging', T('Logging'), [['logging.levels', T('Log levels'), T('Which kinds of lines are written to the log file.'), 'levels'], ['logging.rotate', T('Rotation'), '', ['size', 'daily', 'none']], ['logging.max_mb', T('Max size (MB)'), '', 'num'], ['logging.backups', T('Files kept'), '', 'num']]],
     ['ruledef', T('Rule defaults'), [['rule_defaults.notify', T('Default notify'), T('Receiver or group a rule uses when it names none.'), 'notify'], ['rule_defaults.for', T('Default for'), T('Pending time before firing, e.g. 2m.'), 'text'], ['rule_defaults.every', T('Default every'), T('Evaluation period, e.g. 30s.'), 'text']]],
     ['health', T('Health check message'), [['healthcheck.enable', T('Send heartbeat'), T('A "still running" message with counts.'), 'sw'], ['healthcheck.schedules', T('Times'), T('Daily times, comma separated.'), 'list'], ['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'notify']]]
   ];
   var CONSOLE_ROWS = [['title', T('Title'), '', 'text'], ['language', T('Default language'), '', ['en', 'vi']], ['theme', T('Default theme'), '', ['auto', 'light', 'dark']]];
 
   function valOf(p, t) { var v = p.charAt(0) === '#' ? CONSOLE[p.slice(1)] : get(p); if (p in DIRTY) v = DIRTY[p]; return t === 'list' && Array.isArray(v) ? v.join(', ') : v; }
+  var LVLS = ['debug', 'info', 'warning', 'error', 'critical'];
+  /* the levels written to the log: the saved `logging.levels` list when it is not empty, else the old threshold `logging.level` and everything above it */
+  function levelsOf(v) {
+    if (Array.isArray(v) && v.length) return v.map(function (x) { return String(x).toLowerCase(); });
+    var i = LVLS.indexOf(String(get('logging.level') || 'info').toLowerCase());
+    return LVLS.slice(i < 0 ? 1 : i);
+  }
   function ctl(p, t) {
     var v = valOf(p, t);
     if (t === 'sw') return '<div class="row" style="justify-content:flex-end"><button class="switch ' + (v ? 'on' : '') + '" data-k="' + esc(p) + '" data-t="sw" aria-label="' + esc(p) + '"></button></div>';
+    if (t === 'levels') {                                     // pick any of the log levels, or All; an empty saved list falls back to the old threshold `level`
+      var on = levelsOf(v), allOn = LVLS.every(function (x) { return on.indexOf(x) >= 0; });
+      return '<div class="chips" data-lvls="' + esc(p) + '">' + '<button type="button" class="chip ' + (allOn ? 'on' : '') + '" data-lvl="*"' + (isAdmin() ? '' : ' disabled') + '>' + esc(T('All')) + '</button>' +
+        LVLS.map(function (x) { return '<button type="button" class="chip ' + (on.indexOf(x) >= 0 ? 'on' : '') + '" data-lvl="' + x + '"' + (isAdmin() ? '' : ' disabled') + '>' + x + '</button>'; }).join('') + '</div>';
+    }
     if (t === 'notify' && v !== null && typeof v === 'object') {       // a per-severity map ({default:, critical:}): shown, edited in main.yml
       return '<span class="mono muted" style="font-size:12.5px">' + esc(Object.keys(v).map(function (k) { return k + ': ' + v[k]; }).join(' · ')) + '</span><div class="muted" style="font-size:12px">' + esc(T('A per-severity map: edit it in main.yml.')) + '</div>';
     }
@@ -76,6 +88,7 @@
     "flapping.window_seconds": T("Flapping is one alert going Resolved and then bad again and again. Failing again within this many seconds after Resolved counts as a reopen, and the message is tagged Flapping."),
     "flapping.max_reopens": T("After this many reopens inside the window, one \"Flapping muted\" message is sent and the series goes silent for \"Mute time\". Its Resolved message is held until the mute ends."),
     "flapping.mute_seconds": T("How long a flapping series stays muted. Messages held during the mute are not lost: Resolved is delivered after it ends."),
+    "logging.levels": T("Pick the kinds of lines that are written to the log file: debug (fine detail), info (normal activity such as messages sent), warning (something odd but handled), error (something failed), critical (the engine cannot continue). All = every kind. Only the picked kinds are written, so leaving out info keeps the file small but hides normal activity. At least one must stay selected."),
     "logging.rotate": T("size: rotate when the file reaches \"Max size\" and keep \"Files kept\" old files. daily: new file each day. none: never rotate (the file grows forever)."),
     "healthcheck.enable": T("Sends a \"still running\" message with counts at the times below, so silence can be told apart from a dead engine. Pair it with an external check if you need to know the whole host is down."),
     "healthcheck.schedules": T("Daily times in HH:MM, comma separated, for example 08:00, 23:00.")
@@ -137,6 +150,15 @@
       var ch = function () { if (t === 'sw') { DIRTY[k] = !valOf(k, 'sw'); i.classList.toggle('on'); } else DIRTY[k] = t === 'num' ? (i.value.trim() === '' ? null : Number(i.value)) : t === 'list' ? i.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean) : i.value; setDirty(); };
       if (!isAdmin() && t === 'sw') i.disabled = true;
       if (t === 'sw') i.onclick = ch; else i.oninput = i.onchange = ch;
+    });
+    s.addEventListener('click', function (e) {                // log level chips: toggle one level, or All
+      var c = e.target.closest('[data-lvl]'); if (!c || !isAdmin()) return;
+      var box = c.closest('[data-lvls]'), k = box.dataset.lvls, cur = levelsOf(valOf(k, 'levels')), n = c.dataset.lvl, next;
+      if (n === '*') next = LVLS.slice();
+      else next = cur.indexOf(n) >= 0 ? cur.filter(function (x) { return x !== n; }) : cur.concat([n]);
+      if (!next.length) { toast(T('Keep at least one log level.'), 'err'); return; }
+      DIRTY[k] = LVLS.filter(function (x) { return next.indexOf(x) >= 0; });             // canonical order
+      box.outerHTML = ctl(k, 'levels'); setDirty();
     });
     var snav = $('snav'); snav.onclick = function (e) { var a = e.target.closest('a'); if (!a) return; e.preventDefault(); $('s-' + a.dataset.n).scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     if (!isAdmin()) return;

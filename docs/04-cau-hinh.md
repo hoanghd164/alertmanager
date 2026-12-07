@@ -102,7 +102,8 @@ Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn �
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
 | `logging.dir` | `log` | thư mục log (tương đối so với `ALM_HOME`) | restart |
-| `logging.level` | `info` | `debug`/`info`/`warning`/`error`/`critical` | restart |
+| `logging.level` | `info` | ngưỡng tối thiểu: ghi mức này **và mọi mức cao hơn** (`debug` < `info` < `warning` < `error` < `critical`). Bị `levels` ghi đè khi `levels` không rỗng | restart |
+| `logging.levels` | `[]` | danh sách `debug`/`info`/`warning`/`error`/`critical` (không phân biệt hoa thường): ghi **đúng các loại đã chọn**, ví dụ `[info, error]` bỏ warning. Rỗng = dùng ngưỡng `level`. Trên web (Settings → Logging) là các chip chọn nhiều + nút **All** | restart |
 | `logging.rotate` | `size` | `size`, `daily` hoặc `none` (không xoay) | restart |
 | `logging.max_mb` | `10` | dung lượng mỗi file log trước khi xoay | restart |
 | `logging.backups` | `7` | số file log giữ lại | restart |
@@ -214,7 +215,8 @@ lặng** (không resolved).
 | Thông báo | Nguyên nhân |
 |---|---|
 | `default.interval must be a number (got '30s')` | `interval` là number, không nhận duration |
-| `default.logging.rotate must be one of size, none` | `daily` không được hỗ trợ ở lớp config |
+| `default.logging.rotate must be one of size, daily, none` | giá trị khác `size`/`daily`/`none` (code hiện chấp nhận cả `daily`) |
+| `default.logging.levels must be a list of debug\|info\|warning\|error\|critical` | `levels` không phải danh sách, hoặc có tên không hợp lệ |
 | `rule 'x': no notify target` | rule bật mà thiếu `notify` và `rule_defaults.notify` rỗng |
 | `notify default 'x' is not a receiver or group in notify.yml` | tên sai chính tả |
 | `datasource_notify 'x' is not a receiver or group` | như trên, cho `datasource_notify` / `healthcheck.notify` |

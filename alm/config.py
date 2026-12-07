@@ -49,6 +49,7 @@ log = logging.getLogger("alm.config")
 SEVERITIES = ("info", "warning", "error", "critical")
 SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 WHEN_OPS = (">", ">=", "<", "<=")
+LOG_LEVEL_NAMES = ("debug", "info", "warning", "error", "critical")
 # labels never part of a series identity (nor of the stored labels): the metric name and Prometheus HA replica labels, so a leader
 # switch between replicas does not re-key every alert. Everything else (job, instance, ...) is part of the identity.
 IDENTITY_DROP = frozenset({"__name__", "prometheus", "prometheus_replica", "__replica__"})
@@ -136,7 +137,9 @@ def default_settings() -> Dict[str, Any]:
         # periodic heartbeat message at the HH:MM times below, sent to `notify`
         "healthcheck": {"enable": True, "schedules": ["08:00", "23:00"], "notify": ""},
         # logging: directory, level, rotation (size), max file MB, kept backups, also log to console
-        "logging": {"dir": "log", "level": "info", "rotate": "size", "max_mb": 10, "backups": 7, "console": True},
+        # `levels` (a list of debug|info|warning|error|critical) wins when it is not empty: exactly those levels are written.
+        # Empty = the older threshold `level` (that level and everything above it).
+        "logging": {"dir": "log", "level": "info", "levels": [], "rotate": "size", "max_mb": 10, "backups": 7, "console": True},
         # SQLite state database; `<project>` is replaced by the project name
         "database": {"path": "db/<project>.sqlite"},
         # rule files relative to the project dir (`../shared/x.yml` allowed); [] = every rules/*.yml
@@ -1302,6 +1305,9 @@ def _validate_settings(s, errs):
         if not isinstance(sch, list) or not all(isinstance(x, str) and _HHMM.match(x) for x in sch):
             errs.append("main.yml: default.healthcheck.schedules must be a list of \"HH:MM\" strings (got %r)" % (sch,))
     enum("logging.level", ("debug", "info", "warning", "error", "critical"))
+    lv = get("logging.levels")
+    if lv is not None and (not isinstance(lv, list) or not all(isinstance(x, str) and x.lower() in LOG_LEVEL_NAMES for x in lv)):
+        errs.append("main.yml: default.logging.levels must be a list of %s (got %r)" % ("|".join(LOG_LEVEL_NAMES), lv))
     enum("logging.rotate", ("size", "daily", "none"))
     num("logging.max_mb", 0.1)
     num("logging.backups", 0, True)

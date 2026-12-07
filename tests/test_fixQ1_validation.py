@@ -341,6 +341,56 @@ class WebCheckYamlWithRules(WebCheckYaml):
         self.assertIn("delete d.drop_labels", js)
 
 
+class LogLevelsChoice(unittest.TestCase):
+    """`logging.levels` writes exactly the picked levels; empty/absent keeps the older "this level and above" threshold."""
+    def _run(self, logging_cfg):
+        import logging
+        from types import SimpleNamespace
+        from alm import runtime
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proj = SimpleNamespace(settings={"logging": dict({"dir": d, "rotate": "none", "console": False}, **logging_cfg)}, name="p", dir=d)
+        runtime._ident = lambda p: "p"
+        path = runtime.setup_logging(proj, base=d, console=False)
+        lg = logging.getLogger("alm.levelstest")
+        for name in ("debug", "info", "warning", "error", "critical"):
+            getattr(lg, name)("line-" + name)
+        for h in list(logging.getLogger().handlers):
+            h.flush()
+            logging.getLogger().removeHandler(h)
+        return open(path, encoding="utf-8").read()
+
+    def test_exact_levels(self):
+        out = self._run({"levels": ["info", "error"]})
+        self.assertIn("line-info", out)
+        self.assertIn("line-error", out)
+        for gone in ("line-debug", "line-warning", "line-critical"):
+            self.assertNotIn(gone, out, gone)
+
+    def test_all_levels_and_threshold_fallback(self):
+        out = self._run({"levels": ["debug", "info", "warning", "error", "critical"]})
+        self.assertTrue(all(("line-" + n) in out for n in ("debug", "info", "warning", "error", "critical")))
+        out = self._run({"level": "warning", "levels": []})               # no list: the old threshold (warning and above)
+        self.assertNotIn("line-info", out)
+        self.assertIn("line-warning", out)
+        self.assertIn("line-critical", out)
+
+    def test_lint_rejects_unknown_level_names(self):
+        from alm import config as C
+        for bad in (["info", "loud"], "info", [1]):
+            errs = []
+            C._validate_settings({"logging": {"levels": bad}}, errs)
+            self.assertTrue(any("logging.levels" in e for e in errs), (bad, errs))
+        errs = []
+        C._validate_settings({"logging": {"levels": ["info", "Error"]}}, errs)          # names are case-insensitive
+        self.assertFalse(any("logging.levels" in e for e in errs), errs)
+
+    def test_static_settings_has_level_chips(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8").read()
+        for needle in ("'logging.levels'", "t === 'levels'", "data-lvl", "Keep at least one log level."):
+            self.assertIn(needle, js)
+
+
 class StaticImportModal(unittest.TestCase):
     def test_p_rules_calls_check_yaml_and_escapes(self):
         with open(os.path.join(STATIC, "p-rules.js"), encoding="utf-8") as f:
