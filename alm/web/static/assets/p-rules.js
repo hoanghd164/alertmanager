@@ -208,6 +208,7 @@
     /* ---- live preview of the Telegram message (a real series when the labels were detected, else a made-up host) ---- */
     function preview() {
       if (ro) return Promise.resolve();                                   // read-only viewers cannot call the preview API
+      if (!m.id.trim() || !m.query.trim()) { ++pvSeq; PV = { ok: true, text: '', errors: [], source: '' }; if (tab === 'preview') upd(); return Promise.resolve(); }   // a blank new rule: nothing to render yet
       var my = ++pvSeq, body = { rule: toDict(m, base), kind: pvKind };
       if (DET && DET.sample && DET.key === detKey()) { body.labels = DET.sample.labels; body.value = DET.sample.value; body.group = DET.group; }
       return API.post('/api/rules/preview', body, { quiet: true }).then(function (r) { if (my === pvSeq) { PV = r; if (tab === 'preview') upd(); } },
@@ -220,7 +221,8 @@
       var note = live && PV.source === 'live-labels' ? T('Real labels from your query (group {g}). That series is healthy right now (value {v}), so the value shown is a sample of the highest level.', { g: DET.group, v: fmtVal(DET.sample.value) }) :
         live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
         (DET ? T('The query or groups changed since the labels were detected: press Detect labels again for a real series.') : T('A made-up host. Press Detect labels (under the query) to preview with a real series.'));
-      return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
+      if (!m.id.trim() || !m.query.trim()) return '<div class="muted" style="padding:6px 2px">' + T('Fill in the rule id and the query: the message preview appears as soon as the rule is valid.') + '</div>';
+      return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" class="select" style="width:auto" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
         '<span class="muted" style="font-size:12px">' + T('Updates as you type. Nothing is sent.') + '</span></div>' +
         (PV.ok ? '<pre class="code" id="pvtxt" style="white-space:pre-wrap">' + esc(PV.text || '…') + '</pre>' :
           '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('Fix this to see the preview:') + '<ul style="margin:6px 0 0 16px">' + (PV.errors || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>') +
@@ -501,7 +503,16 @@
         confirmBox(T('Delete rule “{id}”?', { id: id }), T('{n} open alert(s) of this rule will be closed <b>silently</b>. The rules file is backed up first.', { n: num(r.firing + r.pending + r.nodata) }) +
           (kids.length ? '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Used by <b>{k}</b> via depends_on — they will lose their parent.', { k: esc(kids.join(', ')) }) + '</div></div>' : '') +
           '<label class="row" style="margin-top:14px;gap:8px;cursor:pointer"><input type="checkbox" id="purgeh"><span>' + T('Also delete its history (events, baselines, silences aimed exactly at this rule). <b>This cannot be undone.</b>') + '</span></label>',
-          function () { act(API.del('/api/rules/' + API.enc(id) + (purge ? '?purge_history=1' : '')), T('Rule deleted · backup saved'), rerender); });
+          function () {
+            // the query string goes through opts.params (the client appends ?project=... itself); the row disappears at once, then the list is re-read
+            act(API.del('/api/rules/' + API.enc(id), {}, purge ? { params: { purge_history: true } } : undefined), T('Rule deleted · backup saved'), function () {
+              LIST = LIST.filter(function (x) { return x.id !== id; });
+              var tb = document.getElementById('tbl'), ch = document.getElementById('chips');
+              if (tb) { tb.innerHTML = listHtml(); hydrate(tb); }
+              if (ch) ch.innerHTML = chipsHtml();
+              return rerender();
+            });
+          });
         var purge = false, ph = document.getElementById('purgeh');
         if (ph) ph.onchange = function () { purge = ph.checked; };
         return;

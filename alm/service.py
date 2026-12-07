@@ -796,9 +796,9 @@ def rule_delete(ctx, id, purge=False) -> Dict[str, Any]:
         raise _cfg_error(e)
     _post_reload(ctx)
     out = {"closed_alerts": closed, "dependents": deps}
-    if purge:
-        res = _control(ctx, "rule_purge", {"rule": id}, True)
-        out["purge"] = res.get("result") if res.get("status") == "done" else {"status": res.get("status"), "engine_alive": res.get("engine_alive")}
+    if purge:                                              # queued, never awaited: the engine runs it on its next loop (up to ~30 s)
+        res = _control(ctx, "rule_purge", {"rule": id}, False)
+        out["purge"] = {"queued": True, "request_id": res.get("request_id"), "engine_alive": res.get("engine_alive")}
     return out
 
 

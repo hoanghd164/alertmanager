@@ -288,6 +288,12 @@ class WebCheckYamlWithRules(WebCheckYaml):
             self.assertIn(needle, js)
         self.assertNotIn("location.reload", js)
 
+    def test_static_rule_delete_uses_params_and_updates_the_list_at_once(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
+        self.assertNotIn("'?purge_history=1'", js)                  # the client builds the query string itself (project=...)
+        for needle in ("params: { purge_history: true }", "LIST = LIST.filter(function (x) { return x.id !== id; })"):
+            self.assertIn(needle, js)
+
     def test_static_rule_form_has_no_drop_labels_field(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
         self.assertNotIn("inp('drop'", js)
