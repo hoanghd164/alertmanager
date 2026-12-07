@@ -125,7 +125,7 @@ Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `group
 | `notify` | `''` | rule bật mà không có notify (kể cả mặc định) là **lỗi lint** |
 | `contacts` | `[]` | |
 | `groups` | `.*` | regex khớp toàn phần tên group |
-| `hide_labels` | `[]` | label **chỉ ẩn khỏi tin nhắn** (ví dụ `job`), không đổi định danh series nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong message/title vẫn dùng được cho label bị ẩn. Muốn tin gọn thì dùng key này |
+| `hide_labels` | `[]` | label **chỉ ẩn khỏi tin nhắn** (ví dụ `job`), không đổi định danh series nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong message/title vẫn dùng được cho label bị ẩn. Muốn tin gọn thì dùng key này. Thêm tên `datasource_group` (không phân biệt hoa thường) để ẩn dòng `Datasource_group:` của riêng rule đó (dòng này không phải label; muốn ẩn cho mọi rule thì tắt `msg.show_group`) |
 | `drop_labels` | (đã bỏ) | khoá cũ vẫn đọc được nhưng chỉ còn là bí danh của `hide_labels` (kèm cảnh báo lint); không còn đổi định danh hay gộp series. Mặc định cũ `[job, instance, ...]` đã bỏ: giờ `job`/`instance` nằm trong định danh series |
 | `on_absent` | `{mode: nodata, expire: 24h}` | rule khai `on_absent: resolve` hay `{expire: 2h}`; `expire` bỏ trống thì lấy từ đây |
 
