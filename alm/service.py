@@ -733,6 +733,7 @@ def rule_save(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
         raise _err("not_found", "rule '%s' not found" % orig_id)
     try:
         written = cfgmod.write_rule(ctx.dir, d, file=file)
+        merge_warns = cfgmod.last_write_warnings()
         if orig_id and orig_id != new_rule.id:
             try:
                 cfgmod.delete_rule(ctx.dir, orig_id)
@@ -746,6 +747,7 @@ def rule_save(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
         raise _cfg_error(e)
     _post_reload(ctx)
     warns = list(rule_lint(ctx, d, orig_id=new_rule.id)["warnings"]) if ctx.project_or_none() is not None else []
+    warns.extend(merge_warns)
     if orig_id and orig_id != new_rule.id:
         db = ctx.try_db_ro()
         for sl in (db.silences() if db is not None else []):
@@ -2375,13 +2377,37 @@ def _tail_lines(path, max_bytes=_TAIL_BYTES) -> List[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+def _log_epoch(text, prev) -> float:
+    """Epoch seconds of a local log timestamp (no offset in the line). tm_isdst=-1 lets the C library decide; during the DST
+    fall-back hour the wall clock repeats, so when the result jumps back against the previous line try both DST flags and
+    keep the one that continues forward in time (so the live-tail cursor never goes backwards and skips an hour)."""
+    st = time.strptime(text, "%Y-%m-%d %H:%M:%S")
+    base = [st.tm_year, st.tm_mon, st.tm_mday, st.tm_hour, st.tm_min, st.tm_sec, 0, 0]
+    ts = time.mktime(tuple(base + [-1]))
+    if time.daylight:
+        cands = set()
+        for flag in (1, 0):                             # a wall time that exists with both flags is the repeated hour
+            try:
+                c = time.mktime(tuple(base + [flag]))
+            except (ValueError, OverflowError):
+                continue
+            if time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c)) == text:
+                cands.add(c)
+        if len(cands) > 1:                              # ambiguous: continue forward from the previous line
+            fwd = [c for c in cands if c >= prev - 1]
+            return min(fwd) if fwd else max(cands)
+    return ts
+
+
 def _parse_log(lines) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
+    prev = 0.0
     for ln in lines:
         m = _LOG_RE.match(ln)
         if m:
             try:
-                ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                ts = _log_epoch(m.group(1), prev)
+                prev = ts
             except (ValueError, OverflowError):
                 ts = 0.0
             out.append({"ts": ts, "time": m.group(1), "level": m.group(2), "logger": m.group(3), "msg": scrub(m.group(4))})

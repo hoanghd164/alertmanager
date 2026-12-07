@@ -206,7 +206,7 @@ notify:
 
 ### `alm config diff`
 
-Giá trị giống bí mật (`*token*`, `*password*`, `*secret*`, `*key*`, `user:pass@` trong URL) luôn bị che trong đầu ra, cho cả `main.yml` và `notify.yml`. Khi project không load được, `config set/unset`, `rule enable/disable/set`, `notify set` vẫn chạy để sửa lỗi (chỉ từ chối thay đổi làm xấu thêm). `endpoint group rename/rm` chỉ từ chối khi một regex `groups:` của rule khớp tên cũ mà không còn khớp tên mới (rename) hoặc không còn khớp group nào khác (rm).
+Giá trị giống bí mật (`*token*`, `*password*`, `*secret*`, `*key*`, `user:pass@` trong URL) luôn bị che trong đầu ra, cho cả `main.yml` và `notify.yml`. Khi project không load được, `config set/unset`, `rule enable/disable/set` (quét thẳng `rules/*.yml` khi `main.yml` không parse được; id trùng ở nhiều file hoặc không thấy thì từ chối), `notify set` vẫn chạy để sửa lỗi (chỉ từ chối thay đổi làm xấu thêm). `endpoint group rename/rm` chỉ từ chối khi một regex `groups:` của rule khớp tên cũ mà không còn khớp tên mới (rename) hoặc không còn khớp group nào khác (rm).
 
 So config trên đĩa với bản backup gần nhất **của đúng file đó** (`config/<project>/.backup/`, chọn theo hash đường dẫn tương đối nên file trùng tên ở thư mục khác không lẫn) và với config engine đang chạy. Chỉ đọc, token không hiện.
 

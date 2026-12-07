@@ -75,7 +75,7 @@ class N3NotifyKey(unittest.TestCase):
 
     def test_js_writes_to_source_key(self):
         s = open(self.JS, encoding="utf-8").read()
-        self.assertIn("var nsrc = nm['default'] !== undefined ? 'default' : (nm.warning !== undefined ? 'warning' : 'default')", s)
+        self.assertIn("var nsrc = nm['default'] ? 'default' : (nm.warning ? 'warning' : 'default')", s)   # by truthiness, same as toModel
         self.assertIn("if (m.notify) nm[nsrc] = m.notify; else delete nm[nsrc];", s)
         self.assertIn("toLowerCase()", s)
         self.assertNotIn("http://", s)

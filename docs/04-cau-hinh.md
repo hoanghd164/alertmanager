@@ -236,9 +236,13 @@ không ghi gì; xoá bằng text mà kết quả không parse được hoặc kh
 Làm rỗng một list (`depends_on: []`, group endpoint) bỏ luôn comment gắn với list cũ để không sinh YAML hỏng.
 `update_datasources` giữ key lạ của endpoint (ví dụ `weight: 5`) và `canary: {G1: []}` tường minh.
 
-Giới hạn còn lại: ghi rule dạng `<<: *base` chỉ sửa/ghi đè key của chính rule; key kế thừa từ base không thể bị "bỏ" bằng cách
-vắng mặt trong dict mới (giá trị kế thừa vẫn hiệu lực, giá trị trùng với base thì không được ghi lại), muốn khác thì ghi
-giá trị tường minh. File thụt lề lẫn lộn (nhiều kiểu trong một file) bị thụt lại theo kiểu phổ biến nhất cho phần bị ghi lại;
+Rule dạng `<<: *base`: nếu dict mới thiếu một key chỉ có nhờ merge và key đó tuỳ chọn (ví dụ `for`, `repeat`), writer ghi
+override `key:` (null) vào rule, nên rule quay về `rule_defaults` / mặc định built-in; với key bắt buộc (`id`, `query`, `levels`,
+`states`, `bad`, `unit`) giá trị kế thừa được giữ và kết quả ghi có cảnh báo `key X is inherited through <<`. Dict mới có key
+tường minh trùng giá trị base vẫn được ghi lại. Comment đứng sau rule cuối của file được giữ cùng rule đó khi thêm rule mới
+(không bị đẩy xuống sau rule mới). Khi `main.yml` không parse được, `rule enable/disable/set` quét thẳng `rules/*.yml`; id trùng
+ở nhiều file hoặc không có thì từ chối với thông báo rõ. File thụt lề lẫn lộn (nhiều kiểu trong một file) bị thụt lại theo kiểu
+phổ biến nhất cho phần bị ghi lại (chưa tách riêng từng rule, giới hạn còn lại của ruamel round-trip);
 dòng EOL thiểu số bị đổi theo EOL đa số. Anchor không còn được tham chiếu bị mất, khoảng trắng cuối dòng bị xoá ở phần file bị ghi lại,
 file có nhiều document YAML không được hỗ trợ. File backup trong `.backup/` (thư mục 0700) là bản sao nguyên byte;
 backup của `notify.yml` hoặc file không có quyền group/other luôn là 0600.

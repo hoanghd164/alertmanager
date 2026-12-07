@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var F = 'all', Q = '', LIST = [], NOTIFY = { groups: {}, receivers: {}, contacts: {} };
+  var F = 'all', Q = '', LIST = [], NOTIFY = { groups: {}, receivers: {}, contacts: {} }, DEFMAP = false;   // DEFMAP: rule_defaults.notify is a map
   var SEVS = ['info', 'warning', 'error', 'critical'];
   var clone = function (o) { return JSON.parse(JSON.stringify(o)); };
   var zero = function (v) { return v === 0 || v === '0' || v == null ? '' : String(v); };
@@ -38,7 +38,7 @@
   /* ---------------- editor ---------------- */
   function blank() {
     return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
-      depends_on: [], match_on: [], notify: { 'default': Object.keys(NOTIFY.groups)[0] || '' }, contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: ['job', 'instance'] };
+      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: ['job', 'instance'] };
   }
   function lk(o, key) {                                   // case-insensitive key lookup
     var r; Object.keys(o).forEach(function (k) { if (String(k).toLowerCase() === key && r === undefined) r = o[k]; }); return r;
@@ -70,20 +70,29 @@
     // notify: keep EVERY key of the original map (info/warning/error/...), apply only the default/critical fields on top.
     // A plain string = every severity to one target (never merged with rule_defaults.notify); an empty pick omits the
     // key so rule_defaults.notify is inherited (never send "").
-    var on0 = base && base.notify, nm = {};
-    if (on0 && typeof on0 === 'object' && !Array.isArray(on0)) {
+    var on0 = base && base.notify, nm = {}, wasMap = !!on0 && typeof on0 === 'object' && !Array.isArray(on0);
+    if (base && on0 !== undefined && on0 !== null) {      // nothing changed in the notify fields: send the original value untouched
+      var m0 = toModel(base);
+      if (String(m0.notify) === String(m.notify) && String(m0.notify_crit) === String(m.notify_crit)) { d.notify = on0; nm = null; }
+    }
+    if (nm === null) { /* original kept */ }
+    else if (wasMap) {
       Object.keys(on0).forEach(function (k) { nm[String(k).toLowerCase()] = on0[k]; });   // normalise mixed-case keys
-      var nsrc = nm['default'] !== undefined ? 'default' : (nm.warning !== undefined ? 'warning' : 'default');   // the key that supplied the select value
+      var nsrc = nm['default'] ? 'default' : (nm.warning ? 'warning' : 'default');   // the key that supplied the select value (truthiness, same as toModel)
       if (m.notify) nm[nsrc] = m.notify; else delete nm[nsrc];
       if (m.notify_crit) nm.critical = m.notify_crit; else delete nm.critical;
     } else {
       if (m.notify) nm['default'] = m.notify;
       if (m.notify_crit) nm.critical = m.notify_crit;
     }
-    var nk = Object.keys(nm);
-    if (!nk.length) delete d.notify;
-    else if (nk.length === 1 && nk[0] === 'default' && !m.notify_crit) d.notify = nm['default'];
-    else d.notify = nm;
+    if (nm !== null) {
+      var nk = Object.keys(nm);
+      // collapse {default: X} to a plain string ONLY when the original was not a map (a string never merges rule_defaults.notify)
+      var keepMap = wasMap || (DEFMAP && !on0);
+      if (!nk.length) delete d.notify;
+      else if (nk.length === 1 && nk[0] === 'default' && !m.notify_crit && !keepMap) d.notify = nm['default'];
+      else d.notify = nm;
+    }
     d.contacts = m.contacts.slice(); d.runbook = m.runbook; d.message = m.message;
     d.drop_labels = String(m.drop).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
     return d;
@@ -275,6 +284,8 @@
       '<div class="card"><div class="card-head"><h3>' + T('Rules') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span><span class="muted" style="font-size:12.5px">' + T('Click a row to edit') + '</span></div><div class="tablewrap" id="tbl">' + skeleton(6, 7) + '</div></div>';
     hydrate(c);
     API.get('/api/notify', null, { quiet: true }).then(function (n) { NOTIFY = n; }, function () { /* editor still works without the lists */ }).then(function () {
+      return API.get('/api/settings', null, { quiet: true }).then(function (s) { var dn = s && s['default'] && s['default'].rule_defaults && s['default'].rule_defaults.notify; DEFMAP = !!dn && typeof dn === 'object' && !Array.isArray(dn); }, function () { /* keep false */ });
+    }).then(function () {
       return load().then(function (html) { document.getElementById('tbl').innerHTML = html; hydrate(document.getElementById('tbl')); });
     }).then(function () { var e = new URLSearchParams(location.search).get('edit'); if (e) openByIdThen(e, 'edit'); });
     document.getElementById('chips').onclick = function (e) { var b = e.target.closest('[data-f]'); if (b) { F = b.dataset.f; reload('#tbl', function () { document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); } };

@@ -173,6 +173,7 @@ Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết t
 - `projects.yml` rỗng/hỏng/không đọc được một lần không dừng engine: cần 2 lần đọc liên tiếp cùng kết quả mới dừng. `enabled` phải là `true`/`false` thật (chuỗi `"false"` bị từ chối với lỗi rõ ràng).
 - Kiểm tra treo mỗi 10 s, chỉ tin heartbeat của lần chạy hiện tại; engine không ghi heartbeat nào sau 300 s bị dựng lại.
 - Lỗi cấu hình (vd gõ sai `main.yml`) không làm supervisor giết engine đang chạy ổn: supervisor dùng interval/đường dẫn DB đã cache (hoặc mặc định 30 s) và vẫn đọc heartbeat; lỗi được log một lần ("config cannot be loaded"). Không đọc được heartbeat (lỗi đọc DB) không bao giờ là lý do dựng lại.
+- Tên DB mặc định của `--project-dir` ngoài layout chuẩn: nếu `db/<tên>.sqlite` không đọc được để biết chủ sở hữu mà `<tên>-<hash>.sqlite` của chính thư mục này đã tồn tại thì dùng file hash (tránh dùng chung DB giữa hai thư mục cùng basename); không có thì giữ tên cũ kèm cảnh báo.
 - `projects.yml` bị mất hoặc không parse được: supervisor giữ nguyên các engine đang chạy, log một lần, không tạo lại file. Chỉ một kết quả parse hợp lệ mới có thể dừng engine.
 - Tên project (file DB/lock/log): thư mục cha tên `config`, hoặc có `projects.yml`, hoặc là thư mục `-c`/`ALM_CONFIG` thì tên = tên thư mục; thư mục khác (`--project-dir`) thêm hậu tố hash, trừ khi `db/<tên>.sqlite` đã tồn tại. Supervisor truyền `ALM_CONFIG` cho engine con để mọi tiến trình cùng một tên.
 - `endpoint_events` giữ tối đa 50 000 dòng mới nhất (kiểm tra mỗi ~1000 lần ghi).

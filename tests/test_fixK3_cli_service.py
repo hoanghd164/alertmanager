@@ -25,10 +25,13 @@ class BrokenMain(CliEnv):
     def test_rule_enable_with_unparsable_main_is_a_clean_error(self):
         with open(os.path.join(self.pdir, "main.yml"), "w") as f:
             f.write("default: {a: [unclosed\n  x: : :\n")
-        self.assertEqual(code_of(service._raw_rule_exists, self.ctx(), "disk"), "invalid")
-        rc, out, err = self.run_cli("rule", "disable", "disk")
+        # repair path: the rule files are scanned directly, so enable/disable/set work while main.yml is unparsable
+        self.assertIsNone(code_of(service._raw_rule_exists, self.ctx(), "disk"))
+        for args in (("rule", "disable", "disk"), ("rule", "set", "disk", "for=5m"), ("rule", "enable", "disk")):
+            rc, out, err = self.run_cli(*args)
+            self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_cli("rule", "disable", "nosuchrule")
         self.assertNotEqual(rc, 0)
-        self.assertIn("alm:", err)
         self.assertNotIn("Traceback", err)
 
 

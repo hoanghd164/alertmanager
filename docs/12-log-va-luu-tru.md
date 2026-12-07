@@ -128,4 +128,4 @@ Mất DB (xoá hẳn): engine tạo DB mới; mọi (rule, group) là "lần đ�
 | thu nhỏ file | `alm db vacuum --yes` (chặn ghi của engine trong giây lát; nên làm khi engine dừng); thường không cần |
 
 Xem nhanh: `alm db info` (đường dẫn, WAL, kích thước, schema, `integrity_check`, số dòng mỗi bảng; exit 2 nếu hỏng). Đọc log: `alm logs [engine|web|supervisor] [-f] [-n N] [--level L] [--grep TEXT]`
-và trang **Logs** trên web (cùng nguồn, thêm *Live tail*). `alm web` ghi `log/web.log` (xoay vòng 10 MB × 5) bên cạnh stderr. Đầu ra mẫu: [17](17-cli-alm.md).
+và trang **Logs** trên web (cùng nguồn, thêm *Live tail*; dòng log là giờ local không kèm offset, trong giờ lặp lại khi DST lùi giờ `ts` vẫn tăng đơn điệu nên con trỏ tail không bỏ sót). `alm web` ghi `log/web.log` (xoay vòng 10 MB × 5) bên cạnh stderr. Đầu ra mẫu: [17](17-cli-alm.md).

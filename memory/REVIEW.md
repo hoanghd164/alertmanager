@@ -107,3 +107,8 @@ Also found by the lab e2e run (not by unit tests): `alm web` crashed at start (U
 - Vòng 5: _db_owner fail-open (giữ DB cũ), _sample_indent bare-list, editor notify `warning`, trailing newline khi xoá rule cuối, create notes, mkdir nguyên tử, snapshot datasource -> đã sửa. 795 test pass (Mac, py3.12).
 - Đã biết còn lại (chấp nhận, ghi docs/04 + docs/14): anchor không dùng và trailing spaces bị bỏ khi ghi lại; file trộn nhiều kiểu thụt lề bị chuẩn hoá; merge-key không xoá được khoá thừa kế; `job:node@host` có thể bị che nhầm với viewer; live tail log so sánh theo `ts` giây (DST); K19 fallback (rule enable khi main.yml hỏng) chưa làm; `notify show` pagination none.
 - SỰ CỐ: alm/supervisor.py bị agent làm rỗng rồi dựng lại từ bản đọc trước đó (306 dòng, đối chiếu docs/tests OK, 795 test pass) — nếu có git/Dropbox history thì so lại.
+
+### Chốt (2026-12-07, khuya): vòng 6 + dọn nốt hạn chế đã biết
+- Review N1-N7: 1 medium (editor web collapse notify map -> string làm mất merge rule_defaults) + vài low -> đã sửa (P1-P2). Fuzz writer: comment cuối file giữ đúng chỗ (P3), repair rule khi main.yml hỏng (P4), bare cred chỉ che dưới key kiểu endpoint/proxy (P5), live tail DST (P6), merge-key override null + warning (P7).
+- Không làm: P8 (file trộn nhiều kiểu thụt lề: ghi docs/04). Còn biết: anchor không dùng và trailing spaces bị bỏ khi ghi lại; `note: |` có thể thành `|-` ở rule cuối không có newline (dữ liệu tương đương).
+- 811 test pass; smoke Chrome headless 10 trang console: 0 lỗi JS.

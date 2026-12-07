@@ -56,6 +56,10 @@ def project_name(project_dir: str, config: Optional[str] = None) -> str:
     if os.path.exists(legacy):
         owner = _db_owner(legacy)
         if owner is _READ_ERROR:                       # fail open: an existing db is never abandoned for a new empty one
+            hashed = "%s-%s" % (base_name, hashlib.sha1(os.path.realpath(ap).encode("utf-8")).hexdigest()[:6])
+            if os.path.exists(db_path(hashed)):        # THIS dir already owns a hashed db: do not fall back onto the shared legacy one
+                _warn_once("db %s cannot be read to find its owner; project %s uses its existing hashed database" % (legacy, ap))
+                return hashed
             _warn_once("db %s cannot be read to find its owner; project %s keeps the legacy database name" % (legacy, ap))
             return base_name
         if owner is None or owner == os.path.realpath(ap):

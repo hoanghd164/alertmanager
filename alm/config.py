@@ -27,6 +27,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import time
 import re
 from collections import Counter
@@ -2293,6 +2294,7 @@ class _Docs(object):
         self.docs: Dict[str, Tuple[Any, bool]] = {}
         self.dirty: List[str] = []
         self.created: List[str] = []
+        self.main_broken = False
 
     def get(self, path):
         if path not in self.docs:
@@ -2311,7 +2313,11 @@ class _Docs(object):
         self.dirty = []
 
     def files(self, pd):
-        main, _ = self.get(os.path.join(pd, "main.yml"))
+        try:
+            main, _ = self.get(os.path.join(pd, "main.yml"))
+        except ConfigError:                    # main.yml unparsable: repair path scans rules/*.yml directly
+            self.main_broken = True
+            main = {}
         base = _rule_files(pd, _plain(main) if isinstance(main, dict) else {}, [], self.overlay)
         return base + [p for p in self.created if p not in base]
 
@@ -2480,6 +2486,7 @@ def _find_rule(pd, rule_id, docs, strict=False):
     and bare-list files alike), else None."""
     main_path = os.path.join(pd, "main.yml")
     broken = None
+    hits = []
     for p in [main_path] + [f for f in docs.files(pd) if f != main_path]:
         try:
             doc, existed = docs.get(p)
@@ -2495,7 +2502,14 @@ def _find_rule(pd, rule_id, docs, strict=False):
         if isinstance(seq, list):
             for item in seq:
                 if isinstance(item, dict) and str(item.get("id")) == rule_id:
-                    return p, doc, seq, item
+                    if not docs.main_broken:
+                        return p, doc, seq, item
+                    hits.append((p, doc, seq, item))
+    if len(hits) > 1:                          # main.yml unreadable: the file list is a guess, never edit an ambiguous id
+        raise ConfigError(["rule '%s' found in %d files (%s) while main.yml cannot be parsed: fix main.yml first"
+                           % (rule_id, len(hits), ", ".join(_rel(pd, h[0]) for h in hits))])
+    if hits:
+        return hits[0]
     if strict and broken is not None:          # not found AND a file could not be read: say why, not "not found"
         raise broken
     return None
@@ -2517,13 +2531,68 @@ def _check_rule_dict(rule_dict):
     return d
 
 
+_REQUIRED_RULE_KEYS = ("id", "query", "levels", "states", "bad", "unit")   # cannot be nulled through a merge override
+
+
+class _WarnBox(threading.local):
+    def __init__(self):
+        self.items = []
+
+
+_WRITE_WARN = _WarnBox()
+
+
+def last_write_warnings() -> List[str]:
+    """Warnings produced by the last write_rule() call of this thread (e.g. a key that stays inherited through `<<`)."""
+    return list(_WRITE_WARN.items)
+
+
+def _pin_end_comment(seq):
+    """Comments after the LAST rule of a sequence are kept by ruamel as the end-of-sequence comment, which would be dumped after
+    a rule appended later (the comment would move onto the new rule). Re-attach them to the last key of the previous last rule."""
+    try:
+        from ruamel.yaml.tokens import CommentToken
+        end = getattr(seq.ca, "end", None)
+        if not end or not len(seq) or not hasattr(seq[-1], "ca") or not hasattr(seq[-1], "keys"):
+            return
+        last = seq[-1]
+        if hasattr(last, "fa") and last.fa.flow_style():
+            return                                      # `- {id: x, ...}`: a comment cannot live inside the braces
+        own = [k for k in last.keys() if not hasattr(last, "_ok") or k in last._ok]   # not the keys inherited through `<<`
+        if not own:
+            return
+        k = own[-1]
+        v = last[k]
+        if isinstance(v, (dict, list)) and not (hasattr(v, "fa") and v.fa.flow_style()):
+            return                                      # block collection value: leave ruamel's own placement
+        if last.ca.items.get(k) and last.ca.items[k][2] is not None:
+            return                                      # the slot already holds a comment
+        toks = [t for t in end if t is not None]
+        if not toks:
+            return
+        eol = "\r\n" if "\r" in toks[0].value else "\n"
+        val = eol + "".join((" " * t.column + t.value) if i else (" " * t.column + t.value) for i, t in enumerate(toks))
+        last.ca.items[k] = [None, None, CommentToken(val, toks[0].start_mark, None), None]
+        seq.ca.end = None
+    except Exception:                                   # best effort: never block a write over comment placement
+        log.debug("could not pin end comment", exc_info=True)
+
+
 def _apply_rule(pd, d, file, docs):
     """Insert or replace rule dict `d` in the cached documents; returns the project-relative file."""
     from ruamel.yaml.comments import CommentedSeq
     found = _find_rule(pd, d["id"], docs)
     if found:
         path, doc, seq, item = found
+        inherited = []
+        if hasattr(item, "_ok"):                        # keys visible only through `<<: *anchor`
+            inherited = [k for k in list(item.keys()) if k not in item._ok and k not in d]
         _sync(item, d)
+        for k in inherited:
+            if k in _REQUIRED_RULE_KEYS:
+                _WRITE_WARN.items.append("key %s is inherited through <<" % k)
+            elif k not in item._ok:
+                item[_qs(k)] = None                     # explicit null override: the key falls back to rule_defaults
         docs.touch(path)
         return _rel(pd, path)
     files = docs.files(pd)
@@ -2561,6 +2630,7 @@ def _apply_rule(pd, d, file, docs):
             raise ConfigError(["%s: `rules` must be a list" % _rel(pd, path)])
     else:
         raise ConfigError(["%s: top level must be a mapping with `rules:` or a list" % _rel(pd, path)])
+    _pin_end_comment(seq)
     seq.append(_to_rt(d))
     seq.fa.set_block_style()
     docs.touch(path, created=not existed)
@@ -2608,8 +2678,10 @@ def write_rule(project_dir, rule_dict, file=None, backup=True) -> str:
     Returns the project-relative file that was written."""
     d = _ordered_rule(_check_rule_dict(rule_dict))
     pd = os.path.abspath(project_dir)
+    _WRITE_WARN.items = []
 
     def mutate(overlay):
+        _WRITE_WARN.items = []
         docs = _Docs(overlay)
         rel = _apply_rule(pd, d, file, docs)
         docs.flush()

@@ -125,9 +125,11 @@ class K30Creds(Base):
         self.assertEqual(webapp._mask_creds("see user@example.com ok"), "see user@example.com ok")
 
     def test_settings_api(self):
-        fake = {"telegram_proxies": {"ipaddr": "http://u:fakepw123@h:3128"}, "x": "bob:fakepw123@h"}
+        fake = {"telegram_proxies": {"ipaddr": "http://u:fakepw123@h:3128"}, "x": "bob:fakepw123@h", "proxy": "bob:fakepw123@h"}
         with mock.patch.object(service, "settings_get", return_value=dict(fake)):
-            self.assertNotIn("fakepw123", self.viewer.get("/api/settings").get_data(as_text=True))
+            body = self.viewer.get("/api/settings").get_data(as_text=True)
+            self.assertEqual(body.count("fakepw123"), 1)        # only the plain key "x" keeps its bare user:pass@host text
+            self.assertIn('"x":"bob:fakepw123@h"', body.replace(" ", ""))
             self.assertNotIn("fakepw123", self.admin.get("/api/settings").get_data(as_text=True).replace("bob:fakepw123@h", ""))
 
 

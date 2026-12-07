@@ -202,26 +202,31 @@ def _mask_creds(text, bare=True):
     return _BARE_CRED.sub("***:***@", text) if bare else text
 
 
-def _mask_obj(o, bare=True):
+_ENDPOINT_KEY = re.compile(r"proxy|proxies|url|uri|endpoint|addr|ipaddr|host|dsn", re.I)   # keys whose values may be user:pass@host
+
+
+def _mask_obj(o, bare=True, ep=False):
+    """`ep` = an ancestor key (or this one) looks like an endpoint: only then is a scheme-less user:pass@host masked."""
     if isinstance(o, dict):
-        return {k: _mask_obj(v, bare) for k, v in o.items()}
+        return {k: _mask_obj(v, bare, ep or bool(_ENDPOINT_KEY.search(str(k)))) for k, v in o.items()}
     if isinstance(o, list):
-        return [_mask_obj(x, bare) for x in o]
-    return _mask_creds(o, bare) if isinstance(o, str) else o
+        return [_mask_obj(x, bare, ep) for x in o]
+    return _mask_creds(o, bare and ep) if isinstance(o, str) else o
 
 
 _clean = auth.clean_for_log
 
 
-def _viewer_secrets(o):
-    """Deep copy where secret-looking strings show at most their last 4 characters (viewer accounts); credentials in
-    URLs / bare user:pass@host strings are masked in every string, whatever the key."""
+def _viewer_secrets(o, ep=False):
+    """Deep copy where secret-looking strings show at most their last 4 characters (viewer accounts); `scheme://user:pass@`
+    is masked in every string, a scheme-less user:pass@host only under endpoint-like keys (proxy, url, host, addr, dsn...)."""
     if isinstance(o, dict):
-        return {k: (("***" + v[-4:] if len(v) >= 12 else "***") if _SECRET_KEY.search(str(k)) and isinstance(v, str) and v else _viewer_secrets(v))
+        return {k: (("***" + v[-4:] if len(v) >= 12 else "***") if _SECRET_KEY.search(str(k)) and isinstance(v, str) and v
+                    else _viewer_secrets(v, ep or bool(_ENDPOINT_KEY.search(str(k)))))
                 for k, v in o.items()}
     if isinstance(o, list):
-        return [_viewer_secrets(x) for x in o]
-    return _mask_creds(o) if isinstance(o, str) else o
+        return [_viewer_secrets(x, ep) for x in o]
+    return _mask_creds(o, ep) if isinstance(o, str) else o
 
 
 def web_options(base, config_dir):
