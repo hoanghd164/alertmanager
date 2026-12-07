@@ -2,7 +2,13 @@
   'use strict';
   var T_ = 'ds', GROUPS = [], epRe = /^[\w.-]+:\d{2,5}$/, HG = '', DAYS = 30;
   /* result of the last Probe click per endpoint ("group|addr"): the page shows it at once, the engine's own state catches up later */
-  var PROBED = {}, POLL_T = 0, POLL_N = 0;
+  var PROBED = {}, POLL_T = 0, POLL_N = 0, PKEY = 'alm.probed';
+  try { PROBED = JSON.parse(sessionStorage.getItem(PKEY) || '{}') || {}; } catch (e) { PROBED = {}; }     // survives F5 (this tab only)
+  function saveProbed() {
+    var now = Date.now(), k;
+    for (k in PROBED) if (now - PROBED[k].t > 600000) delete PROBED[k];                                  // forget results older than 10 min
+    try { sessionStorage.setItem(PKEY, JSON.stringify(PROBED)); } catch (e) { /* private mode: keep it in memory only */ }
+  }
   function withProbe(g, e) {
     var p = PROBED[g + '|' + e.addr];
     if (!p || e.role === 'maint' || !(e.state === 'unknown' || Date.now() - p.t < 60000)) return e;   // the engine's state wins once it knows the endpoint
@@ -14,7 +20,7 @@
     if (e.role === 'maint') return '<span class="badge b-warn">' + T('maintenance') + '</span>';
     if (e.role === 'active') return '<span class="badge b-ok">' + T('leader') + '</span>';
     if (e.role === 'cooldown' || e.state === 'down') return '<span class="badge b-crit">' + T('down') + '</span>';
-    if (e.state === 'unknown') return '<span class="badge b-gray">' + T('not probed yet') + '</span>';
+    if (e.state === 'unknown') return '<span class="badge b-gray">' + T('waiting for the engine') + '</span>';
     if (e.probed && e.state === 'up') return '<span class="badge b-ok">' + T('up') + '</span>';
     if (e.state === 'nodata' || e.state === 'no_data' || e.state === 'no-data') return '<span class="badge b-nodata">' + T('no data') + '</span>';
     return '<span class="badge b-info">' + T('standby') + '</span>';
@@ -26,10 +32,11 @@
     return API.get('/api/endpoints').then(function (r) {
       GROUPS = r.groups;
       if (!GROUPS.length) return '<div class="empty card"><div class="big">🛰️</div>' + T('No datasource groups yet.') + '</div>';
-      /* endpoints the engine has not probed yet (just added): re-read the panel every 5 s, at most 12 times, no page reload */
+      /* endpoints the engine has not probed yet (just added): re-read the panel every 5 s, at most 30 times (~2.5 min: the engine
+         probes in its next loop and publishes one loop later), no page reload */
       var unk = GROUPS.some(function (g) { return g.endpoints.some(function (e) { return e.state === 'unknown' && e.role !== 'maint'; }); });
       clearTimeout(POLL_T);
-      if (unk && r.engine_alive && POLL_N < 12) { POLL_N++; POLL_T = setTimeout(function () { if (T_ === 'ds' && !document.hidden) refreshPanel(); }, 5000); } else if (!unk) POLL_N = 0;
+      if (unk && r.engine_alive && POLL_N < 30) { POLL_N++; POLL_T = setTimeout(function () { if (T_ === 'ds' && !document.hidden) refreshPanel(); }, 5000); } else if (!unk) POLL_N = 0;
       var banner = r.engine_alive ? '' : '<div class="banner crit" style="margin-bottom:14px">' + icon('alert') + '<div>' + T('The engine of this project is not running, so endpoint states are not updated. Start it (alm-supervisor) — use Probe to test an endpoint meanwhile.') + '</div></div>';
       return banner + GROUPS.map(function (g) {
         var lead = g.endpoints.filter(function (e) { return e.role === 'active'; })[0], a = admin();
@@ -121,6 +128,7 @@
     return API.post('/api/endpoints/probe', group ? { group: group } : {}).then(function (r) {
       var t = Date.now();
       r.groups.forEach(function (g) { g.endpoints.forEach(function (e) { PROBED[g.name + '|' + e.addr] = { state: e.state, latency_ms: e.latency_ms, err: e.err, canary_ok: e.canary_ok, canary_total: e.canary_total, t: t }; }); });
+      saveProbed();
       if (!quiet) probeToast(r, addr);
       return T_ === 'ds' ? refreshPanel() : r;
     });

@@ -42,7 +42,10 @@
         banner: T('Sends the real message of this series (its labels, value and group) to the chosen Telegram target right now, marked [TEST]. Nothing is stored: the alert state, history and outbox stay unchanged. It is delivered even if “Send messages” is off.'),
         values: { target: dflt, kind: 'alert' },
         fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }],
-        extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
+        extra: function () {
+          return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>' +
+            (pv.stale ? '<div class="banner" style="margin-top:10px">' + icon('alert') + '<div>' + T('This series is in No data (a leftover). Its stored labels may be outdated, so the text can differ from a live alert. For the current look of this rule use Send test on the Rules page.') + '</div></div>' : '');
+        },
         live: function (m, v) { if (v.kind !== show.last) { var first = show.last === undefined; show.last = v.kind; if (!first) show(m, v); } },
         onSave: function (v) {
           return API.post(url, { target: v.target, kind: v.kind }, { quiet: true }).then(function (r) {

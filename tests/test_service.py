@@ -386,6 +386,7 @@ class AlertSendTest(Env):
             return SendResult(True, "ok")
         pv = s.alert_send_test(c, a["id"], "", preview=True)
         self.assertEqual(sent, [])
+        self.assertIs(pv["stale"], False)                                 # a firing series is current, not a leftover
         self.assertIn("95", pv["text"])                                   # the real value, not a made-up one
         self.assertEqual(pv["severity"], "critical")
         self.assertIn("host", pv["text"].lower())

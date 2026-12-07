@@ -1159,13 +1159,17 @@ def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict
     Read only: the series table and the outbox are never touched, so no state or history changes. An admin action,
     delivered even when send_msg is false. A series that is OK / has no band cannot be rendered (an error says so)."""
     rule_id, grp, skey = split_alert_id(alert_id_)
-    row = ctx.db_ro().q1("SELECT labels, value FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    row = ctx.db_ro().q1("SELECT labels, value, state FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
     if not row:
         raise _err("not_found", "alert %s not found" % alert_id_)
     labels = _jl(row["labels"], {})
     if row["value"] is None:
         raise _err("invalid", "this series has no value yet, so there is no alert message to render")
-    return rule_send_test(ctx, rule_id, target, preview=preview, kind=kind, labels=labels, value=row["value"], grp=grp)
+    out = rule_send_test(ctx, rule_id, target, preview=preview, kind=kind, labels=labels, value=row["value"], grp=grp)
+    # a No data / closed series is a leftover: its stored labels may predate a rule or label change, so the text can differ from
+    # what a live alert of the rule looks like (the rule's own Send test queries Prometheus right now)
+    out["stale"] = row["state"] in ("nodata", "closed")
+    return out
 
 
 def _throwaway_manager(ctx, groups: Dict[str, Any], project):
