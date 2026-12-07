@@ -85,3 +85,4 @@ Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có i
 - 2026-12-06 (tiếp): nút "?" + dòng key YAML tương ứng cho Settings, form Rule (RH trong p-rules.js), form Notify/Endpoints (FH + window.FH_LOOKUP trong app.js); helper chung window.qlabel, css .qw/.hx/.kp. Lưu ý test StaticScan cấm chuỗi "http://" trong JS. Chưa test trên trình duyệt thật.
 - 2026-12-07: "Send test" cho rule: service.rule_send_test + POST /api/rules/<id>/send-test (admin) + `alm rule send-test`; render alert thật qua Notifier.render, gửi bằng send_test(prefix "[TEST] ") nên bỏ qua send_msg=false; UI menu hàng rule (sendTest() trong p-rules.js). 432 test pass. Chưa test trình duyệt thật.
 - 2026-12-07: send-test có kind alert|resolved (Resolved gắn Duration mẫu 3h25m); web select 'Message type', CLI --kind. 433 test.
+- 2026-12-07: dòng Contacts trong tin chỉ in tên (bỏ '(@handle)'); giá trị contact chỉ để khai báo.

@@ -33,7 +33,7 @@ contacts:
 | | `chat_id` | **số** (nhóm/supergroup có dạng `-100...`); lint từ chối `@tên` |
 | | `topic_id` | số nguyên **dương** (forum topic). Lấy từ link `t.me/c/<group>/<topic>`. Số âm bị từ chối kèm gợi ý vì thường là nhầm `chat_id` |
 | `groups.<tên>` | list | tên receiver hoặc group khác; không rỗng, không lặp, không vòng, không trùng tên receiver |
-| `contacts.<tên>` | chuỗi | `@handle`; rule gọi bằng tên, tin in `tên (@handle)` |
+| `contacts.<tên>` | chuỗi | chuỗi bất kỳ (`@handle`, user Teams...), chỉ để khai báo; rule gọi bằng tên, tin chỉ in `tên` |
 
 Tên (channel/receiver/group): chữ, số, `_`, `-`, `.`; bắt đầu bằng chữ/số; tối đa 64 ký tự.
 
@@ -139,7 +139,7 @@ Hostname: ceph-01
 Severity: Warning ⚠️
 Message: Pool rbd is 80% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [band_up] (loop 2)
 ---- Pool used ----
@@ -148,7 +148,7 @@ Hostname: ceph-01
 Severity: Critical 🔥
 Message: Pool rbd is 95% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [reminder] (loop 4)
 ---- Pool used ----
@@ -157,7 +157,7 @@ Hostname: ceph-01
 Severity: Reminder 🔔 (still alerting after 1m 30s) · Critical 🔥
 Message: Pool rbd is 95% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [nodata] (loop 5)
 ---- Pool used ----
@@ -166,7 +166,7 @@ Hostname: ceph-01
 Severity: No data ❓
 Message: No data: metric stopped, last value 95 %
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [reminder] (loop 6)
 ---- Pool used ----
@@ -175,7 +175,7 @@ Hostname: ceph-01
 Severity: Reminder 🔔 (still alerting after 2m 30s) · Critical 🔥
 Message: Pool rbd is 95% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [resolved] (loop 7)
 ---- Pool used ----
@@ -184,7 +184,7 @@ Hostname: ceph-01
 Severity: Resolved ✅
 Message: Pool rbd is back to 70%
 Duration: 3m
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 ```
 
 Các loại còn lại (rule `t-flap` của [07](07-co-che-canh-bao.md)): flapping và flap muted.
@@ -255,7 +255,7 @@ Hostname: ceph-01
 Severity: Critical 🔥
 Message: Pool rbd is 95% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops [improving] (loop 2)
 ---- Pool used ----
@@ -264,7 +264,7 @@ Hostname: ceph-01
 Severity: Improving ⬇️ (was ≥ 90 → now ≥ 75) · Warning ⚠️
 Message: Pool rbd is 80% full
 Runbook: https://wiki.example.com/runbooks/pool-used
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 
 -> ops, oncall, boss [resolved] (loop 3)
 ---- Pool used ----
@@ -273,7 +273,7 @@ Hostname: ceph-01
 Severity: Resolved ✅
 Message: Pool rbd is back to 70%
 Duration: 1m
-Contacts: hoanghd3 (@hoanghd3), @alice
+Contacts: hoanghd3, @alice
 ```
 
 Digest (nhiều series cùng tick): [08 §1](08-chong-spam.md#1-gộp-tin-digest).

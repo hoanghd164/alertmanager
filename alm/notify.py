@@ -164,11 +164,7 @@ class Notifier(object):
 
     # ------------------------------------------------------------ rendering
     def _contacts(self, rule) -> str:
-        parts = []
-        for c in getattr(rule, "contacts", None) or []:
-            h = (getattr(self.nc, "contacts", None) or {}).get(c)
-            parts.append("%s (%s)" % (c, h) if h else str(c))
-        return ", ".join(parts)
+        return ", ".join(str(c) for c in getattr(rule, "contacts", None) or [])        # names only: the handle is for the config, not the message
 
     @staticmethod
     def _host(labels: Dict[str, str]) -> str:

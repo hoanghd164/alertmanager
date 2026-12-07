@@ -129,7 +129,7 @@ class TestRender(Base):
         t = self.render(ev())
         self.assertEqual(t.split("\n"), [
             "---- Disk used ----", "Datasource_group: CEPH-HCM01", "Hostname: ceph-hcm01-12", "Severity: Critical \U0001f525",
-            "Message: Disk used 91% on /var/lib/ceph", "Runbook: https://rb/x", "Contacts: hoanghd3 (@hoanghd3), linhnt"])
+            "Message: Disk used 91% on /var/lib/ceph", "Runbook: https://rb/x", "Contacts: hoanghd3, linhnt"])
 
     def test_resolved_duration(self):
         t = self.render(ev("resolved", sev="", vars={"duration_s": 390}))
