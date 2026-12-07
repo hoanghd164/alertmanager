@@ -60,11 +60,11 @@ FAR_FUTURE = 253402300799.0                                          # `maintena
 # keys a rule may carry (anything else -> lint warning, typo catcher)
 RULE_KEYS = ("id", "title", "enable", "query", "when", "levels", "unit", "hysteresis", "states", "bad",
              "for", "repeat", "every", "groups", "on_absent", "depends_on", "match_on", "notify",
-             "contacts", "runbook", "message", "resolved_message", "drop_labels", "rename_labels",
+             "contacts", "runbook", "message", "resolved_message", "drop_labels", "hide_labels", "rename_labels",
              "overrides", "band_change", "max_series")
 # rule keys that may be given a default in main.yml `rule_defaults`
 DEFAULTABLE = ("for", "repeat", "every", "groups", "on_absent", "notify", "contacts", "runbook",
-               "drop_labels", "rename_labels", "band_change", "max_series", "hysteresis",
+               "drop_labels", "hide_labels", "rename_labels", "band_change", "max_series", "hysteresis",
                "message", "resolved_message")
 PLACEHOLDERS = ("value", "unit", "state", "labels", "rule", "group", "title", "severity",
                 "duration", "flaps", "band", "endpoint")
@@ -105,7 +105,8 @@ def default_settings() -> Dict[str, Any]:
         # message delivery: master switch, telegram text format (markdown|html|text), queue bounds
         # (size, max age in seconds), sender threads, per-chat messages per minute
         "msg": {"send_msg": True, "form_msg": "markdown", "queue_max_size": 1000,
-                "queue_max_age_seconds": 900, "telegram_workers": 8, "per_chat_rate": 20},
+                "queue_max_age_seconds": 900, "telegram_workers": 8, "per_chat_rate": 20,
+                "show_group": True},                    # False = no "Datasource_group:" line in alert messages
         # optional HTTP proxy used to reach Telegram (ipaddr/port are used when enable is true)
         "telegram_proxies": {"enable": False, "ipaddr": "x", "port": 3128},
         # Telegram Bot API base (tests point it at a local fake server)
@@ -394,6 +395,7 @@ class Rule:
     message: str = ""
     resolved_message: str = ""                       # '' = same as message
     drop_labels: List[str] = field(default_factory=list)
+    hide_labels: List[str] = field(default_factory=list)     # hidden from the message only; series identity and stored labels keep them
     rename_labels: Dict[str, str] = field(default_factory=dict)
     overrides: List[Override] = field(default_factory=list)
     band_change: Optional[str] = None                # None = settings.notify_band_change
@@ -464,6 +466,7 @@ class Rule:
         d["message"] = self.message
         d["resolved_message"] = self.resolved_message
         d["drop_labels"] = list(self.drop_labels)
+        d["hide_labels"] = list(self.hide_labels)
         d["rename_labels"] = dict(self.rename_labels)
         if self.band_change:
             d["band_change"] = self.band_change
@@ -851,6 +854,7 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
         notify=notify, contacts=_str_list(merged.get("contacts"), "`contacts`", errs_rule),
         runbook=text("runbook"), message=text("message"), resolved_message=text("resolved_message"),
         drop_labels=_str_list(merged.get("drop_labels"), "`drop_labels`", errs_rule),
+        hide_labels=_str_list(merged.get("hide_labels"), "`hide_labels`", errs_rule),
         rename_labels={str(k): str(v) for k, v in rename.items()}, overrides=overrides,
         band_change=band, max_series=ms, notify_plain=notify_plain, file=file, line=line, unknown_keys=unknown)
     return rule, errs_rule
@@ -1242,6 +1246,7 @@ def _validate_settings(s, errs):
     num("digest.threshold", 1, True)
     num("digest.max_items", 1, True)
     boolean("msg.send_msg")
+    boolean("msg.show_group")
     enum("msg.form_msg", ("markdown", "html", "text"))
     num("msg.queue_max_size", 1, True)
     num("msg.queue_max_age_seconds", 0)

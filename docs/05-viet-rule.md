@@ -37,7 +37,8 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 | `runbook` | | `''` | link/hướng dẫn, in vào tin (trừ Resolved) |
 | `message` | | tên state hoặc `value unit` | mẫu nội dung, §11 |
 | `resolved_message` | | `Back to normal` | mẫu nội dung cho Resolved |
-| `drop_labels` | | xem [04](04-cau-hinh.md) | label bỏ khỏi định danh series |
+| `hide_labels` | | xem [04](04-cau-hinh.md) | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn) |
+| `drop_labels` | | xem [04](04-cau-hinh.md) | nâng cao: label bỏ khỏi định danh series VÀ tin nhắn, gộp các series chỉ khác nhau ở label đó; đổi danh sách này làm alert đang mở bắt đầu lại |
 | `rename_labels` | | `{}` | **chưa có tác dụng** (đọc vào, engine không dùng; xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)) |
 | `overrides` | | | ngưỡng khác theo label, §5 (chỉ levels) |
 | `band_change` | | `notify_band_change` | `up_only`/`improving`/`both` |

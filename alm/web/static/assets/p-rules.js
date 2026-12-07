@@ -38,7 +38,7 @@
   /* ---------------- editor ---------------- */
   function blank() {
     return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
-      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: [] };
+      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: [], hide_labels: [] };
   }
   function lk(o, key) {                                   // case-insensitive key lookup
     var r; Object.keys(o).forEach(function (k) { if (String(k).toLowerCase() === key && r === undefined) r = o[k]; }); return r;
@@ -47,7 +47,7 @@
     var isStates = !!d.states && !d.levels;
     var m = { id: d.id, title: d.title, enable: d.enable !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
       'for': d['for'] || '2m', repeat: zero(d.repeat), every: d.every || '30s', groups: d.groups || '.*', on_absent: (d.on_absent && d.on_absent.mode) || 'nodata', expire: (d.on_absent && d.on_absent.expire) || '1d',
-      drop: (d.drop_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
+      drop: (d.drop_labels || []).join(', '), hide: (d.hide_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
       notify_crit: (d.notify && typeof d.notify === 'object' && lk(d.notify, 'critical')) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
     if (typeof d.notify === 'string') m.notify = d.notify;
     if (d.levels) Object.keys(d.levels).forEach(function (t) { m.levels.push({ t: t, s: d.levels[t] }); });
@@ -95,6 +95,7 @@
     }
     d.contacts = m.contacts.slice(); d.runbook = m.runbook; d.message = m.message;
     d.drop_labels = String(m.drop).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    d.hide_labels = String(m.hide).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
     return d;
   }
 
@@ -123,7 +124,8 @@
       "groups": ["groups", T("Regex matched against the whole datasource group (cluster) name. `.*` = every group; `CEPH-.*` = only the Ceph clusters. The rule is evaluated once per matching group.")],
       "on_absent": ["on_absent.mode", T("What to do when a series that was bad disappears (exporter down, host removed, label changed). nodata: keep the alert open and send \"No data\". resolve: treat it as recovered.")],
       "expire": ["on_absent.expire", T("A No-data entry is closed silently (no message) after this long, so removed hosts do not stay open forever. Default 24h.")],
-      "drop": ["drop_labels", T("Labels removed from the series identity and the message. Series that differ only by a dropped label become one alert, so do not drop a label that tells hosts apart. The default list (job, instance, prometheus, …) comes from rule_defaults in Settings/main.yml.")],
+      "hide": ["hide_labels", T("Labels left out of the message, for example job or prometheus, to keep it short. Only the text changes: the alert keeps all its labels, so editing this is always safe, and {{ labels.x }} in the message still works for hidden labels.")],
+      "drop": ["drop_labels", T("Advanced. Labels removed from the series identity AND the message. Series that differ only by a dropped label are merged into one alert (the worst one is kept), and changing this list makes existing alerts start over. Leave it empty unless you want that merge; use hide_labels just to shorten the message.")],
       "depends_on": ["depends_on", T("Parent rules. While a parent is pending or firing for the same target (see match_on) in the same group, this rule's messages are held, so you get one \"Node down\" instead of fifty child alerts.")],
       "match_on": ["match_on", T("Labels that must be equal on parent and child to count as the same target, for example hostname. Both rules must still carry the label after drop_labels.")],
       "notify": ["notify (or notify.default)", T("Receiver or group that gets the messages. If you also pick a critical target below, the YAML becomes notify: {default: …, critical: …}.")],
@@ -190,7 +192,8 @@
           field(T('Unit & hysteresis'), '<div class="row"><input type="text" data-f="unit" style="width:90px" value="' + esc(m.unit) + '" placeholder="%"' + dis + '><input type="text" data-f="hysteresis" style="width:110px" value="' + esc(m.hysteresis) + '" placeholder="' + esc(T('hysteresis')) + '"' + dis + '></div>', 2, T('Hysteresis: leave a band only below (threshold − h)'))
           : field(T('States (value → name → severity)'), stRows + (ro ? '' : '<button type="button" class="btn sm" data-add="st">' + icon('rule') + ' ' + T('Add state') + '</button>'), 4, T('Values may be ranges like <span class="mono">4xx</span>, <span class="mono">5xx</span>.'))) +
         field('for', inp('for', '2m', true), 1, T('= N loops')) + field('repeat', inp('repeat', T('6h (empty = off)'), true), 1) + field('every', inp('every', '30s', true), 1) + field('groups', inp('groups', '.*', true), 1, T('Datasource group regex')) +
-        field(T('When series disappear (on_absent)'), sel('on_absent', [['nodata', T('nodata — keep alert open, send "No data"')], ['resolve', T('resolve — treat as recovered')]], m.on_absent), 2) + field(T('Close No data after'), inp('expire', '1d', true), 1, T('Silent close')) + field(T('Drop labels'), inp('drop', 'job, instance'), 1) +
+        field(T('When series disappear (on_absent)'), sel('on_absent', [['nodata', T('nodata — keep alert open, send "No data"')], ['resolve', T('resolve — treat as recovered')]], m.on_absent), 2) + field(T('Close No data after'), inp('expire', '1d', true), 2, T('Silent close')) +
+        field(T('Hide labels (message only)'), inp('hide', 'job, prometheus', true), 2, T('Safe: only shortens the message')) + field(T('Drop labels (merge series)'), inp('drop', '', true), 2, T('Advanced: changes the series identity')) +
         field(T('Depends on (parent rules)'), chipsOf('depends_on', others), 3, T('While a parent is firing for the same target, this rule stays quiet.')) + field(T('match_on labels'), inp('match_on', 'hostname', true), 1) +
         field(T('Notify (warning / default)'), sel('notify', routes.length ? routes : [['', '—']], m.notify), 2) + field(T('Notify critical (optional)'), sel('notify_crit', [['', T('— same as above —')]].concat(routes), m.notify_crit), 2) +
         field(T('Contacts (shown in message)'), chipsOf('contacts', Object.keys(NOTIFY.contacts).map(function (c) { return [c, c]; })), 4) +

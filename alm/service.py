@@ -916,7 +916,8 @@ def rule_samples(ctx) -> Dict[str, str]:
         "  runbook: \"\"\n"
         "  message: \"CPU {{ labels.hostname }} {{ value }}{{ unit }}\"\n"
         "  resolved_message: \"\"\n"
-        "  drop_labels: []                    # empty on purpose: every label stays in the series identity\n"
+        "  hide_labels: []                    # labels left out of the MESSAGE only, e.g. [job]; always safe to edit\n"
+        "  drop_labels: []                    # advanced: merges series that differ only by these labels; keep empty\n"
         "  rename_labels: {}\n").replace("@NOTIFY@", to)
     states = (
         "# type: states - a code or status mapped to a name and a severity (up/down, HTTP 4xx/5xx ...)\n"
@@ -941,6 +942,7 @@ def rule_samples(ctx) -> Dict[str, str]:
         "  runbook: \"\"\n"
         "  message: \"{{ labels.hostname }} is {{ state }}\"\n"
         "  resolved_message: \"\"\n"
+        "  hide_labels: []\n"
         "  drop_labels: []\n"
         "  rename_labels: {}\n").replace("@NOTIFY@", to)
     return {"levels": levels, "states": states}

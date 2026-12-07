@@ -118,6 +118,7 @@ class Notifier(object):
         self.sink = sink
         msg = self.settings.get("msg") or {}
         self.send_msg = bool(msg.get("send_msg", True))
+        self.show_group = bool(msg.get("show_group", True))
         self.queue_max = int(msg.get("queue_max_size", 1000))
         self.max_age = float(msg.get("queue_max_age_seconds", 900))
         self.workers_n = int(msg.get("telegram_workers", 8))
@@ -149,6 +150,7 @@ class Notifier(object):
             self.settings = settings or {}
             msg = self.settings.get("msg") or {}
             self.send_msg = bool(msg.get("send_msg", True))
+            self.show_group = bool(msg.get("show_group", True))
             self.queue_max = int(msg.get("queue_max_size", 1000))
             self.max_age = float(msg.get("queue_max_age_seconds", 900))
             self.per_chat_rate = float(msg.get("per_chat_rate", 20))
@@ -185,6 +187,13 @@ class Notifier(object):
     def _labels_str(labels: Dict[str, str], rename=None) -> str:
         rename = rename or {}
         return ", ".join("%s=%s" % (rename.get(k, k), labels[k]) for k in sorted(labels)) if labels else "-"
+
+    @staticmethod
+    def _shown(ev, rule) -> Dict[str, str]:
+        """Labels printed in the message: everything except the rule's hide_labels (templates still see all labels)."""
+        hide = set(getattr(rule, "hide_labels", None) or ())
+        lab = ev.labels or {}
+        return {k: v for k, v in lab.items() if k not in hide} if hide else lab
 
     def _header(self, ev, rule) -> str:
         v = ev.vars or {}
@@ -231,12 +240,15 @@ class Notifier(object):
     def render(self, ev, rule) -> str:
         title = getattr(rule, "title", "") or getattr(rule, "id", "") or ev.rule_id
         title = render_template(title, ev, rule) or title          # {{ labels.x }} / {{ value }} ... work in the title too
-        lines = ["---- %s ----" % title, "Datasource_group: %s" % ev.grp]
-        host = self._host(ev.labels or {})
+        lines = ["---- %s ----" % title]
+        if self.show_group:
+            lines.append("Datasource_group: %s" % ev.grp)
+        shown = self._shown(ev, rule)
+        host = self._host(shown)
         if host:
             lines.append("Hostname: %s" % host)
         else:
-            lines.append("Labels: %s" % self._labels_str(ev.labels or {}, getattr(rule, "rename_labels", None)))
+            lines.append("Labels: %s" % self._labels_str(shown, getattr(rule, "rename_labels", None)))
         lines.append("Severity: %s" % self._header(ev, rule))
         lines.append("Message: %s" % self._message(ev, rule))
         if ev.kind == "resolved" and (ev.vars or {}).get("duration_s") is not None:
@@ -259,10 +271,11 @@ class Notifier(object):
                 log.warning("no receivers for rule %s kind %s", getattr(rule, "id", "?"), ev.kind)
                 continue
             text = self.render(ev, rule)
-            host = self._host(ev.labels or {})
-            lab = host or self._labels_str(ev.labels or {})
-            if host and len(ev.labels) > 1:
-                lab = self._labels_str(ev.labels)
+            shown = self._shown(ev, rule)
+            host = self._host(shown)
+            lab = host or self._labels_str(shown)
+            if host and len(shown) > 1:
+                lab = self._labels_str(shown)
             for r in rcvs:
                 self._pending.append(_Pending(r, ev, rule, getattr(rule, "title", "") or getattr(rule, "id", ""), ev.grp, lab,
                                               self._message(ev, rule), self._header(ev, rule), text))

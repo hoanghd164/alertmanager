@@ -48,6 +48,7 @@ khởi động engine.
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
 | `msg.send_msg` | `true` | công tắc tổng cho **cảnh báo**; `false` = vẫn render, ghi nhận, **không gửi**. Tin `[TEST]` (CLI `notify test`, nút Send test) vẫn gửi thật | có |
+| `msg.show_group` | `true` | `false` = tin cảnh báo không có dòng `Datasource_group:`. Chỉ đổi nội dung tin, không đổi routing hay bộ lọc `groups` của rule | có |
 | `msg.form_msg` | `markdown` | `markdown` (khối ```` ``` ````), `html` (`<pre>` + escape), `text` (không parse_mode) | có |
 | `msg.queue_max_size` | `1000` | hàng đợi đầy thì tin mới bị **bỏ** (đếm `dropped`) | có |
 | `msg.queue_max_age_seconds` | `900` | tin nằm trong queue quá lâu thì bị bỏ khi tới lượt (đếm `dropped`) | có |
@@ -124,6 +125,7 @@ Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `group
 | `notify` | `''` | rule bật mà không có notify (kể cả mặc định) là **lỗi lint** |
 | `contacts` | `[]` | |
 | `groups` | `.*` | regex khớp toàn phần tên group |
+| `hide_labels` | `[]` | label **chỉ ẩn khỏi tin nhắn** (ví dụ `job`), không đổi định danh series nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong message/title vẫn dùng được cho label bị ẩn. Muốn tin gọn thì dùng key này |
 | `drop_labels` | `[job, instance, prometheus, prometheus_replica, __replica__]` | rule khai `drop_labels` thì **thay** cả list, không gộp. Lưu ý `instance` bị bỏ: hai series chỉ khác `instance` sẽ gộp thành một |
 | `on_absent` | `{mode: nodata, expire: 24h}` | rule khai `on_absent: resolve` hay `{expire: 2h}`; `expire` bỏ trống thì lấy từ đây |
 

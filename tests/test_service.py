@@ -431,6 +431,43 @@ class RuleSamples(Env):
         self.assertIn("states", yaml.safe_load(smp["states"])[0])
 
 
+class HideLabelsAndGroupLine(Env):
+    """hide_labels only shortens the message; msg.show_group removes the Datasource_group line; identity untouched."""
+    def _ev(self):
+        from types import SimpleNamespace as N
+        return N(kind="alert", rule_id="r", grp="COMMON", skey="k", severity="critical", value=-330.0, band="5", quiet=False, receivers=[],
+                 labels={"cn": "*.x.tech", "job": "node", "path": "/p"}, vars={})
+
+    def test_render(self):
+        from alm.notify import Notifier
+        from types import SimpleNamespace as N
+        ev = self._ev()
+        rule = N(id="r", title="T {{ labels.job }}", unit="d", runbook="", message="job={{ labels.job }}", rename_labels={}, contacts=[], hide_labels=["job"])
+        n = Notifier.__new__(Notifier)
+        n.show_group = True
+        out = Notifier.render(n, ev, rule)
+        self.assertIn("Datasource_group: COMMON", out)
+        labels_line = [l for l in out.splitlines() if l.startswith("Labels:")][0]
+        self.assertNotIn("job=", labels_line)
+        self.assertIn("cn=*.x.tech", labels_line)
+        self.assertIn("Message: job=node", out)                    # templates still see the hidden label
+        n.show_group = False
+        self.assertNotIn("Datasource_group", Notifier.render(n, ev, rule))
+        rule.hide_labels = []
+        self.assertIn("job=node", Notifier.render(n, ev, rule))
+
+    def test_rule_key_and_setting_roundtrip(self):
+        c = self.ctx()
+        r = s.rule(c, "disk")
+        self.assertEqual(r["rule"]["hide_labels"], [])
+        d = dict(r["rule"], hide_labels=["job"])
+        self.assertEqual(s.rule_lint(c, d, orig_id="disk")["errors"], [])
+        self.assertEqual(code_of(s.rule_lint, c, dict(d, hide_labels="job")) or "ok", "ok")   # lint reports, never raises for a bad type
+        cur = s.settings_get(c)
+        self.assertIs(cur["default"]["msg"]["show_group"], True)
+        self.assertIs(cur["defaults_builtin"]["msg"]["show_group"], True)
+
+
 class RuleWrites(Env):
     def rd(self, **kw):
         d = {"id": "mem", "title": "Memory", "query": "mem_free", "when": "<", "levels": {20: "warning", 10: "critical"}, "unit": "%"}
