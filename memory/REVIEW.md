@@ -2,6 +2,12 @@
 
 Trạng thái: `open` · `planned` (đã vào PLAN) · `fixed (ngày)` · `wontfix (lý do)`.
 
+> **Cách đọc file này (cập nhật 2026-12-07).** File là NHẬT KÝ theo thời gian, đọc từ trên xuống: (1) review 2026-12-05 của engine legacy `run.py` (mã A-D, đa số đã "fixed" khi viết lại thành `alm/`);
+> (2) vòng Opus verify 2026-12-05 (mã V1-V16, đã sửa cùng ngày); (3) review A->Z 2026-12-07 (mã R1-R38) + các vòng 2-5 (H*, K*, M*, N*) + chốt (P*), tất cả đã sửa (811 test pass, 2026-12-07).
+> Mã trong test: `tests/test_fix*.py` (A-G = R1-R38; H1-H6 = vòng 2; K1-K5 = vòng 3; M1-M3 = vòng 4; N1 = vòng 5; P1 = chốt). **Hiện KHÔNG còn mục `open` nào**; việc còn lại là các hạn chế đã biết (mục "Đã biết còn lại" và "Chốt") và
+> phần chưa kiểm chứng (Telegram/Prometheus thật, deploy 248 bản mới, UI trên trình duyệt thật ngoài smoke headless). Cách chạy review, quyết định, sự cố và "Known doc drift": xem `HISTORY.md`.
+> Mô tả hành vi hiện tại: `ARCH.md`, `LOGIC.md` (khi mô tả cũ ở đây mâu thuẫn, ARCH/LOGIC/code thắng; vd. mục A-D nói tới `run.py`, `web.py`, `.deb` không còn trong repo).
+
 ## Review 2026-12-05 (toàn bộ code, baseline test 65/65 pass)
 Engine do model chính đọc trực tiếp `run.py`; web/store/projects/packaging do subagent review, model chính xác minh lại C1, C2, C4 trên code.
 

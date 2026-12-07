@@ -40,8 +40,9 @@ Token bot không bao giờ có trong log (chuỗi `bot<digits>:<secret>` bị th
 
 ## 3. Schema SQLite
 
-WAL, `synchronous=NORMAL`, `busy_timeout=5000`, `PRAGMA user_version = 1`. DB có schema **mới hơn** chương trình thì engine
-từ chối chạy.
+WAL, `synchronous=NORMAL`, `busy_timeout=5000`, `PRAGMA user_version = 5` (`SCHEMA_VERSION` trong `alm/db.py`). DB cũ được nâng tự động bằng
+`_MIGRATIONS` có thứ tự (3: index `endpoint_events.ts`; 4: `outbox.sent_parts`; 5: `outbox.sent_sig`). DB có schema **mới hơn**
+chương trình thì engine từ chối chạy.
 
 | Bảng | Mỗi dòng là | Ghi khi | Giữ bao lâu |
 |---|---|---|---|
@@ -49,7 +50,7 @@ từ chối chạy.
 | `series` | một series **không OK** của một rule: `state` (`pending/firing/nodata/closed`), `band`, `sev`, `value`, `since`, đếm (`pend_n/rec_n/abs_n/cand_n`), `quiet`, `announced`, `flaps`, `receivers`... | state đổi, có event, hoặc mỗi 300 s (làm mới `value`/`last_seen`) | tới khi series OK (xoá) hoặc rule/group bị xoá khỏi config |
 | `baseline` | (rule, group) đã đánh giá lần đầu | lần đầu thành công | tới khi xoá rule / `state reset` |
 | `events` | mọi quyết định: `alert`, `band_up`, `resolved`, `silenced`, `config`, `config_error`, `rule_error`, `ds_*`, `nodata_closed`... | mỗi event | giữ 200 000 dòng gần nhất (cắt khi vượt 220 000) |
-| `endpoint_events` | đổi leader/down/group down/up/nodata | mỗi sự kiện datasource | **không bao giờ tự xoá** |
+| `endpoint_events` | đổi leader/down/group down/up/nodata | mỗi sự kiện datasource | giữ 50 000 dòng mới nhất (`ENDPOINT_EVENTS_KEEP`, kiểm tra mỗi ~1000 lần ghi) |
 | `endpoint_state` | trạng thái mỗi endpoint (probe, latency, canary, bảo trì, `leader_since`) | mỗi probe | một dòng/endpoint; endpoint bị xoá khỏi config thì bỏ qua |
 | `endpoint_stats` | tổng hợp **theo ngày** mỗi endpoint (probe, ok, `leader_secs`, nodata, switches, latency) | mỗi probe | **không tự xoá** |
 | `silences` | một silence | CLI/web | không tự xoá khi hết hạn (engine chỉ bỏ qua dòng hết hạn) |

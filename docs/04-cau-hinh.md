@@ -63,8 +63,8 @@ khởi động engine.
 
 ### Nguồn dữ liệu: `datasource_policy`
 
-Chi tiết và đánh đổi từng núm: [09 §6](09-nguon-du-lieu.md#6-bảng-policy). **Cả khối chỉ đọc lúc khởi động**
-(restart), ngoại trừ `max_series` (engine đọc lại mỗi tick khi fetch).
+Chi tiết và đánh đổi từng núm: [09 §6](09-nguon-du-lieu.md#6-bảng-policy). **Cả khối được hot reload**
+(`DatasourceManager.update_groups(settings=...)`: dựng lại policy và session HTTP; giá trị lỗi thì giữ cấu hình cũ, không cần restart).
 
 | Khoá | Mặc định | Ý nghĩa |
 |---|---|---|
@@ -102,7 +102,7 @@ Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn �
 |---|---|---|---|
 | `logging.dir` | `log` | thư mục log (tương đối so với `ALM_HOME`) | restart |
 | `logging.level` | `info` | `debug`/`info`/`warning`/`error`/`critical` | restart |
-| `logging.rotate` | `size` | `size` hoặc `none` (không xoay). Code runtime còn nhánh `daily` nhưng validate **từ chối** giá trị này | restart |
+| `logging.rotate` | `size` | `size`, `daily` hoặc `none` (không xoay) | restart |
 | `logging.max_mb` | `10` | dung lượng mỗi file log trước khi xoay | restart |
 | `logging.backups` | `7` | số file log giữ lại | restart |
 | `logging.console` | `true` | ghi thêm ra stderr | restart |

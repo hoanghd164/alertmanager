@@ -1,5 +1,23 @@
 # MEMORY — Alertmanager (Prometheus → Telegram)
 
+## STATE NOW (2026-12-07) — đọc khối này trước; điểm vào là `memory/README.md`
+- Dự án: engine cảnh báo tự viết `alm` (package `alm/`, CLI `alm`, web console Flask) thay Prometheus Alertmanager: poll `/api/v1/query` theo rule YAML v2, giữ state từng series (SQLite WAL), gửi Telegram. Repo `~/Library/CloudStorage/Dropbox/infra/alertmanager` (git, remote `github.com/hoanghd164/alertmanager`). Mục 1–8 bên dưới là NHẬT KÝ cũ, một phần mô tả engine cũ (`run.py`...) đã gỡ khỏi repo.
+- Test: **811 pass** trên Mac py3.12: `~/.venvs/alertmanager-demo/bin/python -m unittest discover -s tests` (python hệ thống thiếu flask/pyyaml -> lỗi hàng loạt, không phải bug). Smoke headless Chrome 10 trang 0 lỗi JS.
+- Triển khai: lab 248 (OPENSTACK-NODE-001, `/opt/alm-test`, ssh port 1324, dùng `DEPLOY.md`) đang chạy bản CŨ hơn (~2026-12-05). Bản 811 test CHƯA deploy; người dùng cần push + `git pull` + `systemctl restart alm-supervisor alm-web`, rồi chạy `msg.send_msg:false` vài ngày so tin kỳ vọng/thực tế trước khi bật gửi (xem `PLAN.md` mục C).
+- CHƯA kiểm chứng: Telegram THẬT và Prometheus THẬT với bản mới (chỉ fake_*), UI trên trình duyệt thật (help `?`, send-test, host lookup, dialog Force group, sửa silence), `.deb` (hoãn).
+- Top 10 quy tắc khi làm:
+  1. Ổn định + performance trước, tính năng sau (2026-12-05). Chỉ format rule v2; một project = một engine (không chạy 2 engine -> tin trùng).
+  2. Sửa file chỉ bằng Edit trên file có sẵn; KHÔNG ghi đè file bằng shell redirect hay `open(p,'w')` (một agent từng làm rỗng `alm/supervisor.py`).
+  3. Đổi hành vi = test + docs (`docs/*.md` tiếng Việt) + ghi `memory/MEMORY.md` (state + 1 dòng nhật ký) và `REVIEW.md` nếu đụng lỗi.
+  4. Chạy cả bộ test (`discover -s tests`) trước khi báo xong.
+  5. Code/comment/log/echo bằng tiếng Anh; trả lời người dùng bằng tiếng Việt.
+  6. Không để token/mật khẩu vào git, memory, docs, mock-up (dùng token giả); `config/` thật bị git-ignore; tar từ Mac cần `COPYFILE_DISABLE=1`.
+  7. Web/JS: `esc()` mọi dữ liệu động, không inline handler, KHÔNG chuỗi `http://` trong JS/CSS/HTML (StaticScan), mọi `T('...')` phải có VI; xem `WEB_DESIGN.md`.
+  8. API/CLI chỉ đi qua `alm/service.py`; engine là bên duy nhất ghi state alert; strict validation (bool thật, list thật, số hữu hạn, `until` tương lai ≤10 năm); xem `API.md`, `CLI_DESIGN.md`.
+  9. Phá huỷ = dry-run mặc định + `--yes`, dialog xác nhận trên web; xoá group/rule báo rõ hậu quả (alert đóng im lặng).
+  10. Gửi mã đi review ngoài (Codex) phải che token/chat id/IP/tên máy trước (script cũ `review/run_codex.sh` không còn trong repo); Prometheus/Telegram thật và lab 248 chỉ đụng khi người dùng cho phép, chỉ trong `/opt/alm-test`.
+- Việc tiếp: `PLAN.md` mục C (push, pull 248, restart, send_msg:false, so sánh, bật gửi) và backlog mục D.
+
 ## 1. Dự án là gì
 - Engine cảnh báo tự viết, **thay cho Prometheus Alertmanager**: tự poll Prometheus `/api/v1/query` (instant query) theo rule YAML, giữ state từng series, gửi Telegram. Không dùng rule file / Alertmanager của Prometheus.
 - Đường dẫn: `~/Library/CloudStorage/Dropbox/infra/alertmanager` (Mac, KHÔNG phải git repo local; `git.sh` push lên GitHub `hoanghd164/PrometheusAlertManager`).

@@ -100,7 +100,7 @@ Các cách chạy (tham chiếu: [17 §10](17-cli-alm.md#10-điều-khiển-engi
 |---|---|
 | `alm engine run -p <project>` | một engine ở foreground (thử nghiệm, hoặc làm `ExecStart`); dừng bằng SIGTERM/Ctrl+C |
 | `alm supervisor` | một engine con cho **mỗi project `enabled`**; hot reload `projects.yml`; engine chết thì khởi động lại với backoff 5 → 60 s; engine treo thì bị kill và dựng lại; ghi `log/supervisor.log` |
-| `alm web [--host H] [--port P]` | web console, mặc định `127.0.0.1:8080` ([11](11-giao-dien-web.md)) |
+| `alm web [--host H] [--port P]` | web console, mặc định của code là `127.0.0.1:8080` ([11](11-giao-dien-web.md)); `DEPLOY.md` (triển khai lab 248) đặt `--port 8780` vì 8080 bị chiếm |
 
 Cài đặt: từ mã nguồn + virtualenv (từng bước: [DEPLOY.md](../DEPLOY.md)), kèm systemd unit mẫu có user riêng và hardening (chưa kiểm chứng) ở [15](15-cai-dat-thu-cong.md).
 Kiểm sau cài: `alm config check`, `alm status`, `alm health`. Gỡ cài đặt: dừng dịch vụ rồi xoá thư mục cài đặt sau khi sao lưu `config/` và `db/` ([15 §3](15-cai-dat-thu-cong.md#3-nâng-cấp-và-gỡ)).

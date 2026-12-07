@@ -50,7 +50,8 @@ Hai mã bổ sung: `DS_DATA_MISSING` (leader của group không đạt đủ can
 | Việc | Cách | Ghi chú |
 |---|---|---|
 | sửa rule / notify / main | sửa file hoặc web; engine hot reload trong ≤ 1 tick | lỗi: giữ config cũ, event `config_error`; xem [04](04-cau-hinh.md) cột "Nóng" |
-| sửa `datasource_policy`, `telegram_workers`, `logging`, `database` | sửa file rồi **restart** engine | không hot reload |
+| sửa `datasource_policy` | sửa file; engine hot reload (`update_groups(settings=...)`), lỗi thì giữ policy cũ | proxy/timeout/policy theo group áp dụng ngay |
+| sửa `telegram_workers`, `logging`, `database` | sửa file rồi **restart** engine | không hot reload |
 | ngừng gửi tạm thời | control `pause` (vẫn đánh giá; tin bị nuốt, alert bị nuốt không gửi lại — [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine)) | hoặc silence có giới hạn |
 | bảo trì một Prometheus | `maintenance_until` / control `endpoint_maintenance` | [09](09-nguon-du-lieu.md) |
 | thử nghiệm không gửi Telegram | `msg.send_msg: false` | |
@@ -104,7 +105,7 @@ sqlite3 -readonly db/vng.sqlite "select datetime(ts,'unixepoch','localtime'), gr
 3. Thay mã nguồn. DB có `PRAGMA user_version`; bản mới sẽ chấp nhận DB cũ hơn, bản cũ **từ chối** DB mới hơn.
 4. Chạy kiểm tra cấu hình ([02 §3](02-cai-dat-va-chay.md#3-kiểm-tra-cấu-hình-trước-khi-chạy)), rồi khởi động.
 5. Sau khởi động: state được nạp lại từ DB; `baseline` còn nguyên nên series xấu mới vẫn báo; entry `pending` tiếp tục đếm.
-6. Đổi kiểu schema chưa có công cụ migrate (schema hiện tại là phiên bản 1).
+6. Schema do code tự nâng: `SCHEMA_VERSION = 5` (`alm/db.py`), danh sách `_MIGRATIONS` có thứ tự (3: index `endpoint_events.ts`; 4: `outbox.sent_parts`; 5: `outbox.sent_sig`), mỗi bước idempotent, chạy khi mở DB. Không có lệnh `alm db migrate`.
 
 Nâng cấp hiện làm thủ công ([15](15-cai-dat-thu-cong.md)): `alm db backup` + sao chép `config/` trước, dừng dịch vụ, thay mã, `alm config check`, khởi động lại; giữ nguyên `config/` và `db/`.
 
@@ -148,29 +149,29 @@ Khi tick chậm: giảm số query (gom rule dùng chung query), tăng `every` c
 
 ## 7. Hạn chế đã biết của code hiện tại
 
-Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết tài liệu. Chưa sửa; tài liệu mô tả đúng hành vi thật.
+Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết tài liệu. Mục đánh dấu **ĐÃ SỬA** không còn đúng với code hiện tại (giữ lại để đối chiếu lịch sử); các mục còn lại vẫn là hành vi thật.
 
 | # | Vị trí | Mô tả | Cách tái hiện |
 |---|---|---|---|
-| 1 | `alm/statemachine.py:194` (`is_worse`), gọi ở `:345` | `is_worse` xếp hạng band theo `rule.levels` của rule, **không** theo `levels` của override. Với series dùng override có ngưỡng khác, leo thang giữa các band của override có thể bị coi là giảm (im lặng nếu `up_only`) | rule levels `{75: warning, 90: critical}` + override `{90: warning, 97: critical}`: `simulate([91,91,98,98,98])` không có tin Critical ở 98 |
-| 2 | `alm/engine.py:486-492` | các series gộp thành một khoá sau `drop_labels` được giữ theo "giá trị lớn nhất" cho mọi rule `states` (`is_ge = True`), nên `1` (up) che `0` (down) | rule `states {0: down, 1: up}, bad {0: critical}` + `drop_labels [job, instance]`, query trả `{instance:a}=0` và `{instance:b}=1` ⇒ không có entry, không tin |
+| 1 | **ĐÃ SỬA**: `alm/statemachine.py` (`is_worse`) nay dùng `levels` của chính series (kể cả override). Mô tả cũ: | `is_worse` xếp hạng band theo `rule.levels` của rule, **không** theo `levels` của override. Với series dùng override có ngưỡng khác, leo thang giữa các band của override có thể bị coi là giảm (im lặng nếu `up_only`) | rule levels `{75: warning, 90: critical}` + override `{90: warning, 97: critical}`: `simulate([91,91,98,98,98])` không có tin Critical ở 98 |
+| 2 | **ĐÃ SỬA**: `alm/engine.py` (`_evaluate`) nay gộp theo severity xấu nhất (`worst`), `1` không che `0`. Mô tả cũ: | các series gộp thành một khoá sau `drop_labels` được giữ theo "giá trị lớn nhất" cho mọi rule `states` (`is_ge = True`), nên `1` (up) che `0` (down) | rule `states {0: down, 1: up}, bad {0: critical}` + `drop_labels [job, instance]`, query trả `{instance:a}=0` và `{instance:b}=1` ⇒ không có entry, không tin |
 | 3 | `alm/config.py` (`RULE_KEYS`) / `alm/engine.py` | `rename_labels` được đọc, lưu, ghi lại nhưng engine/notify không bao giờ dùng | khai `rename_labels: {a: b}`; tin vẫn hiện label `a` |
-| 4 | `alm/engine.py` (gọi `fetch_all`) | `max_series` theo rule được parse nhưng engine chỉ dùng `datasource_policy.max_series` chung (trần là của cả tick, không theo rule) | đặt `max_series: 10` ở rule: không có tác dụng |
-| 5 | `alm/config.py:59` vs `alm/notify.py:36-57` | lint coi `title`, `severity`, `duration`, `flaps`, `band`, `endpoint` là placeholder hợp lệ nhưng `render_template` trả chuỗi rỗng cho chúng | `message: "{{ severity }}|{{ title }}"` ⇒ tin chỉ có `Message: \|` (hai giá trị rỗng) |
-| 6 | `alm/notify.py:183` | tiêu đề `Improving` đọc `vars["when"]` không bao giờ được `statemachine` đặt, nên luôn dùng `≥` và mũi tên ⬇️, kể cả rule `when: '<'` | rule `when: '<'`, band_change `improving` |
-| 7 | `alm/runtime.py:63-73`, `alm/datasource.py:524` | `DatasourceManager(group_policy=...)` hỗ trợ override policy theo group nhưng `build_engine` không truyền và `main.yml` không có khoá tương ứng | không cấu hình được |
-| 8 | `alm/runtime.py:39` vs `alm/config.py:1197` | nhánh `rotate: daily` của logging không đến được vì validate chỉ nhận `size`/`none` | |
-| 9 | `alm/channels/telegram.py:60` vs `alm/config.py:1005` | `TelegramChannel.validate` cho phép `chat_id: @channelname`; lớp config chỉ nhận số | `chat_id: "@news"` bị lint từ chối |
+| 4 | **ĐÃ SỬA**: `alm/engine.py` (`_evaluate`) cắt series theo `rule.max_series` (ghi `rule_capped`, series bị cắt không coi là vắng); `datasource_policy.max_series` vẫn là trần chung của tick | (không còn) |
+| 5 | **ĐÃ SỬA một phần**: `render_template` (`alm/notify.py`) nay render `title`, `severity`, `band`, `duration`, `flaps`. `{{ endpoint }}` vẫn lấy từ `vars["endpoint"]`, thực tế vẫn rỗng; `rename_labels` chỉ áp cho dòng Labels | `message: "{{ endpoint }}"` ⇒ rỗng |
+| 6 | **ĐÃ SỬA**: `statemachine` nay đặt `when` vào event/vars nên tiêu đề `Improving` theo đúng `when` của rule | (không còn) |
+| 7 | **ĐÃ SỬA**: `build_engine` (`alm/runtime.py`) truyền `group_policy=datasource_policy.groups` vào `DatasourceManager` | (không còn) |
+| 8 | **ĐÃ SỬA**: validate `logging.rotate` nhận `size`/`daily`/`none` (`alm/config.py`) | (không còn) |
+| 9 | **ĐÃ SỬA**: `chat_id: @channelname` hợp lệ cho kênh công khai (`alm/config.py`) | (không còn) |
 | 10 | `alm/statemachine.py:507` | dòng "No data" của `simulate` hiện `last 80.0%`, tin thật hiện `last value 80 %` (chỉ khác hiển thị trong mô phỏng) | |
 | 11 | `alm/engine.py` (PLAN) | override theo rule cho `flapping.window_seconds` (PLAN lượt 4) chưa có; `flapping` chỉ ở `main.yml` | |
 | 12 | `alm/engine.py:64,264` | `_skey_cache` cache cho **mọi** series được đánh giá; chỉ cắt khi > 3 000 000 mục; chưa đo riêng RAM của cache | RSS tổng đã đo ở bench: 259-284 MB với ~199k series ([18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)) |
-| 13 | thiết kế | alert bị silence/pause nuốt không được gửi lại khi hết silence nếu band không đổi (có chủ đích trong code, nhưng có thể gây bất ngờ) | [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine) |
-| 14 | `alm/engine.py:482` | `N` tính theo `every` của rule, trong khi thực tế đánh giá mỗi `interval`: rule `every: 10s` với `interval: 30` tính `N` theo 10 s nhưng mẫu đến mỗi 30 s ⇒ báo chậm gấp ba (lint chỉ cảnh báo) | |
+| 13 | **ĐÃ SỬA** (R8): alert bị silence/pause nuốt được đánh dấu `swallowed` và báo lại khi hết mute (`_unswallow`, `alm/engine.py`) | [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine) |
+| 14 | **ĐÃ SỬA**: `N` tính theo `loop_s = max(every, interval, 1)` (`alm/engine.py`) | |
 
 ## Supervisor và khoá engine
 
 - Mỗi project chỉ có một engine: engine giữ `flock` trên `db/<project>.engine.lock`. Engine thứ hai ghi 1 dòng ERROR rồi thoát với mã 75; supervisor coi đó là "đã có engine khác", chỉ thử lại mỗi 30 s (engine mồ côi sau khi supervisor bị kill -9 có thể chết bất cứ lúc nào) và log một lần mỗi chuỗi.
-- `projects.yml` rỗng/hỏng/không đọc được một lần không dừng engine: cần 2 lần đọc liên tiếp cùng kết quả mới dừng. `enabled` phải là `true`/`false` thật (chuỗi `"false"` bị từ chối với lỗi rõ ràng).
+- `projects.yml` rỗng/hỏng/không đọc được một lần không dừng engine: project phải vắng/disabled liên tục >= `STOP_CONFIRM_SECONDS` (10 s) mới bị dừng engine. `enabled` phải là `true`/`false` thật (chuỗi `"false"` bị từ chối với lỗi rõ ràng).
 - Kiểm tra treo mỗi 10 s, chỉ tin heartbeat của lần chạy hiện tại; engine không ghi heartbeat nào sau 300 s bị dựng lại.
 - Lỗi cấu hình (vd gõ sai `main.yml`) không làm supervisor giết engine đang chạy ổn: supervisor dùng interval/đường dẫn DB đã cache (hoặc mặc định 30 s) và vẫn đọc heartbeat; lỗi được log một lần ("config cannot be loaded"). Không đọc được heartbeat (lỗi đọc DB) không bao giờ là lý do dựng lại.
 - Tên DB mặc định của `--project-dir` ngoài layout chuẩn: nếu `db/<tên>.sqlite` không đọc được để biết chủ sở hữu mà `<tên>-<hash>.sqlite` của chính thư mục này đã tồn tại thì dùng file hash (tránh dùng chung DB giữa hai thư mục cùng basename); không có thì giữ tên cũ kèm cảnh báo.

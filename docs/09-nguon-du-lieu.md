@@ -133,7 +133,7 @@ Bổ sung hành vi (review 2026-12-07):
 
 ## 6. Bảng policy
 
-Cấu hình ở `default.datasource_policy` ([04](04-cau-hinh.md)); **cần restart** (trừ `max_series`). Cột "đánh đổi" nói
+Cấu hình ở `default.datasource_policy` ([04](04-cau-hinh.md)); **áp dụng khi hot reload** (không cần restart engine; `update_groups(settings=...)` dựng lại policy và session). Cột "đánh đổi" nói
 rõ chỉnh tăng/giảm thì được gì mất gì.
 
 | Núm | Mặc định | Tăng | Giảm |

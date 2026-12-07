@@ -24,7 +24,7 @@ flowchart TD
   SIL -- không --> RT[route theo severity, lưu receivers vào entry]
   RT --> DG[flush cuối tick: digest nếu nhiều hơn ngưỡng]
   DG --> QU[queue: pacing theo chat, TTL, trần]
-  QU --> TG[Telegram: thử tối đa 3 lần]
+  QU --> TG[Telegram: outbox bền, retry tới hết TTL]
 ```
 
 ## 2. `levels`: phân loại
@@ -155,7 +155,7 @@ Hỏi theo từng bước, từ lúc mẫu xấu đầu tiên tới Resolved.
 | Group không leader / trong grace / fetch lỗi | không | không đánh giá, state giữ nguyên |
 | Cha (`depends_on`) đang firing/pending cho cùng `match_on` | không | con bị hold ([07 §9](07-co-che-canh-bao.md#9-inhibit-và-hold)) |
 | Cả tick có nhiều tin cùng loại | 1 tin digest | > `digest.threshold` |
-| Telegram lỗi/429 | tin có thể chậm hoặc **mất** | thử tối đa 3 lần rồi bỏ; TTL 900 s |
+| Telegram lỗi/429 | tin có thể chậm; chỉ mất khi hết TTL hoặc lỗi không thể thử lại (400/401/403/404) | retry backoff 5-60 s tới hết TTL 900 s (tôn trọng `retry_after`); lỗi `can't parse entities` thử lại plain text; queue đầy thì bỏ tin ưu tiên thấp trước |
 
 Mỗi event có tên (cột `kind` trong bảng `events`): `alert`, `band_up`, `band_down`, `improving`, `nodata`, `resolved`,
 `reminder`, `flapping`, `flap_muted`, `silenced`, `nodata_closed`; ngoài ra `config`, `config_error`, `rule_error`, `ds_*`.
@@ -172,8 +172,8 @@ có event ở đây = đã bị chặn ở bước nào đó bên trên.
 | Series xấu mới lúc engine tắt | **báo bình thường** (baseline còn nguyên nên không im lặng) |
 | `silence_existing` | **không** áp dụng lại: chỉ cho lần đầu (rule, group) khi chưa có dòng `baseline` |
 | Datasource | khôi phục leader/leader_since/bộ đếm từ `endpoint_state`; lần bầu đầu không gửi tin; nếu chưa có leader thì group **chưa được đánh giá** cho tới khi probe xong ⇒ không nodata giả |
-| Tin đang chờ trong queue | **mất** nếu process bị kill: queue nằm trong RAM. SIGTERM thì engine ghi state rồi chờ queue gửi xong tối đa 10 s |
-| Thứ tự ghi/gửi | mỗi tick: ghi state vào DB **trước**, rồi mới đưa tin vào queue. Crash ở giữa ⇒ state ghi "đã báo" nhưng tin chưa gửi (at-most-once: không bao giờ gửi trùng, có thể mất) |
+| Tin đang chờ trong queue | được nạp lại từ bảng `outbox` (bền) và gửi tiếp, tin nhiều chunk gửi tiếp từ chunk chưa gửi nếu chữ ký cách chia không đổi. SIGTERM thì engine ghi state rồi chờ queue gửi xong tối đa 10 s; tin còn lại giữ trong outbox |
+| Thứ tự ghi/gửi | mỗi tick: `notifier.flush()` (đưa tin vào queue và ghi `outbox`) **trước**, rồi mới `_persist()` state. Crash ở giữa ⇒ tin được gửi lại ở lần chạy sau (at-least-once: có thể lặp, không mất) |
 | Config lỗi lúc khởi động | engine **không chạy** (lỗi lint chặn). Khi chạy rồi mới sửa hỏng thì giữ config cũ |
 
 ## 6. `silence_existing` làm gì

@@ -122,7 +122,7 @@ dấu này. Cái giá: sự cố đang xảy ra lúc **thêm rule/group lần đ
 
 Telegram giới hạn khoảng 20 tin/phút cho một group. Notifier giữ **token bucket cho mỗi (channel, chat_id)**:
 
-- dung lượng tối đa = `msg.per_chat_rate` (mặc định 20; tối thiểu 1), nạp lại `per_chat_rate / 60` token mỗi giây;
+- dung lượng (burst) tối đa = `min(msg.per_chat_rate, 10)` (tối thiểu 1; `per_chat_rate` mặc định 20), nạp lại `per_chat_rate / 60` token mỗi giây; mỗi chunk gửi tốn một token (có thể âm rồi trả dần), token không dùng được hoàn lại;
 - topic khác nhau trong cùng chat dùng chung một bucket (khoá là `chat_id`);
 - một chat chỉ được một worker gửi tại một thời điểm (giữ thứ tự tin trong chat);
 - tin chưa tới lượt nằm trong queue, đếm `rate_limited` một lần cho mỗi tin bị hoãn.
@@ -131,13 +131,14 @@ Telegram giới hạn khoảng 20 tin/phút cho một group. Notifier giữ **to
 
 | Tình huống | Hành vi | Đếm |
 |---|---|---|
-| queue đầy (`queue_max_size`) | tin **mới** bị bỏ | `dropped`, `last_error = "queue full"` |
+| queue đầy (`queue_max_size`) | bỏ tin ưu tiên thấp cũ nhất (reminder, improving, flapping, info) để nhường chỗ; không có thì bỏ tin cũ nhất; tin mới ưu tiên thấp mà queue toàn tin cao thì chính nó bị bỏ | `dropped`, `last_error = "queue full"` |
 | tin nằm quá `queue_max_age_seconds` | bị bỏ khi tới lượt | `dropped`, `last_error = "expired in queue"` |
-| gửi lỗi tạm thời (mạng, 5xx) | thử tối đa 3 lần (chờ 1 s, 2 s) rồi **bỏ** | `failed` |
-| 429 | chờ `retry_after` (tối đa 60 s), tối đa 3 lần | `rate_limited` |
-| 400/401/403/404 | **không** thử lại, bỏ | `failed`, lý do trong `last_error` |
+| gửi lỗi tạm thời (mạng, 5xx) | kênh thử 3 lần (1 s, 2 s); vẫn lỗi thì tin xếp lại, retry backoff 5-60 s **cho tới hết TTL** rồi mới bỏ | `retried`, hết TTL: `dropped` |
+| 429 | xếp lại với `max(backoff, retry_after)` (không cắt 60 s) | `rate_limited` |
+| 400 `can't parse entities` | thử lại một lần dạng plain text | |
+| 400/401/403/404 khác | **không** thử lại, bỏ | `failed`, lý do trong `last_error` |
 
-Tin bị bỏ **không** được xếp lại; chỉ còn dấu vết ở event/log. Giá trị mặc định (900 s) hợp lý để tin về "alert
+Tin được ghi vào bảng `outbox` trước khi gửi nên sống qua restart/crash (at-least-once: có thể lặp, không mất); tin nhiều chunk nhớ `sent_parts` + chữ ký cách chia để gửi tiếp từ chunk chưa gửi. Chi tiết: [10](10-notify.md). Tin hết TTL hoặc lỗi không thể thử lại bị bỏ và chỉ còn dấu vết ở event/log. Giá trị mặc định (900 s) hợp lý để tin về "alert
 đã hết hạn" không tới sau khi sự cố đã qua. Tăng nếu muốn chịu được Telegram ngưng lâu; giảm nếu muốn tin luôn mới.
 
 ## 7. Các lớp còn lại

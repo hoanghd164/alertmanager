@@ -1,7 +1,94 @@
-# CLI `alm` (alertmanager) — thiết kế (2026-12-05, CHƯA code, chờ người dùng duyệt)
+# CLI `alm` (alertmanager) — thiết kế + cách CLI thật hoạt động (cập nhật 2026-12-07)
+
+**CLI ĐÃ ĐƯỢC CODE** (`alm/cli.py` đọc/điều khiển, `alm/cli_write.py` lệnh ghi; cả hai chỉ gọi `alm/service.py`). Phần 0 dưới đây là mô tả THỰC TẾ, đã đối chiếu với `build_parser()` và `docs/17-cli-alm.md` (tài liệu người dùng, có đầu ra mẫu thật). Phần từ "Mindset" trở xuống là THIẾT KẾ GỐC 2026-12-05 giữ lại làm tham chiếu ý đồ và đầu ra mẫu; chỗ nào khác phần 0 thì phần 0 đúng (khác biệt chính: tên env là `ALM_*` chứ không phải `TGALERT_*`; `db migrate` đã gỡ; `rule simulate` không có `--series/--labels/--send` công khai; có thêm toàn bộ lệnh GHI).
+
+## 0. Hiện trạng (nguồn: code)
+
+### 0.1 Cách gọi và cờ chung
+`alm [-p PROJECT] [-c CONFIG_DIR] [--json] [--no-color] [-v] COMMAND [SUB] [opts]` — chạy bằng `bin/alm` (launcher đặt `ALM_HOME`/`PYTHONPATH`, dùng `venv/bin/python` hoặc `$ALM_PYTHON`) hoặc `python -m alm`.
+- Cờ chung đặt TRƯỚC hoặc SAU lệnh được (parser con dùng `argument_default=SUPPRESS`; `alm -p vng status` = `alm status -p vng`).
+- `-p/--project NAME` (env `ALM_PROJECT`, còn đọc `TGALERT_PROJECT` cũ; không có thì project `default` của `config/projects.yml`; không có luôn -> `not_found` "no project selected"). **Tên project lạ -> `not_found` (exit 2), CLI KHÔNG tạo file DB cho project không tồn tại.** Không có cờ `--project-dir` trong CLI: chỉ lớp `service.Context(project_dir=...)` (dùng cho test và nhúng) có; khi dùng thư mục project ngoài layout chuẩn thì tên project/DB là `<basename>-<6 hex sha1(realpath)>` trừ khi `db/<basename>.sqlite` đã tồn tại (giữ DB cũ, không bao giờ chuyển sang DB rỗng; chi tiết `alm/paths.py:project_name`, docs/14).
+- `-c/--config-dir DIR` (env `ALM_CONFIG`; mặc định `<base>/config`, `<base>` = `$ALM_HOME` hoặc thư mục chứa package `alm`). Supervisor truyền `ALM_CONFIG` cho engine con.
+- `--json`: UTF-8, thụt 2 dấu cách, không màu/emoji. Màu chỉ khi stdout là TTY và không `--no-color`/`NO_COLOR`; emoji chỉ khi TTY hoặc `ALM_EMOJI=1`. `-v`: khi lỗi dịch vụ in thêm `  - <chi tiết>`; khi crash in traceback.
+- Bí danh: `alm -s` = `status`, `alm -w` = `watch` (chỉ khi đứng trước từ lệnh), `alm ds` = `alm endpoint`, `alm user delete` = `del`.
+- Lệnh `version` không tạo Context. Cờ ẩn `--timeout SEC` (watch, logs) và `rule simulate --send` (không công bố) dành cho test.
+
+### 0.2 Exit code (đã đối chiếu `cli.py: EXIT_*` và `main()`)
+| Mã | Khi nào |
+|---|---|
+| 0 | OK |
+| 1 | WARN: `health` = HEALTH_WARN; `config check` có WARN (không FAIL); `rule lint` chỉ có cảnh báo; `target coverage` có job chắc chắn không ai giám sát ("unknown" KHÔNG tính) |
+| 2 | ERR/CRIT hoặc yêu cầu thất bại: HEALTH_ERR (kể cả engine chết), `config check` có FAIL, `rule lint` có lỗi, không tìm thấy (`not_found`), xung đột (`conflict`: trùng id, group còn rule trỏ tới, rule thay đổi trên đĩa giữa lúc `rule edit`, last endpoint...), `forbidden`/`unavailable`/`internal`, bất kỳ receiver nào gửi lỗi (`notify test`, `rule send-test`), crash không lường (in `alm: unexpected error: <Type>: <msg>`) |
+| 3 | usage / dữ liệu không hợp lệ: lỗi argparse (`_Parser.error`), `UsageError`, `ServiceError.code == 'invalid'` (sai giá trị, lint từ chối khi add/import/set, `rule find ""`, thiếu `--values`, `--for/--until` thừa hoặc thiếu, password vi phạm policy, `$EDITOR` không có, file không đọc được) |
+| 130 | Ctrl+C (`KeyboardInterrupt`); `BrokenPipeError` -> 0 |
+Quy ước: dữ liệu không hợp lệ = 3; xung đột / không áp dụng được = 2. Lỗi dịch vụ in 1 dòng `alm: <message>` ra stderr; với `--json` in `{"error":{"code","message","details"}}` ra stdout.
+
+### 0.3 Cây lệnh thật
+```
+status|-s [--watch SEC]            health [detail]            watch|-w [--group --rule --kind --severity --loops --tail N]
+top [--once] [--interval SEC]      version                    logs [engine|web|supervisor] [-f] [-n N] [--level L] [--grep TEXT]
+config   check [--no-network] | show | diff | get [KEY] | set KEY=VALUE... [--str] | unset KEY... | console [--title T --language en|vi --theme auto|light|dark]
+rule     list | show ID | find TEXT | lint [FILE] | test ID [--group G --all --limit N] | simulate ID --values "..." [--interval S --hold H]
+         add -f FILE|- | edit ID [--force] | set ID KEY=VALUE... [--unset KEY]... [--str] | rm ID [--yes] | enable ID | disable ID
+         copy ID NEW_ID [--enable] | import FILE|- [--overwrite] | export [ID...] [-o FILE] [--force]
+         send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]
+sim FILE                           (kịch bản nhiều rule/series, vd depends_on)
+alert    list [--firing --pending --nodata --silenced --inhibited --closed --group --rule --severity --limit N(500)] | show ID   (ID = rule~skey~group)
+endpoint|ds  list | show GROUP | check [GROUP] | history [--since 7d --group G --limit N] | stats [--since 30d]
+             maintenance GROUP EP --until WHEN | clear GROUP EP | add GROUP HOST:PORT [--priority N --note T] | set GROUP HOST:PORT [--priority --note --rename NEW] | rm GROUP HOST:PORT [--yes]
+             group add NAME HOST:PORT... [--canary Q]... | group set NAME [--rename NEW --canary Q... --no-canary --force] | group rm NAME [--yes --force]
+target   summary|list|coverage [--group G --cached] (list thêm --job J --down --host H) | show HOST [--group --cached]
+notify   list | show NAME | test NAME [--message T] | add KIND NAME [--token-stdin --proxy P --bot B --chat-id ID --topic-id N --members N... --value @h]
+         set KIND NAME [cùng opts, --rename NEW] | rm KIND NAME [--yes] | check BOT        (KIND = bot|receiver|group|contact)
+silence  list [--all] | add [--rule R --match L=RE... (--for DUR | --until WHEN) --reason T --by W] | set ID [...] | rm ID | expire ID | preview [--rule R --match L=RE...]
+state    orphans [--older D] | prune [--older 24h --yes --wait] | reset [--rule ID --yes --wait]
+engine   run | reload | pause | resume [--wait]        supervisor        web [--host 127.0.0.1] [--port 8080]
+project  list | enable N | disable N | default N | create N [--copy-from S] | delete N [--yes]
+user     list | add N [--role admin|viewer --password-stdin --must-change] | passwd N [--password-stdin --must-change] | del N [--yes] | lock N | unlock N
+db       backup [--dest F] | info | vacuum [--yes] | prune-history (--older AGE | --before DATE) [--yes]
+```
+Cố ý KHÔNG có: `user add --password` (mật khẩu chỉ qua prompt 2 lần hoặc `--password-stdin`), `db migrate`/`config migrate` (đã gỡ 2026-12-05), `rule simulate --series/--labels` công khai.
+
+### 0.4 Quy ước ghi và an toàn
+- Lệnh ĐỌC mở SQLite chỉ-đọc. Lệnh GHI chỉ đụng `control`, `silences`, `users` hoặc file YAML qua `alm.config` (có `.backup/` theo hash đường dẫn, lock, hot reload). State alert/events chỉ engine ghi.
+- Phá huỷ = **dry-run mặc định**, cần `--yes`: `state prune|reset`, `user del`, `db vacuum`, `db prune-history`, `rule rm`, `notify rm`, `endpoint rm`, `endpoint group rm`, `project delete` (chuyển vào `config/.trash`). Dry-run in `DRY RUN - ... Re-run with --yes.` và vẫn kiểm tra y như chạy thật (vd `notify rm` báo "will be refused" nếu đang được dùng).
+- Lệnh điều khiển engine (`engine reload|pause|resume`, `state prune|reset --yes`) ghi một dòng vào bảng `control`; engine xử lý ở tick kế; không có engine thì yêu cầu chờ; `--wait` chờ xác nhận tới `control_timeout` (30 s).
+- Lệnh sửa config chạy đúng hàm `service.*` mà web dùng: lint trước khi ghi; lỗi lint = KHÔNG ghi gì (thêm `-v` xem từng lỗi); sau khi ghi báo engine nạp lại. Project không load được thì `config set/unset`, `rule enable/disable/set`, `notify set` vẫn chạy để sửa lỗi (chỉ từ chối thay đổi làm xấu thêm).
+- Bí mật: bot token chỉ nhập qua stdin (`notify add bot ... --token-stdin`; không có thì hỏi trên TTY; `set bot` không có `--token-stdin` giữ token cũ); hiển thị luôn che `123456...UVWX`; `config diff` che mọi giá trị giống bí mật (`*token*`, `*password*`, `*secret*`, `*key*`, `user:pass@` trong URL, kể cả block scalar và `key=value`); bí mật đổi giá trị hiện `<hidden (changed)>`; `config diff` so với backup gần nhất CỦA ĐÚNG FILE đó và với config engine đang chạy.
+
+### 0.5 Quy tắc parse giá trị: `KEY=VALUE`, `--str`, `KEY:=RAW` (`cli_write._parse_pairs`)
+- `rule set`, `config set`: mỗi đối số `KEY=VALUE`. VALUE được `yaml.safe_load` (YAML **1.1**: `yes/no/on/off` -> bool, `10:30` -> 630, `0123` -> 83) nên số, list, map đều dùng được: `for=5m`, `groups='CEPH.*'`, `notify.default=escalate`, `'levels={75: warning, 95: critical}'`, `depends_on='[]'`, `msg.send_msg=true`.
+- `KEY:=RAW` (dấu `:` ngay trước `=`) và cờ `--str` (mọi VALUE là chuỗi) = KHÔNG parse, giữ chuỗi.
+- VALUE không phải YAML hợp lệ (`unit=%`, `message={{ rule }}`, `contacts=@alice`) được giữ nguyên là chuỗi kèm dòng `note:` (không báo lỗi).
+- **Chuỗi trông như số** (`10:30` sexagesimal, số có số 0 đứng đầu, `0x1f`, `1_000`, `2026-12-07`, `+84901`, `1.10`) cũng được giữ là CHUỖI kèm `note:` ("kept as a string (YAML would read it as ...)"); muốn ép chuỗi cho chắc thì dùng `KEY:=RAW` hoặc `--str`. Số thường (`5`, `0.5`) vẫn là số. File rule/notify đọc lại theo YAML **1.2** (`on`, `no`, `NO` là chuỗi) nên `rule set/edit/copy/import` không làm hỏng khoá `on:`/`no:` không liên quan.
+- Sau khi ghi, lệnh in lại kết quả parse: `for=3m (str)`, `flapping.max_reopens=5 (int)`.
+- Khoá lồng dùng dấu chấm; ngưỡng thập phân: `levels.95.5=warning` hoặc `'levels."95.5"=warning'`, `\.` giữ dấu chấm; `--unset levels.70`; ghi `a.b=...` khi `a` là giá trị đơn -> exit 3. `config unset` khoá không tồn tại -> exit 2 và không ghi file.
+- `set/edit/copy` làm việc trên đúng các khoá đang có trong YAML của rule (không ghim default như `when`, `hysteresis`, `groups` vào file) nên diff chỉ có chỗ bạn đổi. Đổi `id` bằng `rule set ID id=NEW`; rule đang được rule khác `depends_on` thì không đổi tên/xoá được.
+
+### 0.6 Các lệnh đáng chú ý
+- **`rule send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]`**: render alert mẫu thật của rule (host mẫu `test-host-01`, giá trị nằm trong band; toán tử `>`/`<` dùng giá trị vượt ngưỡng một chút) qua `Notifier.render` rồi gửi THẬT bằng `send_test` (tiền tố `[TEST]`), **bỏ qua `msg.send_msg: false`**. Mặc định band nặng nhất; `--to` mặc định là route của rule; `--kind resolved` gắn Duration mẫu 3h25m (rule `states` chỉ có state xấu dùng giá trị nằm ngoài mọi khoảng); `--preview` chỉ in tin. Exit 2 nếu BẤT KỲ receiver gửi lỗi hoặc `--to` không tồn tại; exit 3 nếu band/kind sai. Tương đương web `POST /api/rules/<id>/send-test`. Chưa có Reminder/No-data (backlog).
+- **`rule edit ID`**: mở `$EDITOR`/`$VISUAL` (không có -> exit 3) với YAML ĐÚNG như trong file (không điền default); sau khi lưu: lint -> ghi. Kiểm xung đột: nếu rule đổi trên đĩa trong lúc đang sửa thì exit 2 và không ghi, trừ khi `--force`.
+- **`rule add -f FILE|-`**: một rule, một list hoặc khoá `rules:`; exit 3 nếu mọi rule bị lint từ chối, exit 2 nếu có id trùng. **`rule import`**: id đã có bị bỏ qua trừ `--overwrite`; mỗi mục `errors` có `code` `invalid|conflict`; có lỗi lint -> exit 3; chỉ xung đột -> exit 2. `rule export` ra `rules:` mà import đọc lại được; file đích đã có cần `--force`.
+- **`rule copy`** tạo bản sao TẮT (trừ `--enable`) để không báo trùng.
+- **`rule simulate`**: `--values` = số cách nhau dấu phẩy/khoảng trắng, `NxK` lặp K lần, `-` series vắng, `DOWN` datasource down; `--hold inhibited|parent_pending|3-5:parent_pending`; chạy `statemachine.step()` thật, không cần Prometheus, không gửi.
+- **`rule test`**: query LIVE một lần trên leader, không đổi state, không gửi; mặc định chỉ liệt kê series không OK (`--limit` 30), `--all` thêm OK; exit 2 nếu group không truy cập được.
+- **`endpoint group rm NAME`** (và `group set --rename`): nếu còn rule trỏ tới group qua `groups:` (regex hẹp hơn catch-all `.*`/`.+`; rule vẫn khớp group khác hoặc khớp tên mới thì không tính) thì dry-run liệt kê rule, lệnh thật bị từ chối (exit 2, kèm danh sách) trừ khi `--force`. Xoá group đóng alert của nó IM LẶNG. `endpoint rm` không xoá được endpoint cuối của group.
+- **`endpoint maintenance GROUP EP --until WHEN`**: `WHEN` = `2h` | ISO | epoch | `forever` (ghi `maintenance_until` vào main.yml, tối đa 2099-12-31); `clear` kết thúc. Sai tên -> exit 2; `--until` sai -> exit 3.
+- **`silence add`**: đúng một trong `--for DUR` / `--until WHEN`; thiếu/thừa, `--match` sai dạng, regex hỏng -> exit 3; `rm`/`expire` id lạ -> exit 2; in số series đang khớp (preview).
+- **`state reset`** quên cả baseline (lần sau là "lần đầu": series đang xấu được ghi im lặng nếu `silence_existing`); **`state prune`** chỉ đóng entry `nodata` cũ hơn `--older`, im lặng.
+- **`user`**: password policy giống web (12+, hoa/thường/số, không phải `admin`/tên); `unlock` chỉ xoá bộ đếm trong tiến trình CLI (web giữ bộ đếm riêng trong RAM, tự hết ≤60 s hoặc restart web); không xoá/khoá được admin cuối.
+- **`alert show ID`**: ID sai định dạng -> exit 3, không tồn tại -> exit 2. **`target show HOST`**: không có -> exit 2.
+- **`config check`**: kiểm projects.yml, main.yml, rule (lint), notify (mọi `notify` của rule phân giải được), DB, đĩa; không `--no-network` thì thêm getMe từng bot và từng endpoint Prometheus. Exit 0/1/2 theo FAIL/WARN. Không gửi tin.
+- **`engine run`** chạy foreground (SIGTERM/SIGINT dừng êm; `engine.lock` -> exit 75 nếu đã có engine cùng project); **không chạy song song với supervisor cùng project**. `supervisor`: 1 engine con/ project enabled, hot reload projects.yml, restart backoff 5->60 s (reset sau 120 s ổn định), kill khi heartbeat DB quá cũ (> max(120 s, 5×interval) sau ân hạn 90 s), SIGTERM->SIGKILL sau 15 s; log `supervisor.log`, heartbeat `db/supervisor.json`.
+
+### 0.7 Khác biệt thiết kế gốc <-> code (đã kiểm)
+`db migrate --from json|mongo` không tồn tại (SQLite-only từ đầu); env là `ALM_PROJECT`/`ALM_CONFIG` (còn đọc `TGALERT_PROJECT`); `rule simulate --series/--labels/--send` công bố trong thiết kế nhưng `--send` ẩn và chưa có `--series/--labels`; `alm user add` không có `--password`; có thêm `sim`, `top`, `rule add|edit|set|rm|enable|disable|copy|import|export|send-test`, `notify add|set|rm|check`, `endpoint add|set|rm|group ...|history|stats`, `config get|set|unset|console`, `silence set|expire|preview`, `project delete`, `db prune-history`, `engine run`, `supervisor`, `web`.
+
+---
+# Thiết kế gốc (2026-12-05) — giữ làm tham chiếu ý đồ và đầu ra mẫu
 
 Mindset lấy từ dailybackup (`new/dailybackup_ver1/cli.py` + `tool.py`):
-- Một lệnh, nhiều lệnh con (argparse). `-c` config, `-p` project (env `TGALERT_CONFIG`, `TGALERT_PROJECT`).
+- Một lệnh, nhiều lệnh con (argparse). `-c` config, `-p` project (env `TGALERT_CONFIG`, `TGALERT_PROJECT` trong thiết kế gốc; code dùng `ALM_CONFIG`, `ALM_PROJECT`).
 - **Lệnh đọc** mở SQLite `mode=ro`, không bao giờ ghi, chạy được khi engine đang chạy.
 - **Lệnh thay đổi** không đụng trực tiếp state: ghi một yêu cầu vào bảng `control`, engine áp dụng ở loop kế tiếp (≤ interval). `--wait` chờ engine xác nhận.
 - Thao tác nguy hiểm mặc định **dry-run**, cần `--yes` mới làm (như `dbk snaps cleanup --yes`).
