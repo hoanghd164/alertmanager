@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var S = {}, DIRTY = {}, CONSOLE = {};
+  var S = {}, DIRTY = {}, CONSOLE = {}, NT = { groups: {}, receivers: {} };
   var $ = function (id) { return document.getElementById(id); };
   var get = function (p) { return p.split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, S); };
   /* [path, label, description, type] ; type: num | sw | text | list | [options] */
@@ -12,7 +12,7 @@
     ['sender', T('Sender (Telegram)'), [['msg.send_msg', T('Send messages'), T('Master switch. Off = decide and log, never send.'), 'sw'], ['msg.show_group', T('Show Datasource_group'), T('Off = no Datasource_group line in alert messages.'), 'sw'], ['msg.form_msg', T('Message format'), T('markdown = code block, html = table, text = plain.'), ['markdown', 'html', 'text']],
       ['msg.telegram_workers', T('Sender threads'), T('Parallel Telegram senders.'), 'num'], ['msg.queue_max_size', T('Queue size'), T('Messages kept while sending.'), 'num'], ['msg.queue_max_age_seconds', T('Drop after (s)'), T('A queued message older than this is dropped (Telegram outage).'), 'num'],
       ['msg.per_chat_rate', T('Per-chat rate (msg/min)'), T('Pacing per chat to stay under Telegram limits.'), 'num'], ['telegram_proxies.enable', T('Use proxy'), T('HTTP proxy towards api.telegram.org.'), 'sw'], ['telegram_proxies.ipaddr', T('Proxy address'), T('host or IP'), 'text'],
-      ['telegram_proxies.port', T('Proxy port'), '', 'num'], ['datasource_notify', T('Datasource notices go to'), T('Receiver or group that hears about leader switches.'), 'text']]],
+      ['telegram_proxies.port', T('Proxy port'), '', 'num'], ['datasource_notify', T('Datasource notices go to'), T('Receiver or group that hears about leader switches.'), 'notify']]],
     ['policy', T('Datasource policy (leader election)'), [['datasource_policy.probe_interval', T('Probe interval'), T('Light probe of every endpoint (ready + latency + canary).'), 'text'], ['datasource_policy.promote_after', T('Promote after (probes)'), T('A candidate must pass this many probes in a row.'), 'num'],
       ['datasource_policy.promote_min_seconds', T('Promote minimum time (s)'), T('and stay good at least this long.'), 'num'], ['datasource_policy.unhealthy_after', T('Unhealthy after (probes)'), T('Leader failing this many probes → switch.'), 'num'],
       ['datasource_policy.nodata_after', T('No-data after (probes)'), T('Canary empty this many probes → switch.'), 'num'], ['datasource_policy.latency_ratio', T('Latency ratio'), T('Switch only if the leader is this many times slower…'), 'num'],
@@ -20,7 +20,7 @@
       ['datasource_policy.min_active_seconds', T('Keep leader at least (s)'), T('No switch back and forth faster than this.'), 'num'], ['datasource_policy.failover_grace_loops', T('Grace loops after a switch'), T('No "No data" counting right after a switch.'), 'num'],
       ['datasource_policy.timeout_seconds', T('Query timeout (s)'), T('Per HTTP query.'), 'num'], ['datasource_policy.max_workers', T('Fetch threads'), T('Parallel Prometheus queries.'), 'num'], ['datasource_policy.max_series', T('Max series per query'), T('Larger answers are truncated.'), 'num']]],
     ['logging', T('Logging'), [['logging.level', T('Level'), '', ['debug', 'info', 'warning', 'error']], ['logging.rotate', T('Rotation'), '', ['size', 'daily', 'none']], ['logging.max_mb', T('Max size (MB)'), '', 'num'], ['logging.backups', T('Files kept'), '', 'num']]],
-    ['health', T('Health check message'), [['healthcheck.enable', T('Send heartbeat'), T('A "still running" message with counts.'), 'sw'], ['healthcheck.schedules', T('Times'), T('Daily times, comma separated.'), 'list'], ['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'text']]]
+    ['health', T('Health check message'), [['healthcheck.enable', T('Send heartbeat'), T('A "still running" message with counts.'), 'sw'], ['healthcheck.schedules', T('Times'), T('Daily times, comma separated.'), 'list'], ['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'notify']]]
   ];
   var CONSOLE_ROWS = [['title', T('Title'), '', 'text'], ['language', T('Default language'), '', ['en', 'vi']], ['theme', T('Default theme'), '', ['auto', 'light', 'dark']]];
 
@@ -28,6 +28,13 @@
   function ctl(p, t) {
     var v = valOf(p, t);
     if (t === 'sw') return '<div class="row" style="justify-content:flex-end"><button class="switch ' + (v ? 'on' : '') + '" data-k="' + esc(p) + '" data-t="sw" aria-label="' + esc(p) + '"></button></div>';
+    if (t === 'notify') {                                   // a receiver or group picked from the real list: a typed name could be wrong
+      var gs = Object.keys(NT.groups), rs = Object.keys(NT.receivers), cur = v == null ? '' : String(v);
+      var opt = function (n) { return '<option value="' + esc(n) + '"' + (n === cur ? ' selected' : '') + '>' + esc(n) + '</option>'; };
+      return '<select data-k="' + esc(p) + '" data-t="sel"' + (isAdmin() ? '' : ' disabled') + '><option value=""' + (cur === '' ? ' selected' : '') + '>' + esc(T('— nobody (only logged) —')) + '</option>' +
+        (gs.length ? '<optgroup label="' + esc(T('Groups')) + '">' + gs.map(opt).join('') + '</optgroup>' : '') + (rs.length ? '<optgroup label="' + esc(T('Receivers')) + '">' + rs.map(opt).join('') + '</optgroup>' : '') +
+        (cur !== '' && gs.indexOf(cur) < 0 && rs.indexOf(cur) < 0 ? '<option value="' + esc(cur) + '" selected>' + esc(cur) + ' ⚠ ' + esc(T('not found in Notify')) + '</option>' : '') + '</select>';
+    }
     if (Array.isArray(t)) return '<select data-k="' + esc(p) + '" data-t="sel"' + (isAdmin() ? '' : ' disabled') + '>' + t.map(function (o) { return '<option' + (String(o) === String(v) ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>';
     return '<input data-k="' + esc(p) + '" data-t="' + esc(t) + '" class="' + (t === 'num' ? 'mono' : '') + '" value="' + esc(v == null ? '' : v) + '"' + (isAdmin() ? '' : ' disabled') + '>';
   }
@@ -105,7 +112,9 @@
   function parseDur(s) { var m = /^\s*(\d+)\s*([smhdw]?)\s*$/.exec(s); return m ? Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]]) : null; }
 
   function paint() {
-    return Promise.all([API.get('/api/settings'), API.get('/api/projects'), API.get('/api/users'), API.get('/api/db'), API.get('/api/state/orphans'), API.get('/api/rules')]).then(function (r) {
+    return Promise.all([API.get('/api/settings'), API.get('/api/projects'), API.get('/api/users'), API.get('/api/db'), API.get('/api/state/orphans'), API.get('/api/rules'),
+      API.get('/api/notify', null, { quiet: true }).then(function (n) { return n; }, function () { return null; })]).then(function (r) {
+      NT = { groups: (r[6] && r[6].groups) || {}, receivers: (r[6] && r[6].receivers) || {} };            // a failed read leaves the list empty, the select still works
       S = r[0].default; CONSOLE = r[0].console || {}; DIRTY = {}; setDirty();
       var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
       $('secs').innerHTML = all; hydrate($('secs'));

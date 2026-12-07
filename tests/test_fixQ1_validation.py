@@ -293,6 +293,14 @@ class WebCheckYamlWithRules(WebCheckYaml):
         v = Client(self.app, "viewer", VIEWER_PW)
         self.assertEqual(v.post("/api/alerts/disk~nope~G1/reset", json={}).status_code, 403)
 
+    def test_static_settings_datasource_notify_is_a_select(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8").read()
+        self.assertIn("T('Datasource notices go to'), T('Receiver or group that hears about leader switches.'), 'notify']", js)      # not a free-text field
+        self.assertIn("['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'notify']", js)                              # the heartbeat target too
+        self.assertNotIn("T('Receiver or group.'), 'text']", js)
+        for needle in ("t === 'notify'", "/api/notify", "optgroup"):
+            self.assertIn(needle, js)
+
     def test_static_alert_drawer_has_reset(self):
         d = os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets")
         c, p = open(os.path.join(d, "common.js"), encoding="utf-8").read(), open(os.path.join(d, "p-alerts.js"), encoding="utf-8").read()

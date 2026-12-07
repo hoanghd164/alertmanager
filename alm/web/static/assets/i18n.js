@@ -606,6 +606,8 @@
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
 "waiting for the engine": "đang chờ engine",
+"— nobody (only logged) —": "— không ai (chỉ ghi log) —",
+"not found in Notify": "không có trong Notify",
 "Reset alert": "Xoá alert",
 "Reset this alert?": "Xoá alert này?",
 "Reset": "Xoá",
