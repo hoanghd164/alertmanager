@@ -65,7 +65,7 @@ svg.i { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-widt
 .iconbtn { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: var(--bg); border: 1px solid var(--line); color: var(--text); cursor: pointer; position: relative; flex: none; }
 .iconbtn:hover { border-color: var(--primary); color: var(--primary); }
 .iconbtn .dot { position: absolute; top: 9px; right: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--crit); border: 2px solid var(--card); }
-.content { padding: 24px 28px 40px; display: flex; flex-direction: column; gap: 20px; }
+.content { padding: 24px 28px 220px; display: flex; flex-direction: column; gap: 20px; }
 .page-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
 /* ------------------------------------------------------------ cards, grid */
@@ -199,7 +199,7 @@ mark { background: #ffe58a; color: #000; border-radius: 3px; padding: 0 1px; }
   .brand { justify-content: center; padding: 0 0 22px; } .nav a { justify-content: center; padding: 12px; }
   .side-user { justify-content: center; } .search { width: min(260px, 30vw); }
   .g-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } .g-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .content { padding: 20px 20px 32px; } .top { padding: 0 20px; }
+  .content { padding: 20px 20px 200px; } .top { padding: 0 20px; }
 }
 @media (max-width: 760px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
@@ -208,7 +208,7 @@ mark { background: #ffe58a; color: #000; border-radius: 3px; padding: 0 1px; }
   .side .brand span, .side .nav a span, .side .nav .count, .side .side-card, .side .side-user .who, .side .side-user .out { display: revert; }
   .side .brand { justify-content: flex-start; padding: 0 8px 22px; } .side .nav a { justify-content: flex-start; padding: 11px 12px; } .side .side-user { justify-content: flex-start; }
   .iconbtn.hamb { display: grid; } .search { display: none; } .top { padding: 0 14px; gap: 10px; height: 62px; } .top h1 { font-size: 17px; } .top .sub { display: none; }
-  .content { padding: 14px 14px 28px; gap: 14px; } .card { padding: 16px; }
+  .content { padding: 14px 14px 200px; gap: 14px; } .card { padding: 16px; }
   .g-stats, .g-2, .g-3 { grid-template-columns: minmax(0, 1fr); } .g-main > .aside { grid-template-columns: minmax(0, 1fr); }
   .stat { padding-bottom: 16px; } .stat svg.spark { height: 46%; }
   .tabs button { padding: 9px 14px; }

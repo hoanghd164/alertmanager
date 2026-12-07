@@ -88,3 +88,4 @@ Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có i
 - 2026-12-07: dòng Contacts trong tin chỉ in tên (bỏ '(@handle)'); giá trị contact chỉ để khai báo.
 - 2026-12-07: sidebar project card (select + 'engine up') chữ trắng đọc rõ trên nền navy (theme.css cuối file).
 - 2026-12-07: favicon SVG (assets/favicon.svg, link trong 13 file html, /favicon.ico redirect).
+- 2026-12-07: Test lab select tại đáy trang làm popup native Chrome/macOS hiện sai chỗ (đỉnh màn hình): thêm padding-bottom 220px cho .content (theme.css).
