@@ -696,6 +696,11 @@ def create_app(base=None, config_dir=None):
             raise ApiError("invalid", "text must be a string", 400)
         return service.rule_check_text(ctx, d["text"], with_rules=d.get("with_rules") is True)
 
+    @api("/api/rules/samples")
+    def r_rule_samples(ctx):
+        """Ready-to-edit manifests of both rule types."""
+        return service.rule_samples(ctx)
+
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):
         return service.rule(ctx, rule_id)
@@ -732,7 +737,8 @@ def create_app(base=None, config_dir=None):
         band = d.get("band")
         if band is not None and not isinstance(band, (str, int, float)) or isinstance(band, bool):
             raise ApiError("invalid", "band must be a string or number", 400)
-        out = service.rule_send_test(ctx, rule_id, target, band=band, preview=preview, kind=sfield(d, "kind") or "alert")
+        out = service.rule_send_test(ctx, rule_id, target, band=band, preview=preview, kind=sfield(d, "kind") or "alert",
+                                     live=not bfield(d, "sample"))      # real series by default; sample=true = made-up host (CLI/tests)
         if not preview and g.user:
             audit(g.user["name"], "rule-send-test rule=%s target=%s" % (rule_id, target))
         return out

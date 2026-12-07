@@ -117,3 +117,4 @@ Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có i
 - 2026-12-07: rule editor YAML tab has Copy YAML + Paste YAML (inline textarea -> /api/rules/check-yaml with_rules:true -> fills form; re-indents a pasted first line; one rule only). 842 tests OK.
 - 2026-12-07: Alert drawer "Send test" -> POST /api/alerts/<id>/send-test (service.alert_send_test reuses rule_send_test with real labels/value/grp; read-only DB). 844 tests OK.
 - 2026-12-07: {{ labels.x }} placeholders now work in rule title (notify.render header + _alert_item for the Alerts page; digest keeps the raw title). 845 tests OK.
+- 2026-12-07: Rule "Send test" is LIVE by default (service._live_fetch, source live|live-labels, sample:true = old made-up host); GET /api/rules/samples + "Sample YAML" button (both types, drop_labels []); New rule form default drop_labels now [] (global rule_defaults.drop_labels in config.py is UNCHANGED, see PLAN). 847 tests OK.

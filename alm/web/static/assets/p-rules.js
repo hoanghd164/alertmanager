@@ -38,7 +38,7 @@
   /* ---------------- editor ---------------- */
   function blank() {
     return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
-      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: ['job', 'instance'] };
+      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: [] };
   }
   function lk(o, key) {                                   // case-insensitive key lookup
     var r; Object.keys(o).forEach(function (k) { if (String(k).toLowerCase() === key && r === undefined) r = o[k]; }); return r;
@@ -237,14 +237,7 @@
         }).then(null, function () { sv.disabled = false; });
       };
     }
-    function copyYaml(t) {
-      var ok = function () { toast(T('YAML copied')); }, fb = function () {
-        var a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a); a.select();
-        var good = false; try { good = document.execCommand('copy'); } catch (e) { good = false; } a.remove();
-        if (good) ok(); else toast(T('Copy failed: select the YAML and copy it by hand'), 'err');
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, fb); else fb();
-    }
+    function copyYaml(t) { copyText(t); }
     /* a copy from the page often loses the indent of the first line ("- id:" at column 0, the rest at 4): re-indent it */
     function fixIndent(t) {
       var ls = t.replace(/\r/g, '').split('\n'), i = 0, r = 1e9, j;
@@ -341,6 +334,33 @@
     ckTimers.t = setTimeout(function () { checkNow(m, v); }, 400);
   }
 
+  function copyText(t) {
+    var ok = function () { toast(T('YAML copied')); }, fb = function () {
+      var a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a); a.select();
+      var good = false; try { good = document.execCommand('copy'); } catch (e) { good = false; } a.remove();
+      if (good) ok(); else toast(T('Copy failed: select the YAML and copy it by hand'), 'err');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, fb); else fb();
+  }
+  /* ready-to-edit manifests of both rule types, from the server so they always lint clean for this project */
+  function showSamples() {
+    API.get('/api/rules/samples').then(function (smp) {
+      var part = function (k, label) {
+        return '<div class="row" style="margin:14px 0 6px"><div class="sec-title grow" style="margin:0">' + esc(label) + '</div><button type="button" class="btn sm" data-cp="' + k + '">' + icon('copy') + ' ' + T('Copy YAML') + '</button></div>' + yamlBlock(smp[k]);
+      };
+      var mm = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(T('Sample rules (both types)')) + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+        '<div class="muted" style="font-size:13px">' + T('Copy a sample, then in New rule open the YAML tab and press Paste YAML (or use Import YAML). Edit id, query and levels/states to fit your metric.') + '</div>' +
+        part('levels', T('levels — numbers vs thresholds')) + part('states', T('states — codes / status values')) +
+        '<div class="row" style="margin-top:16px;justify-content:flex-end"><button class="btn" data-x>' + T('Close') + '</button></div>', true);
+      mm.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
+      mm.querySelectorAll('[data-cp]').forEach(function (b) { b.onclick = function () { copyText(smp[b.dataset.cp]); }; });
+    }, function () { /* toasted */ });
+  }
+  function srcNote(m, src) {
+    var o = m.querySelector('#stsrc'); if (!o) return;
+    o.textContent = src === 'live' ? T('Real data: labels and value come from a series of the live query that is alerting now.') :
+      src === 'live-labels' ? T('Real labels from a live series, but no series is alerting now, so the value is a sample of the chosen level.') : '';
+  }
   function sendTest(id) {
     var tgt = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
     var pseq = 0;                                              // a late preview response must never overwrite a newer one
@@ -350,13 +370,14 @@
       var show = function (m, v) {
         var o = m.querySelector('#stp'); if (!o) return;
         var my = ++pseq;
-        API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, true), { quiet: true }).then(function (r) { if (my === pseq) o.textContent = r.text; }, function (e) { if (my === pseq) o.textContent = e.message || String(e); });
+        API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, true), { quiet: true }).then(function (r) { if (my === pseq) { o.textContent = r.text; srcNote(m, r.source); } }, function (e) { if (my === pseq) { o.textContent = e.message || String(e); srcNote(m, ''); } });
       };
       formModal({ title: T('Send a test alert') + ' · ' + id, okLabel: T('Send now'),
-        banner: T('Sends a sample alert of this rule (made-up host) to the chosen Telegram target right now. It is delivered even if “Send messages” is off, because an administrator asked for it. The text starts with [TEST].'),
+        banner: T('Sends the real message of this rule (labels and value of a live series) to the chosen Telegram target right now. It is delivered even if “Send messages” is off, because an administrator asked for it. The text starts with [TEST]. Nothing is stored.'),
         values: { target: dflt, band: pv.band, kind: 'alert' },
         fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }, { k: 'band', label: T('Level / state'), type: 'select', options: pv.bands.map(function (b) { return [b, b]; }), span: 2 }],
-        extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
+        extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre><div class="hint" id="stsrc"></div>'; },
+        bind: function (m) { srcNote(m, pv.source); },
         live: function (m, v) { var sig = v.band + '|' + v.kind; if (sig !== show.last) { show.last = sig; if (show.last !== undefined && (show.n = (show.n || 0) + 1) > 1) show(m, v); } },
         onSave: function (v) {
           return API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, false), { quiet: true }).then(function (r) {
@@ -373,7 +394,7 @@
     var admin = isAdmin(), c = document.getElementById('content');
     c.innerHTML = '<div class="page-actions"><div class="chips" id="chips"></div><span class="grow"></span>' +
       '<label class="search" style="width:240px;height:40px">' + icon('search') + '<input id="q" placeholder="' + esc(T('Search id, title, query')) + '"></label>' +
-      '<button class="btn" id="exp">' + icon('copy') + ' ' + T('Export') + '</button>' + (admin ? '<button class="btn" id="imp">' + icon('dl') + ' ' + T('Import YAML') + '</button><button class="btn primary" id="new">' + icon('rule') + ' ' + T('New rule') + '</button>' : '') + '</div>' +
+      '<button class="btn" id="exp">' + icon('copy') + ' ' + T('Export') + '</button>' + '<button class="btn" id="smp">' + icon('book') + ' ' + T('Sample YAML') + '</button>' + (admin ? '<button class="btn" id="imp">' + icon('dl') + ' ' + T('Import YAML') + '</button><button class="btn primary" id="new">' + icon('rule') + ' ' + T('New rule') + '</button>' : '') + '</div>' +
       '<div class="card"><div class="card-head"><h3>' + T('Rules') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span><span class="muted" style="font-size:12.5px">' + T('Click a row to edit') + '</span></div><div class="tablewrap" id="tbl">' + skeleton(6, 7) + '</div></div>';
     hydrate(c);
     API.get('/api/notify', null, { quiet: true }).then(function (n) { NOTIFY = n; }, function () { /* editor still works without the lists */ }).then(function () {
@@ -388,6 +409,7 @@
         var blob = new Blob(['rules:\n' + ys.join('')], { type: 'text/yaml' }), a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'rules-' + (ME().default_project || 'export') + '.yml'; document.body.appendChild(a); a.click(); a.remove(); toast(T('Exported {n} rules', { n: ys.length }));
       }, function () { /* toasted */ });
     };
+    document.getElementById('smp').onclick = showSamples;
     if (admin) {
       document.getElementById('new').onclick = function () { openEditor(null, 'new'); };
       document.getElementById('imp').onclick = function () {

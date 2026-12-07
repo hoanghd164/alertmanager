@@ -888,6 +888,64 @@ def rule_check_text(ctx, text, with_rules=False) -> Dict[str, Any]:
     return {"ok": ok, "count": len(out), "rules": out}
 
 
+def rule_samples(ctx) -> Dict[str, str]:
+    """Ready-to-edit manifests of both rule types (levels, states). They use this project's first notify group, so they lint clean."""
+    n = ctx.project().notify
+    to = next(iter(n.groups), None) or next(iter(n.receivers), None) or "team"
+    levels = (
+        "# type: levels - a number compared with thresholds (CPU %, disk %, days left ...)\n"
+        "- id: cpu-used                      # stable id; state follows it, not the title\n"
+        "  title: \"CPU used on {{ labels.hostname }}\"\n"
+        "  enable: true\n"
+        "  query: 100 - avg by (hostname) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) * 100   # one value per series; no `> 90` filter\n"
+        "  when: \">=\"                       # \">=\" \">\" \"<=\" \"<\"  (use <= or < when LOW is bad: days left, free space)\n"
+        "  levels:                            # threshold -> severity (info|warning|error|critical)\n"
+        "    \"85\": warning\n"
+        "    \"95\": critical\n"
+        "  unit: \"%\"                        # printed after the value (add a leading space for words: \" days\")\n"
+        "  hysteresis: 0                      # leave a band only below (threshold - h)\n"
+        "  for: 5m                            # must stay bad this long before the first message\n"
+        "  every: 30s\n"
+        "  repeat: 0                          # reminder period, 0 = off\n"
+        "  groups: \".*\"                     # regex over datasource group names\n"
+        "  on_absent:\n"
+        "    mode: nodata                     # nodata | resolve\n"
+        "    expire: 1d\n"
+        "  notify: @NOTIFY@\n"
+        "  contacts: []\n"
+        "  runbook: \"\"\n"
+        "  message: \"CPU {{ labels.hostname }} {{ value }}{{ unit }}\"\n"
+        "  resolved_message: \"\"\n"
+        "  drop_labels: []                    # empty on purpose: every label stays in the series identity\n"
+        "  rename_labels: {}\n").replace("@NOTIFY@", to)
+    states = (
+        "# type: states - a code or status mapped to a name and a severity (up/down, HTTP 4xx/5xx ...)\n"
+        "- id: node-up\n"
+        "  title: \"Node {{ labels.hostname }}\"\n"
+        "  enable: true\n"
+        "  query: up{job=\"node\"}\n"
+        "  states:                            # value -> name (ranges like 4xx / 5xx are allowed)\n"
+        "    1: up\n"
+        "    0: down\n"
+        "  bad:                               # which values alert, and how severe\n"
+        "    0: critical\n"
+        "  for: 2m\n"
+        "  every: 30s\n"
+        "  repeat: 0\n"
+        "  groups: \".*\"\n"
+        "  on_absent:\n"
+        "    mode: nodata\n"
+        "    expire: 1d\n"
+        "  notify: @NOTIFY@\n"
+        "  contacts: []\n"
+        "  runbook: \"\"\n"
+        "  message: \"{{ labels.hostname }} is {{ state }}\"\n"
+        "  resolved_message: \"\"\n"
+        "  drop_labels: []\n"
+        "  rename_labels: {}\n").replace("@NOTIFY@", to)
+    return {"levels": levels, "states": states}
+
+
 def rule_set_enabled(ctx, id, enabled) -> Dict[str, Any]:
     if not _raw_rule_exists(ctx, id):          # read from the YAML so a broken project can still be repaired
         raise _err("not_found", "rule '%s' not found" % id)
@@ -983,7 +1041,7 @@ def rule_simulate(ctx, rule_dict_or_id, values, interval=30, hold=None, route=Tr
             "rule": r.id, "interval": interval}
 
 
-def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert", labels=None, value=None, grp=None) -> Dict[str, Any]:
+def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert", labels=None, value=None, grp=None, live=False) -> Dict[str, Any]:
     """Render the real alert message of a rule (sample host, a value inside `band`) and send it to `target` now.
 
     An admin action: it is delivered even when send_msg is false (send_msg only gates alerts). The text starts with [TEST].
@@ -1004,6 +1062,25 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     if not bands:
         raise _err("invalid", "rule '%s' has no alerting band to test" % r.id)
     keys = [b[0] for b in bands]
+    source = "sample"
+    if live and labels is None and value is None:          # a real series of the live query (labels dropped like the engine does)
+        from .util import skey as mk_skey
+        chosen, res, _t = _live_fetch(ctx, project, r, None)
+        drop = set(r.drop_labels or []) | {"__name__"}
+        best, first = None, None
+        for lab0, v0 in res.series:
+            lab = {k: x for k, x in lab0.items() if k not in drop}
+            b0 = classify(r, lab, v0)
+            first = first or (lab, v0)
+            if b0 is not None and (best is None or b0.rank > best[2].rank):
+                best = (lab, v0, b0)
+        if first is None:
+            raise _err("invalid", "the query of rule '%s' returns no series right now, so there is no real message to render" % r.id)
+        grp = chosen
+        if best is not None:
+            labels, value, source = best[0], best[1], "live"
+        else:
+            labels, source = first[0], "live-labels"          # healthy series: real labels, sample value of the chosen band
     real = value is not None
     if real:                                               # a real series: its own value decides the band
         value = float(value)
@@ -1058,11 +1135,11 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     if kind == "resolved":
         ev.vars["duration_s"] = 3 * 3600 + 25 * 60                   # a sample duration: the simulated loops last only minutes
     ev.grp = grp or next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
-    ev.labels = dict(labels) if real else {"hostname": "test-host-01"}
+    ev.labels = dict(labels) if labels is not None else {"hostname": "test-host-01"}
     n = Notifier(project.notify, project.settings, ctx.clock)
     text = n.render(ev, r)
     out = {"rule": r.id, "kind": kind, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
-           "bands": keys, "sent": False, "results": []}
+           "bands": keys, "sent": False, "results": [], "source": source if labels is None or source != "sample" else "live"}
     if not preview:
         out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]
         out["sent"] = any(x["ok"] for x in out["results"])
@@ -1090,10 +1167,9 @@ def _throwaway_manager(ctx, groups: Dict[str, Any], project):
     return DatasourceManager(groups, can, pol, MemoryStore(), ctx.clock, session_factory=ctx.session_factory)
 
 
-def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
-    """One live query on the group's leader. No state change, nothing sent, nothing stored."""
-    project = ctx.project()
-    r = _rule_or_404(ctx, id)
+def _live_fetch(ctx, project, r, group=None):
+    """One live query of rule `r` on the first usable group's leader -> (group, result, took_ms). Raises ServiceError."""
+    id = r.id
     cands = [g for g in project.datasources if re.fullmatch(r.groups or ".*", g)]
     if group:
         if group not in project.datasources:
@@ -1121,6 +1197,14 @@ def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
         mgr.close()
     if res.ok is not True:
         raise _err("unavailable" if res.ok is False else "invalid", "query failed on %s: %s" % (res.endpoint, scrub(res.err or "no answer")))
+    return chosen, res, took
+
+
+def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
+    """One live query on the group's leader. No state change, nothing sent, nothing stored."""
+    project = ctx.project()
+    r = _rule_or_404(ctx, id)
+    chosen, res, took = _live_fetch(ctx, project, r, group)
     drop = set(r.drop_labels or []) | {"__name__"}
     db = ctx.try_db_ro()
     ent = {}

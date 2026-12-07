@@ -415,6 +415,22 @@ class AlertSendTest(Env):
         self.assertEqual(code_of(s.alert_send_test, c, a["id"], "nobody"), "not_found")
 
 
+class RuleSamples(Env):
+    def test_samples_lint_clean_and_drop_labels_empty(self):
+        import yaml
+        c = self.ctx()
+        smp = s.rule_samples(c)
+        self.assertEqual(set(smp), {"levels", "states"})
+        for kind, txt in smp.items():
+            rules = yaml.safe_load(txt)
+            self.assertEqual(rules[0]["drop_labels"], [], kind)
+            r = s.rule_check_text(c, txt)
+            self.assertTrue(r["ok"], (kind, r))
+            self.assertEqual(r["rules"][0]["errors"], [], kind)
+        self.assertIn("levels", yaml.safe_load(smp["levels"])[0])
+        self.assertIn("states", yaml.safe_load(smp["states"])[0])
+
+
 class RuleWrites(Env):
     def rd(self, **kw):
         d = {"id": "mem", "title": "Memory", "query": "mem_free", "when": "<", "levels": {20: "warning", 10: "critical"}, "unit": "%"}
@@ -654,6 +670,33 @@ class LiveCalls(Env):
         self.assertEqual(len(s.rule_test(c, "disk", group="G1", limit=1)["rows"]), 1)
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM endpoint_events")[0], 0)
+
+    def test_rule_send_test_live_uses_real_series(self):
+        from alm.channels.base import SendResult
+        self.prom.set_result("disk_used", vec(({"host": "a", "job": "j"}, 95), ({"host": "b"}, 75), ({"host": "c"}, 10)))
+        c = self.ctx()
+        pv = s.rule_send_test(c, "disk", "", preview=True, live=True)
+        self.assertEqual(pv["source"], "live")
+        self.assertEqual(pv["severity"], "critical")                      # the worst series (a = 95), not a made-up one
+        self.assertIn("95", pv["text"])
+        self.assertNotIn("test-host-01", pv["text"])
+        sent = []
+
+        def fake(inst, cfg, text, timeout=(5, 10)):
+            sent.append(text)
+            return SendResult(True, "ok")
+        with mock.patch("alm.channels.telegram.TelegramChannel.send", fake):
+            r = s.rule_send_test(c, "disk", next(iter(c.project().notify.receivers)), live=True)
+        self.assertTrue(r["sent"] and sent[0].startswith("[TEST] "))
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
+        # healthy series only: real labels, sample value of the chosen band
+        self.prom.set_result("disk_used", vec(({"host": "z"}, 10)))
+        pv = s.rule_send_test(c, "disk", "", preview=True, live=True)
+        self.assertEqual(pv["source"], "live-labels")
+        self.assertNotIn("test-host-01", pv["text"])
+        # no series at all: an error, never a made-up message
+        self.prom.set_result("disk_used", vec())
+        self.assertEqual(code_of(s.rule_send_test, c, "disk", "", None, True, "alert", None, None, None, True), "invalid")
 
     def test_rule_test_uses_existing_state(self):
         self.prom.set_result("disk_used", vec(({"host": "a"}, 95)))

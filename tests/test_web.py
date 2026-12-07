@@ -423,22 +423,22 @@ class Routes(Base):
             from alm.channels.base import SendResult
             return SendResult(True, "ok")
         rid = "disk"
-        pv = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True}))
+        pv = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "sample": True}))
         self.assertTrue(pv["bands"] and pv["text"] and not pv["sent"])
         self.assertEqual(sent, [])
         target = pv["default_target"] or "team"
         with mock.patch("alm.channels.telegram.TelegramChannel.send", fake):
-            r = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": pv["bands"][0]}))
+            r = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": pv["bands"][0], "sample": True}))
         self.assertTrue(r["sent"])
         self.assertTrue(sent and sent[0].startswith("[TEST] "))
         self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": "nobody"}).status_code, 404)
-        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": "zzz"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": "zzz", "sample": True}).status_code, 400)
         self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={}).status_code, 400)
-        self.assertEqual(self.viewer().post("/api/rules/%s/send-test" % rid, json={"preview": True}).status_code, 403)
-        rs = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "kind": "resolved"}))
+        self.assertEqual(self.viewer().post("/api/rules/%s/send-test" % rid, json={"preview": True, "sample": True}).status_code, 403)
+        rs = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "sample": True, "kind": "resolved"}))
         self.assertIn("Duration:", rs["text"])
-        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "kind": "x"}).status_code, 400)
-        st = self.ok(self.admin.post("/api/rules/node-down/send-test", json={"preview": True}))      # a states rule works too
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "sample": True, "kind": "x"}).status_code, 400)
+        st = self.ok(self.admin.post("/api/rules/node-down/send-test", json={"preview": True, "sample": True}))      # a states rule works too
         self.assertTrue(st["text"] and st["bands"])
 
     def test_notify_crud_and_masking(self):

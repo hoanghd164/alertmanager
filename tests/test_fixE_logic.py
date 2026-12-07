@@ -268,7 +268,7 @@ class WebValidation(WebBase):
 
     def test_send_test_and_notify_test_are_audited(self):
         self.admin.post("/api/notify/test", json={"name": "ops"})
-        self.admin.post("/api/rules/disk/send-test", json={"target": "ops", "preview": False})
+        self.admin.post("/api/rules/disk/send-test", json={"target": "ops", "preview": False, "sample": True})
         txt = " ".join(str(e) for e in self.admin.get("/api/events?kind=audit&limit=50").get_json())
         self.assertIn("notify-test name=ops", txt)
         self.assertIn("rule-send-test rule=disk target=ops", txt)
