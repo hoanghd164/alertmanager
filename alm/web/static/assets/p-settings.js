@@ -20,6 +20,7 @@
       ['datasource_policy.min_active_seconds', T('Keep leader at least (s)'), T('No switch back and forth faster than this.'), 'num'], ['datasource_policy.failover_grace_loops', T('Grace loops after a switch'), T('No "No data" counting right after a switch.'), 'num'],
       ['datasource_policy.timeout_seconds', T('Query timeout (s)'), T('Per HTTP query.'), 'num'], ['datasource_policy.max_workers', T('Fetch threads'), T('Parallel Prometheus queries.'), 'num'], ['datasource_policy.max_series', T('Max series per query'), T('Larger answers are truncated.'), 'num']]],
     ['logging', T('Logging'), [['logging.level', T('Level'), '', ['debug', 'info', 'warning', 'error']], ['logging.rotate', T('Rotation'), '', ['size', 'daily', 'none']], ['logging.max_mb', T('Max size (MB)'), '', 'num'], ['logging.backups', T('Files kept'), '', 'num']]],
+    ['ruledef', T('Rule defaults'), [['rule_defaults.notify', T('Default notify'), T('Receiver or group a rule uses when it names none.'), 'notify'], ['rule_defaults.for', T('Default for'), T('Pending time before firing, e.g. 2m.'), 'text'], ['rule_defaults.every', T('Default every'), T('Evaluation period, e.g. 30s.'), 'text']]],
     ['health', T('Health check message'), [['healthcheck.enable', T('Send heartbeat'), T('A "still running" message with counts.'), 'sw'], ['healthcheck.schedules', T('Times'), T('Daily times, comma separated.'), 'list'], ['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'notify']]]
   ];
   var CONSOLE_ROWS = [['title', T('Title'), '', 'text'], ['language', T('Default language'), '', ['en', 'vi']], ['theme', T('Default theme'), '', ['auto', 'light', 'dark']]];
@@ -28,6 +29,9 @@
   function ctl(p, t) {
     var v = valOf(p, t);
     if (t === 'sw') return '<div class="row" style="justify-content:flex-end"><button class="switch ' + (v ? 'on' : '') + '" data-k="' + esc(p) + '" data-t="sw" aria-label="' + esc(p) + '"></button></div>';
+    if (t === 'notify' && v !== null && typeof v === 'object') {       // a per-severity map ({default:, critical:}): shown, edited in main.yml
+      return '<span class="mono muted" style="font-size:12.5px">' + esc(Object.keys(v).map(function (k) { return k + ': ' + v[k]; }).join(' · ')) + '</span><div class="muted" style="font-size:12px">' + esc(T('A per-severity map: edit it in main.yml.')) + '</div>';
+    }
     if (t === 'notify') {                                   // a receiver or group picked from the real list: a typed name could be wrong
       var gs = Object.keys(NT.groups), rs = Object.keys(NT.receivers), cur = v == null ? '' : String(v);
       var opt = function (n) { return '<option value="' + esc(n) + '"' + (n === cur ? ' selected' : '') + '>' + esc(n) + '</option>'; };
@@ -50,6 +54,9 @@
     "msg.queue_max_age_seconds": T("A queued message older than this is dropped instead of sent. After a long Telegram outage you do not want to receive hour-old alerts as if they were new."),
     "msg.per_chat_rate": T("Maximum messages per minute to one chat. Telegram limits groups to about 20 per minute; messages above the rate wait in the queue and are paced out instead of being rejected."),
     "telegram_proxies.enable": T("Send Telegram traffic through an HTTP proxy. alm ignores the HTTP_PROXY / HTTPS_PROXY environment variables on purpose, so this setting (with address and port below) is the only way to use a proxy. It applies to api.telegram.org only."),
+    "rule_defaults.notify": T("The receiver or group a rule falls back to when it does not set its own notify. Changing it here changes every rule that relies on the default; the Notify page lists, under “used by”, which rules and settings still reference a name before you delete it. A rule left with no notify at all is a lint error and the change is refused."),
+    "rule_defaults.for": T("Pending time used by every rule that does not set its own `for` (a bad value must last this long before the first message)."),
+    "rule_defaults.every": T("Evaluation period used by every rule that does not set its own `every`. It is raised to the loop interval if lower."),
     "datasource_notify": T("Receiver or group that gets \"Datasource switched / down\" messages (leader changes). Empty = nobody is told; the event is only logged."),
     "datasource_policy.probe_interval": T("How often every Prometheus endpoint is probed: a readiness check, its latency and a small canary query. Accepts durations such as 15s or 1m. All the counters below (\u2026after probes) count these probes."),
     "datasource_policy.promote_after": T("A better-ranked endpoint takes over as leader only after passing this many probes in a row, and (next option) after being healthy long enough. This stops the leader from switching back and forth."),

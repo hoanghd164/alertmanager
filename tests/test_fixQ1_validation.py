@@ -303,6 +303,17 @@ class WebCheckYamlWithRules(WebCheckYaml):
         notify = self.admin.get("/api/notify").get_json()
         self.assertIn("used_by", notify)                                      # the API already lists who references each name
 
+    def test_static_settings_has_rule_defaults_notify(self):
+        """`team` could not be removed from the web because rule_defaults.notify had no Settings field."""
+        d = os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets")
+        js = open(os.path.join(d, "p-settings.js"), encoding="utf-8").read()
+        self.assertIn("['rule_defaults.notify', T('Default notify')", js)
+        self.assertIn("'notify']", js)
+        css = open(os.path.join(d, "theme.css"), encoding="utf-8").read()
+        self.assertIn("button.pill", css)                                    # the flat clickable pill of the Notify "use(s)" button
+        r = self.admin.put("/api/settings", json={"rule_defaults": {"notify": "nope-not-a-group"}})
+        self.assertGreaterEqual(r.status_code, 400)                          # a name that does not exist is refused, never saved
+
     def test_static_settings_datasource_notify_is_a_select(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8").read()
         self.assertIn("T('Datasource notices go to'), T('Receiver or group that hears about leader switches.'), 'notify']", js)      # not a free-text field
