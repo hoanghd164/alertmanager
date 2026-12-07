@@ -37,8 +37,7 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 | `runbook` | | `''` | link/hướng dẫn, in vào tin (trừ Resolved) |
 | `message` | | tên state hoặc `value unit` | mẫu nội dung, §11 |
 | `resolved_message` | | `Back to normal` | mẫu nội dung cho Resolved |
-| `hide_labels` | | xem [04](04-cau-hinh.md) | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn) |
-| `drop_labels` | | xem [04](04-cau-hinh.md) | nâng cao: label bỏ khỏi định danh series VÀ tin nhắn, gộp các series chỉ khác nhau ở label đó; đổi danh sách này làm alert đang mở bắt đầu lại |
+| `hide_labels` | | `[]` | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn). `drop_labels` cũ vẫn đọc được nhưng chỉ còn là bí danh của key này, kèm cảnh báo lint |
 | `rename_labels` | | `{}` | **chưa có tác dụng** (đọc vào, engine không dùng; xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)) |
 | `overrides` | | | ngưỡng khác theo label, §5 (chỉ levels) |
 | `band_change` | | `notify_band_change` | `up_only`/`improving`/`both` |
@@ -86,8 +85,9 @@ Quy tắc:
   và "biến mất" lẫn với "mất data". Lint cảnh báo khi query kết thúc bằng `> số`. Hãy để `levels` làm việc đó.
 - NaN/Inf bị bỏ ngay khi parse (không phải mẫu).
 - Ngưỡng trùng nhau trong `levels`: lỗi. `levels` rỗng: lỗi.
-- Mọi label không bị `drop_labels` loại sẽ nằm trong định danh series. Query nên **gom theo label định danh**
-  (`by (hostname)`), vì `instance` và `job` bị bỏ theo mặc định.
+- Mọi label (trừ `__name__` và nhãn replica `prometheus`, `prometheus_replica`, `__replica__`) nằm trong định danh series,
+  kể cả `job` và `instance`. Muốn gộp nhiều series thành một alert thì gom ngay trong query (`max by (hostname) (...)`);
+  muốn tin gọn thì dùng `hide_labels` (chỉ ẩn khỏi tin nhắn).
 
 ## 3. Rule `states` (giá trị rời rạc)
 
@@ -260,7 +260,7 @@ rules:
     bad: {0: critical}
     for: 1m
     notify: escalate
-    drop_labels: [job, instance, prometheus, prometheus_replica]
+    hide_labels: [job, instance]
     message: "{{ labels.hostname }} is {{ state }}"
   - id: w-node-disk
     title: Disk used
@@ -271,9 +271,7 @@ rules:
     match_on: [hostname]
 ```
 
-- Lint báo **lỗi** khi một label của `match_on` nằm trong `drop_labels` của con hoặc của cha (đang bật): label đó bị
-  bỏ trước khi so khớp nên cha không bao giờ khớp. Rule `enable: false` không bị hai kiểm tra lint này.
-- `match_on` là các label **có mặt ở cả hai rule** (sau `drop_labels`). Thiếu `match_on`: một series cha giữ
+- `match_on` là các label **có mặt ở cả hai rule** (label bị `hide_labels` ẩn vẫn dùng để so khớp được). Thiếu `match_on`: một series cha giữ
   **mọi** series con cùng group (lint cảnh báo).
 - Nếu series con thiếu một label của `match_on` thì không bị hold.
 - Hold chỉ trong cùng datasource group.
@@ -321,7 +319,7 @@ rules:
 | `{{ value }}` | giá trị mẫu (số nguyên in không có phần thập phân, còn lại tối đa 2 chữ số) |
 | `{{ unit }}` | `unit` của rule |
 | `{{ state }}` | tên state/band (rule `states`) |
-| `{{ labels.<tên> }}` | label của series (sau `drop_labels`); không có label = rỗng |
+| `{{ labels.<tên> }}` | label của series (kể cả label bị `hide_labels` ẩn); không có label = rỗng |
 | `{{ rule }}` | `id` rule |
 | `{{ group }}` | tên datasource group |
 
@@ -332,14 +330,15 @@ Placeholder lạ: ra chuỗi rỗng (lint cảnh báo). Lưu ý: lint còn chấ
 Không khai `message`: dùng tên state, hoặc `<value> <unit>`. Tin `nodata`, `flap_muted` dùng câu cố định.
 Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
 
-## 11. `drop_labels`, `rename_labels`, `max_series`
+## 11. `hide_labels`, `rename_labels`, `max_series`
 
-- `drop_labels`: label bị bỏ **trước** khi tính định danh series và trước khi render. Mặc định bỏ
-  `job`, `instance`, `prometheus`, `prometheus_replica`, `__replica__` để đổi replica/leader không đổi `skey`.
-  `__name__` luôn bị bỏ. Label khác nhau giữa các replica **phải** nằm trong `drop_labels`, nếu không đổi
-  leader làm series đổi định danh và alert mồ côi.
-- Nhiều series gộp thành một sau `drop_labels`: giữ mẫu "tệ nhất" (levels `>=`: giá trị lớn nhất; `<`: nhỏ nhất).
-  Với rule `states`, hiện giữ giá trị **lớn nhất**, có thể che state xấu ([14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)).
+- `hide_labels`: label **chỉ ẩn khỏi tin nhắn** (dòng `Hostname:` / `Labels:`), ví dụ `[job, instance]`. Không đổi định danh series
+  hay dữ liệu lưu trong DB nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong `message`/`title` vẫn dùng được cho label bị ẩn.
+- Khoá cũ `drop_labels` đã **bỏ**: vẫn đọc được (kể cả `rule_defaults.drop_labels`) nhưng chỉ còn là bí danh của `hide_labels`, kèm cảnh báo lint.
+  Nó không còn gộp series. Muốn gộp nhiều series thành một alert, gom trong query: `max by (hostname) (...)`.
+- Định danh series = mọi label **trừ** `__name__` và nhãn replica Prometheus HA (`prometheus`, `prometheus_replica`, `__replica__`),
+  để đổi leader giữa các replica không làm đổi `skey`. Nhiều series chỉ khác nhau ở các nhãn replica gộp thành một và giữ mẫu "tệ nhất"
+  (levels `>=`: giá trị lớn nhất; `<`: nhỏ nhất). Với rule `states`, hiện giữ giá trị **lớn nhất**, có thể che state xấu ([14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)).
 - `rename_labels`, `max_series` theo rule: đọc và kiểm tra cú pháp nhưng chưa có tác dụng.
 
 ## 12. `band_change`
@@ -359,13 +358,13 @@ Mặc định lấy từ `notify_band_change`. Timeline: [07 §3](07-co-che-canh
 Lỗi (chặn nạp config): thiếu `id`/`query`; `id` sai định dạng hoặc trùng; `levels` rỗng/trùng ngưỡng; thiếu `unit`
 ở rule levels; states không có state xấu; `notify` thiếu hoặc trỏ tên không tồn tại; `depends_on` sai/vòng;
 regex `groups`/`overrides.match` sai; `when: !=` hoặc `==` (đã bỏ, dùng `states`); `notify` dạng mapping không có
-`default` mà rule có severity chưa được khai; `match_on` nằm trong `drop_labels` (rule có `depends_on`);
+`default` mà rule có severity chưa được khai;
 `query` rỗng hoặc sai cấu trúc (ngoặc `()` `[]` `{}` / dấu nháy không đóng, danh sách nhãn sau `by`/`without`/`on`/
 `ignoring`/`group_left`/`group_right` thiếu `)` hoặc thiếu dấu phẩy; chỉ kiểm cấu trúc, không phải parser PromQL, báo
 vị trí ký tự đầu tiên bị lỗi); `message`/`resolved_message` có `{{ ... }}` không cân (thiếu `}}`, `}}` thừa, đóng bằng
 một `}`; dấu `{` `}` đơn lẻ như JSON thì không lỗi). Các lỗi này cũng chặn ghi rule (change refused).
 
-Cảnh báo: khoá lạ; query kết thúc bằng filter ngưỡng; `on_absent: resolve`; `for`/`every` không khớp; `every`
+Cảnh báo: khoá lạ; khoá `drop_labels` đã bỏ (chỉ còn ẩn nhãn); query kết thúc bằng filter ngưỡng; `on_absent: resolve`; `for`/`every` không khớp; `every`
 < `interval`; `hysteresis` ≥ khoảng cách ngưỡng; `depends_on` không có `match_on`; placeholder lạ; contact lạ;
 `groups` không khớp group nào; cha của `depends_on` bị tắt hoặc `groups` không giao nhau với con; thứ tự severity ngược
 với ngưỡng (vd `when: <` với `20: critical, 10: warning`).

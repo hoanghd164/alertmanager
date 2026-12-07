@@ -1,10 +1,21 @@
 (function () {
   'use strict';
   var T_ = 'ds', GROUPS = [], epRe = /^[\w.-]+:\d{2,5}$/, HG = '', DAYS = 30;
+  /* result of the last Probe click per endpoint ("group|addr"): the page shows it at once, the engine's own state catches up later */
+  var PROBED = {};
+  function withProbe(g, e) {
+    var p = PROBED[g + '|' + e.addr];
+    if (!p || e.role === 'maint' || !(e.state === 'unknown' || Date.now() - p.t < 60000)) return e;   // the engine's state wins once it knows the endpoint
+    var o = Object.assign({}, e, { state: p.state, latency_ms: p.latency_ms, last_err: p.err || '', canary_ok: p.canary_ok, canary_total: p.canary_total, probed: true });
+    if (o.role === 'standby' && o.state === 'down') o.role = 'cooldown';
+    return o;
+  }
   function epBadge(e) {
     if (e.role === 'maint') return '<span class="badge b-warn">' + T('maintenance') + '</span>';
     if (e.role === 'active') return '<span class="badge b-ok">' + T('leader') + '</span>';
     if (e.role === 'cooldown' || e.state === 'down') return '<span class="badge b-crit">' + T('down') + '</span>';
+    if (e.state === 'unknown') return '<span class="badge b-gray">' + T('not probed yet') + '</span>';
+    if (e.probed && e.state === 'up') return '<span class="badge b-ok">' + T('up') + '</span>';
     if (e.state === 'nodata' || e.state === 'no_data' || e.state === 'no-data') return '<span class="badge b-nodata">' + T('no data') + '</span>';
     return '<span class="badge b-info">' + T('standby') + '</span>';
   }
@@ -22,7 +33,8 @@
           '<button class="btn sm" data-ga="probe">' + icon('refresh') + ' ' + T('Probe') + '</button>' +
           (a ? '<button class="btn sm" data-ga="addep">' + icon('server') + ' ' + T('Add endpoint') + '</button><button class="btn sm" data-ga="editg">' + icon('rule') + ' ' + T('Edit group') + '</button><button class="btn sm" data-ga="delg" style="color:var(--crit)">' + icon('x') + ' ' + T('Delete') + '</button>' : '') + '</div>' +
           '<div class="row" style="flex-wrap:wrap;margin-bottom:10px;gap:6px"><span class="muted" style="font-size:12.5px">' + T('Canary:') + '</span>' + (g.canary.map(function (c) { return '<span class="pill">' + esc(c) + '</span>'; }).join('') || '<span class="muted">' + T('none — health only') + '</span>') + '</div>' +
-          '<div class="tablewrap">' + table([T('Endpoint'), T('State'), [T('Latency'), 'num'], [T('Priority'), 'num'], T('Note'), [T('Actions'), 'act']], g.endpoints.map(function (e) {
+          '<div class="tablewrap">' + table([T('Endpoint'), T('State'), [T('Latency'), 'num'], [T('Priority'), 'num'], T('Note'), [T('Actions'), 'act']], g.endpoints.map(function (e0) {
+            var e = withProbe(g.name, e0);
             return { a: 'data-ep="' + esc(e.addr) + '"', c: ['<span class="mono"><b>' + esc(e.addr) + '</b></span>', epBadge(e) + (e.maintenance_until ? '<div class="muted" style="font-size:11.5px">' + T('until {t}', { t: esc(fmtTs(e.maintenance_until)) }) + '</div>' : '') + (e.last_err && e.state === 'down' ? '<div class="muted" style="font-size:11.5px">' + esc(e.last_err) + '</div>' : ''),
               e.latency_ms ? esc(Math.round(e.latency_ms)) + ' ms' : '—', e.priority ? esc(e.priority) : '—', '<span class="muted">' + esc(e.note) + '</span>',
               rowMenu(a ? [[T('Probe now'), 'probe', '', 'zap'], [e.role === 'maint' ? T('End maintenance') : T('Maintenance'), 'maint', '', 'clock'], [T('Edit'), 'edit', '', 'rule'], [T('Remove'), 'rm', 'del', 'x']] : [[T('Probe now'), 'probe', '', 'zap']])] };
@@ -95,6 +107,15 @@
   var VIEWS = { ds: dsView, targets: targetsView, hist: histView, stats: statsView };
   var refreshPanel = function () { return reload('#panel', VIEWS[T_]); };
 
+  /* probe a group (or all), remember the result and redraw only the panel: no page reload */
+  function probeAndShow(group, addr, quiet) {
+    return API.post('/api/endpoints/probe', group ? { group: group } : {}).then(function (r) {
+      var t = Date.now();
+      r.groups.forEach(function (g) { g.endpoints.forEach(function (e) { PROBED[g.name + '|' + e.addr] = { state: e.state, latency_ms: e.latency_ms, err: e.err, canary_ok: e.canary_ok, canary_total: e.canary_total, t: t }; }); });
+      if (!quiet) probeToast(r, addr);
+      return T_ === 'ds' ? refreshPanel() : r;
+    });
+  }
   function probeToast(r, addr) {
     var eps = []; r.groups.forEach(function (g) { g.endpoints.forEach(function (e) { if (!addr || e.addr === addr) eps.push(e); }); });
     var bad = eps.filter(function (e) { return !e.ok; });
@@ -122,7 +143,7 @@
         var eps = ed ? g.endpoints.map(function (e) { return epPayload(e); }) : v.eps.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).map(function (a) { return { addr: a }; });
         var body = { name: v.name, endpoints: eps, canary: can };
         var save = function (force) { return ed ? API.put('/api/endpoints/groups/' + API.enc(g.name), force ? Object.assign({ force: true }, body) : body, { quiet: true }) : API.post('/api/endpoints/groups', body); };
-        return act(save(false).catch(function (e) { return refsConfirm(e, T('Rename group “{g}”?', { g: g.name }), T('Rename anyway'), function () { return save(true); }); }), T('Group saved · hot reloaded'), function () { closeAll(); refreshPanel(); });
+        return act(save(false).catch(function (e) { return refsConfirm(e, T('Rename group “{g}”?', { g: g.name }), T('Rename anyway'), function () { return save(true); }); }), T('Group saved · hot reloaded'), function () { closeAll(); refreshPanel().then(function () { return probeAndShow(v.name, null, true); }, function () { /* toasted */ }); });
       } });
   }
   function epForm(g, e) {
@@ -133,7 +154,7 @@
       onSave: function (v) {
         var body = { addr: v.ep, priority: Number(v.prio) || 0, note: v.note }; if (ed && e.maintenance_until) body.maintenance_until = e.maintenance_until;
         var p = ed ? API.put('/api/endpoints/groups/' + API.enc(g.name) + '/endpoints/' + API.enc(e.addr), body) : API.post('/api/endpoints/groups/' + API.enc(g.name) + '/endpoints', body);
-        return act(p, T('Endpoint saved'), function () { closeAll(); refreshPanel(); });
+        return act(p, T('Endpoint saved'), function () { closeAll(); refreshPanel().then(function () { return probeAndShow(g.name, v.ep, false); }, function () { /* toasted */ }); });
       } });
   }
   function maintForm(g, e) {
@@ -152,7 +173,7 @@
       if (document.getElementById('addg')) document.getElementById('addg').hidden = T_ !== 'ds'; refreshPanel();
     };
     if (admin()) document.getElementById('addg').onclick = function () { grpForm(null); };
-    document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; API.post('/api/endpoints/probe', {}).then(function (r) { probeToast(r); b.disabled = false; refreshPanel(); }, function () { b.disabled = false; }); };
+    document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; probeAndShow(null, null, false).then(function () { b.disabled = false; }, function () { b.disabled = false; }); };
     var panel = document.getElementById('panel');
     panel.onkeydown = function (e) { if (e.key === 'Enter' && e.target.id === 'hostq') { e.preventDefault(); lookupHost(); } };
     panel.onchange = function (e) {
@@ -165,7 +186,7 @@
       var g = GROUPS.filter(function (x) { return x.name === card.dataset.g; })[0], ga = e.target.closest('[data-ga]'), tr = e.target.closest('tr[data-ep]'), a = e.target.closest('[data-act]');
       if (ga) {
         var k = ga.dataset.ga;
-        if (k === 'probe') { API.post('/api/endpoints/probe', { group: g.name }).then(function (r) { probeToast(r); }); return; }
+        if (k === 'probe') { probeAndShow(g.name, null, false); return; }
         if (k === 'addep') return epForm(g); if (k === 'editg') return grpForm(g);
         if (k === 'delg') return confirmBox(T('Delete group “{g}”?', { g: g.name }), T('Open alerts of this group are closed <b>silently</b> and its state is dropped. History is kept.') + '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Rules whose <span class="mono">groups</span> regex matched it will simply stop matching.') + '</div></div>',
           function () { act(API.del('/api/endpoints/groups/' + API.enc(g.name), {}, { quiet: true }).catch(function (e) { return refsConfirm(e, T('Delete group “{g}”?', { g: g.name }), T('Delete anyway'), function () { return API.del('/api/endpoints/groups/' + API.enc(g.name), { force: true }); }); }), T('Group deleted'), refreshPanel); });
@@ -173,7 +194,7 @@
       if (tr) {
         var ep = g.endpoints.filter(function (x) { return x.addr === tr.dataset.ep; })[0], what = a ? a.dataset.act : (admin() ? 'edit' : '');
         var base = '/api/endpoints/groups/' + API.enc(g.name) + '/endpoints/' + API.enc(ep.addr);
-        if (what === 'probe') { API.post('/api/endpoints/probe', { group: g.name }).then(function (r) { probeToast(r, ep.addr); }); return; }
+        if (what === 'probe') { probeAndShow(g.name, ep.addr, false); return; }
         if (what === 'maint') { if (ep.role === 'maint') return act(API.post(base + '/maintenance', { until: null }), T('Maintenance ended · probing'), refreshPanel); return maintForm(g, ep); }
         if (what === 'rm') {
           if (g.endpoints.length <= 1) { toast(T('A group needs at least one endpoint — delete the group instead'), 'err'); return; }

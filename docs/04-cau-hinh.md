@@ -18,7 +18,7 @@ Section dạng mapping để trống/null (`database:`, `msg:`...) là lỗi "de
 - **duration**: `30s`, `2m`, `6h`, `1d`, `1w`; số trần = giây; `0`, `off`, `none`, `never`, `false`, rỗng = 0.
 - Chỗ nào ghi "number" thì phải là số (không nhận `30s`): `interval`, các `*_seconds`, `max_mb`...
 - Merge: giá trị bạn khai được **gộp sâu** vào mặc định (khai `flapping: {mute_seconds: 60}` giữ nguyên hai
-  khoá còn lại). Riêng list (`config_files`, `schedules`, `drop_labels`) thay thế nguyên list.
+  khoá còn lại). Riêng list (`config_files`, `schedules`, `hide_labels`) thay thế nguyên list.
 
 ## 2. Bảng setting (`default:`)
 
@@ -114,7 +114,7 @@ Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn �
 ### `rule_defaults`
 
 Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `groups`, `on_absent`, `notify`, `contacts`,
-`runbook`, `drop_labels`, `rename_labels`, `band_change`, `max_series`, `hysteresis`, `message`,
+`runbook`, `hide_labels` (và `drop_labels` cũ, chỉ còn là bí danh của `hide_labels`), `rename_labels`, `band_change`, `max_series`, `hysteresis`, `message`,
 `resolved_message`. Khoá khác trong `rule_defaults` bị lint cảnh báo.
 
 | Khoá | Mặc định | Ghi chú |
@@ -126,7 +126,7 @@ Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `group
 | `contacts` | `[]` | |
 | `groups` | `.*` | regex khớp toàn phần tên group |
 | `hide_labels` | `[]` | label **chỉ ẩn khỏi tin nhắn** (ví dụ `job`), không đổi định danh series nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong message/title vẫn dùng được cho label bị ẩn. Muốn tin gọn thì dùng key này |
-| `drop_labels` | `[job, instance, prometheus, prometheus_replica, __replica__]` | rule khai `drop_labels` thì **thay** cả list, không gộp. Lưu ý `instance` bị bỏ: hai series chỉ khác `instance` sẽ gộp thành một |
+| `drop_labels` | (đã bỏ) | khoá cũ vẫn đọc được nhưng chỉ còn là bí danh của `hide_labels` (kèm cảnh báo lint); không còn đổi định danh hay gộp series. Mặc định cũ `[job, instance, ...]` đã bỏ: giờ `job`/`instance` nằm trong định danh series |
 | `on_absent` | `{mode: nodata, expire: 24h}` | rule khai `on_absent: resolve` hay `{expire: 2h}`; `expire` bỏ trống thì lấy từ đây |
 
 `notify` trong `rule_defaults` có thể là một tên hoặc `{default: ..., critical: ...}`. Rule tự khai

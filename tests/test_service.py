@@ -416,14 +416,15 @@ class AlertSendTest(Env):
 
 
 class RuleSamples(Env):
-    def test_samples_lint_clean_and_drop_labels_empty(self):
+    def test_samples_lint_clean_and_hide_labels_empty(self):
         import yaml
         c = self.ctx()
         smp = s.rule_samples(c)
         self.assertEqual(set(smp), {"levels", "states"})
         for kind, txt in smp.items():
             rules = yaml.safe_load(txt)
-            self.assertEqual(rules[0]["drop_labels"], [], kind)
+            self.assertEqual(rules[0]["hide_labels"], [], kind)
+            self.assertNotIn("drop_labels", rules[0], kind)
             r = s.rule_check_text(c, txt)
             self.assertTrue(r["ok"], (kind, r))
             self.assertEqual(r["rules"][0]["errors"], [], kind)
@@ -459,7 +460,8 @@ class HideLabelsAndGroupLine(Env):
     def test_rule_key_and_setting_roundtrip(self):
         c = self.ctx()
         r = s.rule(c, "disk")
-        self.assertEqual(r["rule"]["hide_labels"], [])
+        self.assertEqual(r["rule"]["hide_labels"], ["job", "instance"])      # the fixture's legacy rule_defaults.drop_labels folds into hide_labels
+        self.assertNotIn("drop_labels", r["rule"])
         d = dict(r["rule"], hide_labels=["job"])
         self.assertEqual(s.rule_lint(c, d, orig_id="disk")["errors"], [])
         self.assertEqual(code_of(s.rule_lint, c, dict(d, hide_labels="job")) or "ok", "ok")   # lint reports, never raises for a bad type
@@ -734,8 +736,8 @@ class LiveCalls(Env):
         self.assertEqual(r["series_count"], 3)
         self.assertEqual(r["counts_by_band"], {"90": 1, "70": 1, "ok": 1})
         top = r["rows"][0]
-        self.assertEqual((top["labels"], top["band"], top["would_do"].split(" ")[0]), ({"host": "a"}, "90", "alert"))
-        self.assertEqual(r["labels_dropped"], ["instance", "job"])
+        self.assertEqual((top["labels"], top["band"], top["would_do"].split(" ")[0]), ({"host": "a", "job": "j"}, "90", "alert"))
+        self.assertEqual(r["labels_dropped"], ["__replica__", "prometheus", "prometheus_replica"])      # only the built-in HA replica labels
         self.assertEqual(len(s.rule_test(c, "disk", group="G1", limit=1)["rows"]), 1)
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM endpoint_events")[0], 0)
@@ -768,7 +770,7 @@ class LiveCalls(Env):
         self.assertEqual(code_of(s.rule_send_test, c, "disk", "", None, True, "alert", None, None, None, True), "invalid")
 
     def test_rule_test_uses_existing_state(self):
-        self.prom.set_result("disk_used", vec(({"host": "a"}, 95)))
+        self.prom.set_result("disk_used", vec(disk("a", 95)))            # same labels as the engine's series: job/instance are part of the identity
         self.set("G1", "disk_used", [disk("a", 95)])
         self.tick(5)
         row = s.rule_test(self.ctx(), "disk", group="G1")["rows"][0]

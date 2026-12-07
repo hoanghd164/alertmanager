@@ -924,7 +924,6 @@ def rule_samples(ctx) -> Dict[str, str]:
         "  message: \"CPU {{ labels.hostname }} {{ value }}{{ unit }}\"\n"
         "  resolved_message: \"\"\n"
         "  hide_labels: []                    # labels left out of the MESSAGE only, e.g. [job]; always safe to edit\n"
-        "  drop_labels: []                    # advanced: merges series that differ only by these labels; keep empty\n"
         "  rename_labels: {}\n").replace("@NOTIFY@", to)
     states = (
         "# type: states - a code or status mapped to a name and a severity (up/down, HTTP 4xx/5xx ...)\n"
@@ -950,7 +949,6 @@ def rule_samples(ctx) -> Dict[str, str]:
         "  message: \"{{ labels.hostname }} is {{ state }}\"\n"
         "  resolved_message: \"\"\n"
         "  hide_labels: []\n"
-        "  drop_labels: []\n"
         "  rename_labels: {}\n").replace("@NOTIFY@", to)
     return {"levels": levels, "states": states}
 
@@ -1075,7 +1073,7 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     if live and labels is None and value is None:          # a real series of the live query (labels dropped like the engine does)
         from .util import skey as mk_skey
         chosen, res, _t = _live_fetch(ctx, project, r, None)
-        drop = set(r.drop_labels or []) | {"__name__"}
+        drop = set(cfgmod.IDENTITY_DROP)
         best, first = None, None
         for lab0, v0 in res.series:
             lab = {k: x for k, x in lab0.items() if k not in drop}
@@ -1214,7 +1212,7 @@ def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
     project = ctx.project()
     r = _rule_or_404(ctx, id)
     chosen, res, took = _live_fetch(ctx, project, r, group)
-    drop = set(r.drop_labels or []) | {"__name__"}
+    drop = set(cfgmod.IDENTITY_DROP)
     db = ctx.try_db_ro()
     ent = {}
     if db is not None:

@@ -93,7 +93,7 @@ Chưa có override theo rule cho `flapping`.
 ## 3. Silence
 
 Bảng `silences` (SQLite): `rule` (regex, khớp toàn phần với id), `match` {label: regex khớp toàn phần}, `until`,
-`reason`, `created_by`, `hits`. Engine nạp lại danh sách mỗi 5 giây. Nhãn so khớp là label **sau `drop_labels`**
+`reason`, `created_by`, `hits`. Engine nạp lại danh sách mỗi 5 giây. Nhãn so khớp là **mọi label của series** (kể cả label bị `hide_labels` ẩn)
 cộng `group` / `group_name` (tên datasource group).
 
 - Tin bị giữ, ghi event `silenced`, tăng `hits`.

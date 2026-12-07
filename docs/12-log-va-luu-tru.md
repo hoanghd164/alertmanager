@@ -84,7 +84,7 @@ Hệ quả:
 
 Đo một phần (xem [14 §5](14-van-hanh.md#5-năng-lực)):
 
-- RAM tạm cho mỗi vòng (parse kết quả query lớn, `drop_labels`, gộp series).
+- RAM tạm cho mỗi vòng (parse kết quả query lớn, bỏ nhãn replica, gộp series).
 - `_skey_cache` trong engine: cache `skey` cho **mọi** series được đánh giá (không chỉ series xấu), cắt về rỗng khi quá
   3 000 000 mục. Mỗi mục chứa tuple đầy đủ label nên có thể lớn khi số series × số rule lớn. Đo ở bench: RSS tới 259 MB (Mac) / 284 MB (lab) với ~199k series, ≈ 1,2 KB mỗi series được theo dõi (gồm cả cache này; chưa tách riêng; điều kiện: [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)).
 - Thời gian một tick, CPU, số request mỗi tick: đã đo ở hai quy mô trên Mac và máy lab, xem [14 §5](14-van-hanh.md#5-năng-lực) và [18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng) (chưa đo: RAM tạm theo từng giai đoạn của một vòng).

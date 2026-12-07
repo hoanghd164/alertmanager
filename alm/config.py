@@ -49,6 +49,9 @@ log = logging.getLogger("alm.config")
 SEVERITIES = ("info", "warning", "error", "critical")
 SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 WHEN_OPS = (">", ">=", "<", "<=")
+# labels never part of a series identity (nor of the stored labels): the metric name and Prometheus HA replica labels, so a leader
+# switch between replicas does not re-key every alert. Everything else (job, instance, ...) is part of the identity.
+IDENTITY_DROP = frozenset({"__name__", "prometheus", "prometheus_replica", "__replica__"})
 BAND_MODES = ("up_only", "improving", "both")
 ABSENT_MODES = ("nodata", "resolve")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
@@ -146,7 +149,6 @@ def default_settings() -> Dict[str, Any]:
             "notify": "",                  # receiver/group name, or {default:, warning:, critical:}
             "contacts": [],                # mentioned in the message (@user or a name from notify.yml contacts)
             "groups": ".*",                # regex (full match) over datasource group names
-            "drop_labels": ["job", "instance", "prometheus", "prometheus_replica", "__replica__"],
             "on_absent": {"mode": "nodata", "expire": "24h"},   # series vanished: nodata | resolve
         },
     }
@@ -394,8 +396,7 @@ class Rule:
     runbook: str = ""
     message: str = ""
     resolved_message: str = ""                       # '' = same as message
-    drop_labels: List[str] = field(default_factory=list)
-    hide_labels: List[str] = field(default_factory=list)     # hidden from the message only; series identity and stored labels keep them
+    hide_labels: List[str] = field(default_factory=list)     # hidden from the message only; series identity and stored labels keep them (legacy `drop_labels` is folded in)
     rename_labels: Dict[str, str] = field(default_factory=dict)
     overrides: List[Override] = field(default_factory=list)
     band_change: Optional[str] = None                # None = settings.notify_band_change
@@ -404,6 +405,7 @@ class Rule:
     file: str = field(default="", compare=False)
     line: int = field(default=0, compare=False)
     unknown_keys: List[str] = field(default_factory=list, compare=False)
+    deprecated_keys: List[str] = field(default_factory=list, compare=False)
 
     # -- helpers ---------------------------------------------------------------------
     @property
@@ -465,7 +467,6 @@ class Rule:
         d["runbook"] = self.runbook
         d["message"] = self.message
         d["resolved_message"] = self.resolved_message
-        d["drop_labels"] = list(self.drop_labels)
         d["hide_labels"] = list(self.hide_labels)
         d["rename_labels"] = dict(self.rename_labels)
         if self.band_change:
@@ -842,6 +843,10 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
     if not isinstance(rename, dict):
         e("`rename_labels` must be a mapping old: new")
         rename = {}
+    hide = _str_list(merged.get("hide_labels"), "`hide_labels`", errs_rule)
+    for x in _str_list(merged.get("drop_labels"), "`drop_labels`", errs_rule):      # removed key: now only hides the label (what it was mostly used for)
+        if x not in hide:
+            hide.append(x)
 
     if errs_rule:
         return None, errs_rule
@@ -853,10 +858,10 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
         match_on=_str_list(merged.get("match_on"), "`match_on`", errs_rule),
         notify=notify, contacts=_str_list(merged.get("contacts"), "`contacts`", errs_rule),
         runbook=text("runbook"), message=text("message"), resolved_message=text("resolved_message"),
-        drop_labels=_str_list(merged.get("drop_labels"), "`drop_labels`", errs_rule),
-        hide_labels=_str_list(merged.get("hide_labels"), "`hide_labels`", errs_rule),
+        hide_labels=hide,
         rename_labels={str(k): str(v) for k, v in rename.items()}, overrides=overrides,
-        band_change=band, max_series=ms, notify_plain=notify_plain, file=file, line=line, unknown_keys=unknown)
+        band_change=band, max_series=ms, notify_plain=notify_plain, file=file, line=line, unknown_keys=unknown,
+        deprecated_keys=["drop_labels"] if raw.get("drop_labels") else [])
     return rule, errs_rule
 
 
@@ -1760,6 +1765,9 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
             E("invalid id %r (use lowercase letters, digits and '-', 2-41 chars, starting with a letter or digit)" % r.id)
         for key in r.unknown_keys:
             W("unknown key %r (typo? it is ignored)" % key)
+        if r.deprecated_keys:
+            W("`drop_labels` was removed: its labels are now only hidden from the message (same as `hide_labels`) and no longer "
+              "merge series; rename the key to `hide_labels`, and use `max by (...)` in the query to merge series")
 
         # kind
         if r.kind == "levels":
@@ -1862,21 +1870,6 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
         if r.depends_on and not r.match_on:
             warns.append("rule '%s': depends_on without match_on; one parent series will hold ALL child series of "
                          "the same group%s" % (r.id, loc))
-        if r.depends_on and r.enable:
-            dropped = [m for m in r.match_on if m in r.drop_labels]
-            if dropped:
-                errs.append("rule '%s': match_on label(s) %s are in drop_labels, so they are removed before matching "
-                            "and the parent can never match; remove them from drop_labels or from match_on%s"
-                            % (r.id, ", ".join(dropped), loc))
-            for d in r.depends_on:
-                par = ids.get(d)
-                if par is None or d == r.id or not par.enable:
-                    continue
-                pdrop = [m for m in r.match_on if m in par.drop_labels and m not in r.drop_labels]
-                if pdrop:
-                    errs.append("rule '%s': match_on label(s) %s are in drop_labels of parent '%s', so the parent's "
-                                "series never carry them and can never match; remove them from the parent's "
-                                "drop_labels or from match_on%s" % (r.id, ", ".join(pdrop), d, loc))
         for d in r.depends_on:
             par = ids.get(d)
             if par is None or d == r.id:

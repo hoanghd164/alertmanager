@@ -258,13 +258,14 @@ class TestLintGaps(Base):                                # R27
         r = C.load_project(d).rule("r-one")
         self.assertEqual(r.notify, {"warning": "ops", "default": "team", "critical": "ops2"})
 
-    def test_match_on_in_drop_labels(self):
+    def test_match_on_label_may_be_hidden(self):
+        """`drop_labels` is gone (now an alias of hide_labels, message only): a hidden label still matches parent and child."""
         txt = ("- id: par-rule\n  query: up\n  unit: x\n  levels: {1: info}\n"
                "- id: kid-rule\n  query: up\n  unit: x\n  levels: {1: info}\n  depends_on: [par-rule]\n"
                "  match_on: [instance]\n")
         main = MAIN.replace("every: 30s}", "every: 30s, drop_labels: [instance]}")
         errs, _ = self.rules(txt, main)
-        self.assertTrue(any("match_on" in e and "drop_labels" in e for e in errs), errs)
+        self.assertFalse(any("match_on" in e for e in errs), errs)
 
     def test_parent_disabled_and_groups_disjoint(self):
         txt = ("- id: par-rule\n  query: up\n  unit: x\n  levels: {1: info}\n  enable: false\n  groups: G1\n"

@@ -99,7 +99,7 @@ class TestLoad(Tmp):
         self.assertEqual(r.route_name("warning"), "team")
         self.assertEqual(r.hysteresis, 2.0)
         self.assertEqual(r.contacts, ["@alice"])                            # from rule_defaults
-        self.assertEqual(r.drop_labels[0], "job")
+        self.assertEqual(r.hide_labels, [])                                 # the built-in default is empty (nothing hidden, nothing dropped)
         self.assertEqual(r.on_absent, "nodata")
         self.assertEqual(r.nodata_expire_s, 86400)
         s = p.rule("shared-latency")

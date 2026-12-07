@@ -131,14 +131,15 @@ class Malformed(Base):
 
 
 class LintGating(Base):
-    def test_disabled_rule_skips_new_errors_and_parent_drop_labels(self):
+    def test_disabled_rule_skips_new_errors_and_legacy_drop_labels_only_warns(self):
         W(self.d, "rules/a.yml", "rules:\n"
                                  "- id: par\n  query: up\n  levels: {5: warning}\n  unit: x\n  drop_labels: [inst]\n"
                                  "- id: kid\n  query: up\n  levels: {5: warning}\n  unit: x\n  depends_on: [par]\n  match_on: [inst]\n"
                                  "- id: off\n  enable: false\n  query: up\n  levels: {5: warning}\n  unit: x\n"
                                  "  notify: {warning: ops}\n")
-        errs, _ = C.lint(C.load_project(self.d))
-        self.assertTrue(any("drop_labels of parent 'par'" in e for e in errs), errs)
+        errs, warns = C.lint(C.load_project(self.d))
+        self.assertFalse(any("drop_labels" in e for e in errs), errs)                   # no longer an error: it only hides the label now
+        self.assertTrue(any("rule 'par'" in w and "`drop_labels` was removed" in w for w in warns), warns)
         self.assertFalse(any("rule 'off'" in e for e in errs), errs)
         self.assertFalse(any("no `default`" in e and "'off'" in e for e in errs))
 

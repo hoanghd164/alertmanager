@@ -62,7 +62,7 @@ flowchart LR
 - **Hot reload.** Mỗi tick engine so `signature` (path, mtime, size của `main.yml`, `notify.yml`, các
   file rule). Khác thì load + lint lại; nếu có lỗi, **giữ config cũ**, ghi event `config_error`.
   Setting nào áp dụng nóng, setting nào cần restart: bảng ở [04](04-cau-hinh.md).
-- **Tên + id ổn định.** Một series = một entry, khoá = (rule id, group, labels sau `drop_labels`).
+- **Tên + id ổn định.** Một series = một entry, khoá = (rule id, group, mọi label trừ `__name__` và nhãn replica `prometheus`/`prometheus_replica`/`__replica__`).
   Khoá không chứa endpoint hay giá trị, nên đổi leader không tạo alert mới.
 
 ## 3. Một tick làm gì
@@ -89,7 +89,7 @@ flowchart TD
   state giữ nguyên, không đếm vắng, không resolved giả.
 - Fetch lỗi (timeout, 5xx, replica chết) → `ok=False`: **không đổi state**. Query bị Prometheus từ chối
   (HTTP 4xx) → `ok=None`: tính lỗi rule (`rule_error`), không đổi state.
-- Series bị gộp bởi `drop_labels` thành cùng khoá: giữ mẫu "tệ nhất" (xem lưu ý ở [14](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)).
+- Series chỉ khác nhau ở nhãn replica Prometheus HA thành cùng khoá: giữ mẫu "tệ nhất" (xem lưu ý ở [14](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)).
 - Trạng thái ổn định (firing lâu) không bị ghi lại mỗi vòng: chỉ ghi khi trạng thái đổi, có event, hoặc
   mỗi 300 s để làm mới `value`/`last_seen`.
 - Mỗi tick ghi `meta['status']` (JSON) và `meta['heartbeat']`; CLI/web đọc từ đó. "Engine còn sống" =

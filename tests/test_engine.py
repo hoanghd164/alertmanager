@@ -251,11 +251,18 @@ class Basics(Base):
         self.assertIn("8", crit[0].text)
 
     def test_collapsed_series_keep_worst(self):
-        rows = [({"host": "a", "job": "x", "instance": "1"}, 80), ({"host": "a", "job": "y", "instance": "2"}, 95)]
+        """HA replica labels are not part of the identity: the same series from two replicas is one alert (the worst wins)."""
+        rows = [({"host": "a", "prometheus_replica": "r0"}, 80), ({"host": "a", "prometheus_replica": "r1"}, 95)]
         self.set("G1", "disk_used", rows)
         self.tick(4)
         self.assertEqual(len([e for e in self.eng.entries[("disk", "G1")].values()]), 1)
         self.assertEqual(list(self.eng.entries[("disk", "G1")].values())[0].sev, "critical")
+
+    def test_job_and_instance_are_part_of_the_identity(self):
+        rows = [({"host": "a", "job": "x", "instance": "1"}, 95), ({"host": "a", "job": "y", "instance": "2"}, 95)]
+        self.set("G1", "disk_used", rows)
+        self.tick(4)
+        self.assertEqual(len(self.eng.entries[("disk", "G1")]), 2)
 
 
 class Cold(Base):

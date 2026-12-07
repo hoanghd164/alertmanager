@@ -789,7 +789,7 @@ def cmd_rule(args, ctx, o):
             o.p("  depends_on : %s  match_on: %s" % (", ".join(d["depends_on"]), d["match_on"]))
         nt = d["notify"]
         o.p("  notify     : %s" % (" · ".join("%s -> %s" % (k, v) for k, v in nt.items()) if isinstance(nt, dict) else "default -> %s" % nt))
-        o.p("  groups     : %s  (%d groups)   labels dropped: %s" % (d["groups"], len(r["groups_matched"]), ", ".join(d["drop_labels"]) or "-"))
+        o.p("  groups     : %s  (%d groups)   labels hidden: %s" % (d["groups"], len(r["groups_matched"]), ", ".join(d.get("hide_labels") or []) or "-"))
         if d["contacts"]:
             o.p("  contacts   : %s" % ", ".join(d["contacts"]))
         c = r["counts"]

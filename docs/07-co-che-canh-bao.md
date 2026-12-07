@@ -599,8 +599,7 @@ vẫn gửi bình thường ở cuối.
 
 Sau khi state machine ra event, engine áp dụng:
 
-- **Silence** (bảng `silences`): regex trên `rule` (khớp toàn phần id) + regex đầy đủ trên labels (label đã qua
-  `drop_labels`; thêm `group`/`group_name` = tên datasource group) + chưa hết hạn ⇒ tin bị giữ, ghi event `silenced`,
+- **Silence** (bảng `silences`): regex trên `rule` (khớp toàn phần id) + regex đầy đủ trên labels (mọi label của series, kể cả label bị `hide_labels` ẩn; thêm `group`/`group_name` = tên datasource group) + chưa hết hạn ⇒ tin bị giữ, ghi event `silenced`,
   đếm `hits`. Áp dụng cho `alert, band_up, band_down, improving, nodata, reminder, flapping, flap_muted`.
   **Resolved không bị silence**, nhưng nếu alert đã bị nuốt thì entry `announced = false` ⇒ Resolved không gửi.
 - **Pause** (`control pause`): giống silence cho mọi event (`muted by pause`); engine vẫn đánh giá và ghi state.
@@ -614,7 +613,7 @@ Sau khi state machine ra event, engine áp dụng:
 
 | # | Quy tắc | Mục |
 |---|---|---|
-| 1 | `N = max(1, ceil(for / every))`; một series = một entry, id = (rule, group, labels sau drop_labels), không chứa endpoint/value | §2 |
+| 1 | `N = max(1, ceil(for / every))`; một series = một entry, id = (rule, group, mọi label trừ `__name__` và nhãn replica), không chứa endpoint/value | §2 |
 | 2 | Phân loại: levels → ngưỡng cao nhất đã đạt; states → khớp chính xác hoặc khoảng; không khớp/OK → không band; overrides thay levels cho series khớp đầu tiên | [05](05-viet-rule.md) |
 | 3 | Hysteresis chỉ ảnh hưởng chiều đi xuống | §6 |
 | 4 | Pending đếm mẫu xấu liên tiếp bất kể band; OK/vắng ⇒ xoá im lặng | §2 |

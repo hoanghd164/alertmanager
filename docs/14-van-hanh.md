@@ -84,8 +84,8 @@ sqlite3 -readonly db/vng.sqlite "select datetime(ts,'unixepoch','localtime'), gr
 | Không có `Resolved` | alert bị silence/pause/quiet (chưa announced); hoặc flapping đang mute (Resolved hoãn); hoặc `nodata` hết `expire` (đóng im lặng) | `series.announced`, `flap_until`, event `nodata_closed` | |
 | Nhiều tin "No data" cùng lúc | exporter chết hàng loạt / Prometheus replica sai (cephadm) | `endpoint_state.canary_ok`, `ds_*` event | thêm canary; rule cha `depends_on` cho node chết |
 | Tin "No data" ngay sau khi đổi leader | grace quá ngắn hoặc leader mới thiếu data | `endpoint_events`, `failover_grace_loops` | tăng grace; thêm canary |
-| Alert mồ côi sau khi đổi leader | label khác nhau giữa replica không nằm trong `drop_labels` | `series.labels` có `prometheus_replica`... | thêm label vào `drop_labels` của rule |
-| Một series gộp mất series khác | `drop_labels` mặc định bỏ `instance`/`job`; hai series chỉ khác `instance` gộp lại | `series.labels` | query nên `by (hostname)`; xem [05 §11](05-viet-rule.md#11-drop_labels-rename_labels-max_series) |
+| Alert mồ côi sau khi đổi leader | label khác nhau giữa replica mà engine không tự bỏ (chỉ `prometheus`, `prometheus_replica`, `__replica__` được bỏ) | `series.labels` có label lạ khác giữa 2 replica | gom trong query: `max by (hostname) (...)` hoặc bỏ label bằng `sum/max by` |
+| Nhiều alert thay vì một cho cùng một sự cố | `job`/`instance` (và mọi label) nằm trong định danh series nên series khác `instance` là alert riêng | `series.labels` | muốn một alert thì gom trong query: `max by (hostname) (...)`; xem [05 §11](05-viet-rule.md#11-hide_labels-rename_labels-max_series) |
 | Rule `states` không báo `down` dù có node chết | series bị gộp và chọn giá trị lớn nhất (`1`) | như trên | bug đã biết, §7 mục 3 |
 | `rule_error: query rejected` | PromQL sai/Prometheus từ chối | `meta.status.rule_errors`, event `rule_error` | sửa query |
 | Tin trùng | hai engine cho cùng project/cùng chat; hoặc cả rule cha lẫn con báo | process list | một engine/project; `depends_on` |

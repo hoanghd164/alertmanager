@@ -14,7 +14,7 @@ flowchart TD
   Q[query fetch từ leader của group] --> OK{kết quả}
   OK -- "lỗi mạng/5xx (ok=False)" --> SKIP1[bỏ qua rule này ở tick này: không đổi state]
   OK -- "bị từ chối 4xx (ok=None)" --> SKIP2[rule_error: không đổi state]
-  OK -- thành công --> DL[bỏ NaN/Inf; drop_labels; gộp series trùng khoá]
+  OK -- thành công --> DL[bỏ NaN/Inf; bỏ nhãn replica; gộp series trùng khoá]
   DL --> EACH[mỗi series: step - phân loại + đếm]
   DL --> ABS[mỗi entry đang có mà không còn series: step với value = None]
   EACH --> EV[events của state machine]

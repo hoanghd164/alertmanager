@@ -70,7 +70,7 @@ rules:
     for: 5m
     repeat: 12h
     notify: {default: team, critical: escalate}
-    drop_labels: [job, instance, prometheus, prometheus_replica, __replica__, device, fstype]
+    hide_labels: [job, device, fstype]
     message: "{{ labels.hostname }} {{ labels.mountpoint }} is {{ value }}{{ unit }} full"
 
   - id: disk-free-gb
@@ -212,7 +212,7 @@ rules:
     bad: {0: critical}
     for: 1m
     notify: escalate
-    drop_labels: [job, instance, prometheus, prometheus_replica, __replica__]
+    hide_labels: [job, instance]
     message: "{{ labels.hostname }} is {{ state }}"
 
   - id: node-down-disk
@@ -240,7 +240,7 @@ Lưu ý:
 
 - `up` có sẵn cho target Prometheus scrape; không có với pushgateway, federation, recording rule. Khi đó viết rule
   cha bằng query khác. Cha là rule thường, query tuỳ ý.
-- Cha và con phải có chung label `match_on` sau `drop_labels`. Nếu exporter ceph dùng label khác
+- Cha và con phải có chung label `match_on`. Nếu exporter ceph dùng label khác
   (`ceph_daemon`, `instance` cổng khác) hãy thêm `hostname` bằng relabel hoặc `label_replace`.
 - Hold chỉ trong cùng datasource group. Timeline: [07 §9](07-co-che-canh-bao.md#9-inhibit-và-hold).
 
@@ -276,7 +276,7 @@ rules:
     for: 3m
     groups: 'K8S-.*'
     notify: k8s-team
-    drop_labels: [job, instance, prometheus, prometheus_replica, __replica__, status, condition]
+    hide_labels: [job, instance, status, condition]
     message: "Node {{ labels.node }} is {{ state }}"
 
   - id: k8s-pod-restarts

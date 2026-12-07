@@ -117,11 +117,11 @@ kẻ thua đua thấy kết quả của người thắng). KHÔNG tham chiếu c
 -> datasources (top-level; `default.datasources` đọc được cho legacy) -> rule inline + file (`config_files` hoặc mọi `rules/*.yml`) -> `parse_rule(raw, rule_defaults)` -> `notify.yml`
 -> `Project(name, dir, settings, rules, datasources, canary, notify, files, sig, load_warnings, ident)`. `ConfigError.problems` chứa MỌI lỗi một lần. `lint(project)` -> (errors, warnings):
 trùng id, `levels` cần `unit`, notify tồn tại và có default hoặc đủ severity, contacts, regex groups, query kết thúc bằng filter ngưỡng, `on_absent=resolve`, `for` vs `every`/`interval`,
-placeholder lạ, depends_on (tự trỏ/không tồn tại/chu trình/match_on bị drop_labels/parent disabled/groups lệch), hysteresis.
+placeholder lạ, depends_on (tự trỏ/không tồn tại/chu trình/parent disabled/groups lệch; `drop_labels` cũ chỉ còn cảnh báo deprecated), hysteresis.
 Engine chỉ chạy khi KHÔNG có lỗi lint (cảnh báo không chặn). Hot reload: `signature()` = (path, mtime_ns, size) của main/notify/rule files.
 
 **Rule** (dataclass): `id` (`^[a-z0-9][a-z0-9-]{1,40}$`), `title, enable, query, when (>= mặc định | > | < | <=), levels[(thr,sev)], unit, hysteresis, states[StateSpec], states_http, for_s, repeat_s, every_s, groups(regex full match),
-on_absent (nodata|resolve) + nodata_expire_s (mặc định 24h), depends_on, match_on, notify{default,warning,..}, notify_plain, contacts, runbook, message, resolved_message, drop_labels, rename_labels, overrides[Override], band_change, max_series`.
+on_absent (nodata|resolve) + nodata_expire_s (mặc định 24h), depends_on, match_on, notify{default,warning,..}, notify_plain, contacts, runbook, message, resolved_message, hide_labels (chỉ ẩn khỏi tin; `drop_labels` cũ = bí danh), rename_labels, overrides[Override], band_change, max_series`.
 `when: ==/!=` không còn: dùng `states` + `bad`. `rule_defaults` (khoá DEFAULTABLE) được merge dưới khoá rule. **notify**: chuỗi = đích duy nhất (KHÔNG merge `rule_defaults.notify`, `notify_plain=True`);
 dict thì merge khoá còn thiếu từ `rule_defaults.notify`. Severity: info|warning|error|critical.
 
@@ -211,7 +211,7 @@ Quyền: `notify.yml` 0600; backup bí mật 0600, thư mục `.backup` 0700. Gi
 Supervisor: `projects.yml` mất/hỏng không dừng engine; project phải vắng/disabled LIÊN TỤC >= 10 s (`STOP_CONFIRM_SECONDS`) mới dừng; `enabled` phải là bool thật; heartbeat không đọc được (UNKNOWN) KHÔNG BAO GIỜ là lý do giết engine; engine hung = heartbeat của lần chạy hiện tại cũ hơn `max(120 s, 5 x interval)` sau `START_GRACE` 90 s, hoặc 300 s không có heartbeat nào.
 
 ## 12. Spec ngữ nghĩa đóng băng (rút gọn; chi tiết + ví dụ: LOGIC.md)
-1. `N = max(1, ceil(for_s / loop_s))`, `loop_s = max(every_s, interval, 1)`. 1 series = 1 entry; id = (rule, group, labels sau drop_labels); không chứa endpoint/value.
+1. `N = max(1, ceil(for_s / loop_s))`, `loop_s = max(every_s, interval, 1)`. 1 series = 1 entry; id = (rule, group, mọi label trừ `config.IDENTITY_DROP` = `__name__`, `prometheus`, `prometheus_replica`, `__replica__`); không chứa endpoint/value.
 2. Phân loại: levels => band = ngưỡng NẶNG nhất đã đạt; states => khớp chính xác thắng range; không khớp = OK; override đầu tiên khớp thay levels (và hysteresis).
 3. Hysteresis chỉ áp khi entry `firing`/`nodata` và mẫu mới NHẸ hơn band hiện tại.
 4. Pending đếm mẫu xấu LIÊN TIẾP (đổi band không reset); mẫu OK/vắng khi pending => xoá im lặng.

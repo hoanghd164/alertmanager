@@ -24,7 +24,7 @@ Chỉ ghi lại DB khi entry đổi `sig()` (state, band, sev, bộ đếm, cờ
 
 ## 2. `_evaluate(rule, group, result)`
 1. Nếu rule có `max_series` và kết quả vượt => cắt, `complete = False` (series bị cắt KHÔNG được coi là vắng). `complete` cũng False khi `truncated` hoặc `ds.data_ok(group)` False (leader thiếu canary).
-2. Với mỗi series: bỏ nhãn trong `drop_labels` (+`__name__`) -> `skey`. Nhiều series gộp cùng khoá sau drop => giữ cái **xấu nhất** (levels: giá trị cao/thấp nhất theo `when`; states: severity cao nhất).
+2. Với mỗi series: bỏ nhãn trong `config.IDENTITY_DROP` (`__name__` + nhãn replica HA; KHÔNG còn `drop_labels` của rule, từ 2026-12-07) -> `skey`. Nhiều series gộp cùng khoá (chỉ khác nhãn replica) => giữ cái **xấu nhất** (levels: giá trị cao/thấp nhất theo `when`; states: severity cao nhất).
 3. `baseline = silence_existing and (rule, group) chưa có dòng baseline`. `Ctx(now, loop_s, settings, baseline, hold, n)`; `hold = _parents_hold()` nếu rule có `depends_on`.
 4. `_step_one` cho từng series có mặt; sau đó, NẾU `complete`, mỗi entry có sẵn mà không còn trong kết quả => `step(value=None)` (vắng).
 5. Lỗi trong 1 series bị bắt, đếm; event `rule_error` giãn 1/10/100/mỗi 100 theo (rule, group, loại exception). Cuối cùng nếu `baseline`: ghi dòng `baseline` (chỉ sau lần đánh giá thành công đầu tiên của cặp).
@@ -64,7 +64,7 @@ Event `resolved` mang `duration_s`, `last_value`, `absent`. Rule `message`/`reso
 `hold = None | "parent_pending" | "inhibited"` tính từ các entry của rule cha trong CÙNG group có cùng giá trị `match_on` (nếu một nhãn `match_on` rỗng => không hold): cha `firing` => `inhibited` (xếp hạng 2), cha `pending` => `parent_pending` (hạng 1); cha `nodata`/`closed` không hold.
 - `inhibited`: `step` thoát ngay: KHÔNG chuyển state, KHÔNG đếm, không tạo entry mới; entry có sẵn đánh dấu `extra.inhibited`; hết hold tiếp tục bình thường.
 - `parent_pending`: chỉ bỏ qua mẫu VẮNG của con (tránh nodata chạy đua với cha); mẫu có giá trị vẫn xử lý.
-- Cha được đánh giá trước con trong cùng tick (thứ tự topo); lint chặn tự trỏ/chu trình/`match_on` bị `drop_labels`.
+- Cha được đánh giá trước con trong cùng tick (thứ tự topo); lint chặn tự trỏ/chu trình (kiểm `match_on` ∩ `drop_labels` đã bỏ cùng `drop_labels`).
 
 ### 3.5 Flapping (có decay, R7)
 Resolved => `closed` giữ `flap_window` (600 s). Xấu lại khi `closed`: nếu mute đã hết hạn (`now > flap_until`) => `flaps=0`; nếu không `flaps+1` CHỈ KHI `now - closed_at <= window` VÀ episode trước ngắn (`closed_at - since <= window`; episode dài > window là sự cố thật, bộ đếm về 0; mute đang chạy không bị decay huỷ).

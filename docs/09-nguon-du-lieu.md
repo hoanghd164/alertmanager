@@ -9,7 +9,7 @@ Code: `alm/datasource.py`. Hàm bầu leader `elect()` là hàm thuần, có tes
 - Engine chỉ hỏi **một leader** mỗi group. Các replica còn lại chỉ bị probe nhẹ.
 - Rule chọn group bằng regex `groups`. Cùng query được fetch một lần cho mỗi (group, query) dù nhiều rule dùng chung.
 - id series không chứa endpoint ⇒ đổi leader không đổi state, **với điều kiện** các label khác nhau giữa replica
-  (`prometheus`, `prometheus_replica`, `__replica__`, external_labels riêng) nằm trong `drop_labels`.
+  là `prometheus`, `prometheus_replica`, `__replica__` (engine tự bỏ khỏi định danh series). Label replica khác (external_labels riêng) phải gom trong query, ví dụ `max by (hostname) (...)`.
 
 ```yaml
 # example: main

@@ -103,7 +103,7 @@ class Engine(object):
         self.rules_by_id = {r.id: r for r in project.rules}
         self.order = self._topo(self.rules)
         self._rx = {r.id: re.compile(r.groups or ".*") for r in self.rules}
-        self.drop = {r.id: set(r.drop_labels or []) | {"__name__"} for r in self.rules}
+        self.drop = {r.id: set(cfgmod.IDENTITY_DROP) for r in self.rules}              # fixed: metric name + HA replica labels only
         # Everything that can raise happens before shared collaborators are mutated for good: the notifier config is applied
         # first; if the datasource update then fails, the notifier is rolled back so both never sit on different configs.
         prev = getattr(self, "project", None)
@@ -609,7 +609,7 @@ class Engine(object):
             lab = {k: v for k, v in labels.items() if k not in drop} if drop else labels
             sk = self._skey(rule.id, grp, lab)
             old = worst.get(sk)
-            if old is not None:                         # several series collapsed into one by drop_labels: keep the worst
+            if old is not None:                         # several series collapsed into one (HA replica labels): keep the worst
                 if is_levels:
                     if (is_ge and value <= old[1]) or (not is_ge and value >= old[1]):
                         continue

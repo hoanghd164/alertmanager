@@ -260,6 +260,19 @@ class WebCheckYamlWithRules(WebCheckYaml):
         for needle in ("data-ycopy", "data-ypaste", "data-yapply", "with_rules: true"):
             self.assertIn(needle, js)
 
+    def test_static_endpoints_probe_redraws_panel_only(self):
+        """Every Probe click goes through probeAndShow (remembers the result, redraws #panel only, no page reload)."""
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-endpoints.js"), encoding="utf-8").read()
+        self.assertEqual(js.count("API.post('/api/endpoints/probe'"), 1)            # only inside probeAndShow
+        for needle in ("function probeAndShow", "withProbe(", "PROBED[", "probeAndShow(g.name, v.ep, false)", "probeAndShow(v.name, null, true)"):
+            self.assertIn(needle, js)
+        self.assertNotIn("location.reload", js)
+
+    def test_static_rule_form_has_no_drop_labels_field(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
+        self.assertNotIn("inp('drop'", js)
+        self.assertIn("delete d.drop_labels", js)
+
 
 class StaticImportModal(unittest.TestCase):
     def test_p_rules_calls_check_yaml_and_escapes(self):
