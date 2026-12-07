@@ -606,6 +606,8 @@
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
 "not probed yet": "chưa probe",
+"The probe answered, but the engine has not elected a leader yet. If this stays, check that the engine is running.": "Probe đã có phản hồi, nhưng engine chưa bầu leader. Nếu tình trạng này kéo dài, hãy kiểm tra engine có đang chạy không.",
+"probe OK · no leader elected yet": "probe OK · chưa bầu leader",
 "Also delete its history (events, baselines, silences aimed exactly at this rule). <b>This cannot be undone.</b>": "Xóa luôn lịch sử của rule (sự kiện, baseline, silence nhắm đúng rule này). <b>Không thể hoàn tác.</b>",
 "Hide labels (message only)": "Ẩn nhãn (chỉ trong tin nhắn)",
 "Safe: only shortens the message. To merge several series into one alert, use <span class=\"mono\">max by (...)</span> in the query.": "An toàn: chỉ làm tin ngắn lại. Muốn gộp nhiều series thành một alert, dùng <span class=\"mono\">max by (...)</span> trong query.",

@@ -28,8 +28,11 @@
       if (!GROUPS.length) return '<div class="empty card"><div class="big">🛰️</div>' + T('No datasource groups yet.') + '</div>';
       return GROUPS.map(function (g) {
         var lead = g.endpoints.filter(function (e) { return e.role === 'active'; })[0], a = admin();
+        var probedUp = !lead && g.endpoints.some(function (e) { var w = withProbe(g.name, e); return w.probed && w.state === 'up'; });
         return '<div class="card" style="margin-bottom:20px" data-g="' + esc(g.name) + '"><div class="card-head"><h3>' + esc(g.name) + '</h3>' +
-          (lead ? '<span class="badge b-ok">' + T('leader {a}', { a: esc(lead.addr) }) + '</span>' : '<span class="badge b-crit">' + T('no usable endpoint') + '</span>') + '<span class="sp"></span>' +
+          (lead ? '<span class="badge b-ok">' + T('leader {a}', { a: esc(lead.addr) }) + '</span>' :
+            probedUp ? '<span class="badge b-warn" title="' + esc(T('The probe answered, but the engine has not elected a leader yet. If this stays, check that the engine is running.')) + '">' + T('probe OK · no leader elected yet') + '</span>' :
+            '<span class="badge b-crit">' + T('no usable endpoint') + '</span>') + '<span class="sp"></span>' +
           '<button class="btn sm" data-ga="probe">' + icon('refresh') + ' ' + T('Probe') + '</button>' +
           (a ? '<button class="btn sm" data-ga="addep">' + icon('server') + ' ' + T('Add endpoint') + '</button><button class="btn sm" data-ga="editg">' + icon('rule') + ' ' + T('Edit group') + '</button><button class="btn sm" data-ga="delg" style="color:var(--crit)">' + icon('x') + ' ' + T('Delete') + '</button>' : '') + '</div>' +
           '<div class="row" style="flex-wrap:wrap;margin-bottom:10px;gap:6px"><span class="muted" style="font-size:12.5px">' + T('Canary:') + '</span>' + (g.canary.map(function (c) { return '<span class="pill">' + esc(c) + '</span>'; }).join('') || '<span class="muted">' + T('none — health only') + '</span>') + '</div>' +
