@@ -51,6 +51,7 @@ def add_parsers(P, r, n, e, sl, c):
     x.add_argument("id")
     x.add_argument("--to", metavar="NAME", help="receiver or group (default: the rule's own route)")
     x.add_argument("--band", metavar="KEY", help="level threshold or state key to use (default: the most severe)")
+    x.add_argument("--kind", choices=("alert", "resolved"), default="alert", help="message type; resolved shows a sample Duration (default: alert)")
     x.add_argument("--preview", action="store_true", help="only print the message, send nothing")
     x = P(r, "rm", "delete a rule (dry run unless --yes)")
     x.add_argument("id")
@@ -349,9 +350,9 @@ def rule(args, ctx, o):
                 o.p("  %s: %s" % (e["id"] or "?", e["error"]))
         return K.EXIT_ERR if res["errors"] else K.EXIT_OK
     if sub == "send-test":
-        pv = service.rule_send_test(ctx, args.id, "", band=args.band, preview=True)
+        pv = service.rule_send_test(ctx, args.id, "", band=args.band, preview=True, kind=args.kind)
         target = args.to or pv["default_target"]
-        res = pv if args.preview else service.rule_send_test(ctx, args.id, target, band=args.band)
+        res = pv if args.preview else service.rule_send_test(ctx, args.id, target, band=args.band, kind=args.kind)
         if o.json:
             o.dump(res)
         else:

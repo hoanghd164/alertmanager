@@ -838,11 +838,12 @@ def rule_simulate(ctx, rule_dict_or_id, values, interval=30, hold=None, route=Tr
             "rule": r.id, "interval": interval}
 
 
-def rule_send_test(ctx, rule_id, target, band=None, preview=False) -> Dict[str, Any]:
+def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert") -> Dict[str, Any]:
     """Render the real alert message of a rule (sample host, a value inside `band`) and send it to `target` now.
 
     An admin action: it is delivered even when send_msg is false (send_msg only gates alerts). The text starts with [TEST].
-    preview=True renders only. band = a key of rule.bands (default: the most severe one)."""
+    preview=True renders only. band = a key of rule.bands (default: the most severe one).
+    kind = "alert" or "resolved" (the Resolved message carries a sample Duration of 3h25m)."""
     from .events import Event
     from .notify import Notifier
     project = ctx.project()
@@ -863,15 +864,33 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False) -> Dict[str, 
         value = spec.lo
     else:
         value = float(band)
-    sim = sm_simulate(r, [value] * (max(1, int(-(-((getattr(r, "for_s", 0) or 0)) // 30))) + 1), 30, _sm_settings(project))
-    ev = next((e for row in sim for e in row.events if e.kind in ("alert", "band_up") and not e.quiet), None)
+    if kind not in ("alert", "resolved"):
+        raise _err("invalid", "kind must be alert or resolved")
+    n_bad = max(1, int(-(-((getattr(r, "for_s", 0) or 0)) // 30))) + 1
+    seq = [value] * n_bad
+    if kind == "resolved":
+        if r.kind == "states":
+            ok = next((x for x in r.states if not x.sev), None)
+            if ok is None:
+                raise _err("invalid", "rule '%s' has no OK state to resolve into" % r.id)
+            okv = ok.lo
+        else:
+            thr = [t for t, _s in r.levels]
+            h = float(getattr(r, "hysteresis", 0) or 0)
+            okv = (min(thr) - h - 1) if r.when in (">", ">=") else (max(thr) + h + 1)
+        seq += [okv] * (n_bad + 1)
+    sim = sm_simulate(r, seq, 30, _sm_settings(project))
+    kinds = ("resolved",) if kind == "resolved" else ("alert", "band_up")
+    ev = next((e for row in sim for e in row.events if e.kind in kinds and not e.quiet), None)
     if ev is None:
-        raise _err("invalid", "rule '%s' does not alert with value %s" % (r.id, value))
+        raise _err("invalid", "rule '%s' does not %s with value %s" % (r.id, "alert" if kind == "alert" else "resolve", value))
+    if kind == "resolved":
+        ev.vars["duration_s"] = 3 * 3600 + 25 * 60                   # a sample duration: the simulated loops last only minutes
     ev.grp = next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
     ev.labels = {"hostname": "test-host-01"}
     n = Notifier(project.notify, project.settings, ctx.clock)
     text = n.render(ev, r)
-    out = {"rule": r.id, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
+    out = {"rule": r.id, "kind": kind, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
            "bands": keys, "sent": False, "results": []}
     if not preview:
         out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]

@@ -432,6 +432,9 @@ class Routes(Base):
         self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": "zzz"}).status_code, 400)
         self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={}).status_code, 400)
         self.assertEqual(self.viewer().post("/api/rules/%s/send-test" % rid, json={"preview": True}).status_code, 403)
+        rs = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "kind": "resolved"}))
+        self.assertIn("Duration:", rs["text"])
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True, "kind": "x"}).status_code, 400)
         st = self.ok(self.admin.post("/api/rules/node-down/send-test", json={"preview": True}))      # a states rule works too
         self.assertTrue(st["text"] and st["bands"])
 

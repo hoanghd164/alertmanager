@@ -390,7 +390,7 @@ alm rule enable ID | disable ID              bật / tắt
 alm rule copy ID NEW_ID [--enable]           nhân bản (bản sao TẮT trừ khi có --enable, tránh báo trùng)
 alm rule import FILE|- [--overwrite]         nhập nhiều rule từ YAML (id đã có bị bỏ qua)
 alm rule export [ID...] [-o FILE] [--force]  in YAML (tất cả hoặc theo id); đích đã có thì cần --force
-alm rule send-test ID [--to NAME] [--band KEY] [--preview]   gửi THẬT một alert mẫu của rule tới receiver/group (bỏ qua send_msg=false)
+alm rule send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]   gửi THẬT một alert mẫu của rule tới receiver/group (bỏ qua send_msg=false)
 ```
 
 `set` đọc rule hiện tại, áp các cặp `KEY=VALUE`, rồi lưu qua đúng đường kiểm lint của web. `VALUE` được parse như YAML nên số, danh sách và map đều

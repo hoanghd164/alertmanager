@@ -489,7 +489,8 @@ def create_app(base=None, config_dir=None):
     def r_rule_send_test(ctx, rule_id):
         """Render a sample alert of the rule and (unless preview) really send it to a receiver/group: always, even with send_msg false."""
         d = body()
-        return service.rule_send_test(ctx, rule_id, str(d.get("target") or "")[:128], band=d.get("band"), preview=bool(d.get("preview")))
+        return service.rule_send_test(ctx, rule_id, str(d.get("target") or "")[:128], band=d.get("band"), preview=bool(d.get("preview")),
+                                      kind=str(d.get("kind") or "alert"))
 
     # ---- endpoints
     @api("/api/endpoints")

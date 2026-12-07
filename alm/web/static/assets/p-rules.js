@@ -216,18 +216,19 @@
   function sendTest(id) {
     var tgt = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
     API.post('/api/rules/' + API.enc(id) + '/send-test', { preview: true }, { quiet: true }).then(function (pv) {
+      var body = function (v, pvw) { var b = { band: v.band, kind: v.kind || 'alert' }; if (pvw) b.preview = true; else b.target = v.target; return b; };
       var show = function (m, v) {
         var o = m.querySelector('#stp'); if (!o) return;
-        API.post('/api/rules/' + API.enc(id) + '/send-test', { preview: true, band: v.band }, { quiet: true }).then(function (r) { o.textContent = r.text; }, function (e) { o.textContent = e.message || String(e); });
+        API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, true), { quiet: true }).then(function (r) { o.textContent = r.text; }, function (e) { o.textContent = e.message || String(e); });
       };
       formModal({ title: T('Send a test alert') + ' · ' + id, okLabel: T('Send now'),
         banner: T('Sends a sample alert of this rule (made-up host) to the chosen Telegram target right now. It is delivered even if “Send messages” is off, because an administrator asked for it. The text starts with [TEST].'),
-        values: { target: pv.default_target || (tgt[0] || [''])[0], band: pv.band },
-        fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'band', label: T('Level / state'), type: 'select', options: pv.bands.map(function (b) { return [b, b]; }), span: 2 }],
+        values: { target: pv.default_target || (tgt[0] || [''])[0], band: pv.band, kind: 'alert' },
+        fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }, { k: 'band', label: T('Level / state'), type: 'select', options: pv.bands.map(function (b) { return [b, b]; }), span: 2 }],
         extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
-        live: function (m, v) { if (v.band !== show.last) { show.last = v.band; if (show.last !== undefined && (show.n = (show.n || 0) + 1) > 1) show(m, v); } },
+        live: function (m, v) { var sig = v.band + '|' + v.kind; if (sig !== show.last) { show.last = sig; if (show.last !== undefined && (show.n = (show.n || 0) + 1) > 1) show(m, v); } },
         onSave: function (v) {
-          return API.post('/api/rules/' + API.enc(id) + '/send-test', { target: v.target, band: v.band }, { quiet: true }).then(function (r) {
+          return API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, false), { quiet: true }).then(function (r) {
             var bad = r.results.filter(function (x) { return !x.ok; });
             closeAll();
             if (bad.length) toast(T('Not sent: {d}', { d: bad.map(function (x) { return x.receiver + ' — ' + x.detail; }).join('; ') }), 'err');

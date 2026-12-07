@@ -203,6 +203,8 @@
 "Firing": "Firing",
 "First login.": "Đăng nhập lần đầu.",
 "Explain": "Giải thích",
+"Message type": "Loại tin",
+"Resolved (shows Duration)": "Resolved (có Duration)",
 "Send test…": "Gửi test…",
 "Send a test alert": "Gửi alert test",
 "Send now": "Gửi ngay",

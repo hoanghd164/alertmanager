@@ -100,7 +100,7 @@ Rule có lỗi lint thì không được ghi (`-v` xem từng lỗi). Cú pháp 
 |---|---|
 | **Test lab** → *Rule simulation*, hoặc **Rules** → rule → tab **Simulate**: chọn rule, nhập `65, 77x4, 74, 96x4, -x4, 65x4`, chạy<br>**Rules** → rule → **Test query**: chạy query **đã lưu** trên Prometheus thật | `alm rule simulate mem-used --values "65, 77x4, 74, 96x4, -x4, 65x4"`<br>`alm rule test mem-used` (query thật; thêm `--group G1`, `--all`) |
 
-**Gửi thử một alert mẫu ra Telegram để xem nội dung thật:** Web **Rules** → menu `⋯` của rule → **Send test…** (chọn nơi nhận, chọn mức/trạng thái, xem trước, bấm **Send now**); CLI `alm rule send-test mem-used --to ops [--band 80] [--preview]`. Tin được gửi **thật** kể cả khi `send_msg: false` (do admin chủ động), dùng host giả `test-host-01`, bắt đầu bằng `[TEST]`, không tạo alert và không đổi state. Chỉ admin dùng được.
+**Gửi thử một alert mẫu ra Telegram để xem nội dung thật:** Web **Rules** → menu `⋯` của rule → **Send test…** (chọn nơi nhận, chọn loại tin **Alert** hoặc **Resolved** (Resolved có dòng Duration mẫu 3h25m), chọn mức/trạng thái, xem trước, bấm **Send now**); CLI `alm rule send-test mem-used --to ops [--band 80] [--kind resolved] [--preview]`. Tin được gửi **thật** kể cả khi `send_msg: false` (do admin chủ động), dùng host giả `test-host-01`, bắt đầu bằng `[TEST]`, không tạo alert và không đổi state. Chỉ admin dùng được.
 
 Cú pháp giá trị: số, `NxK` lặp K lần, `-` là series vắng, `DOWN` là datasource chết. Mô phỏng chạy đúng state machine của engine, **không gửi tin** và không đụng state thật; cột `MESSAGE` chỉ là bản xem trước tin sẽ gửi. Thử nhiều rule cha–con: **Test lab** → *Scenario* hoặc `alm sim file.yml`.
 

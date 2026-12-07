@@ -221,6 +221,15 @@ class RuleSendTest(CliEnv):
         self.assertIn("Memory used", self.sent[0])
         self.assertIn("Critical", self.sent[0])            # default band = most severe
 
+    def test_resolved_kind_shows_duration(self):
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "team", "--kind", "resolved")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Resolved", self.sent[0])
+        self.assertIn("Duration: ", self.sent[0])
+        self.assertTrue(self.sent[0].startswith("[TEST] "))
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--preview")
+        self.assertNotIn("Duration", out)
+
     def test_band_and_errors(self):
         rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "team", "--band", "80")
         self.assertEqual(rc, 0, err)
