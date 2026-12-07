@@ -241,7 +241,8 @@ class Notifier(object):
         title = getattr(rule, "title", "") or getattr(rule, "id", "") or ev.rule_id
         title = render_template(title, ev, rule) or title          # {{ labels.x }} / {{ value }} ... work in the title too
         lines = ["---- %s ----" % title]
-        if self.show_group:
+        hidden = {str(x).strip().lower() for x in (getattr(rule, "hide_labels", None) or ())}
+        if self.show_group and "datasource_group" not in hidden:          # not a label: a fixed line, so hide_labels knows it by name too
             lines.append("Datasource_group: %s" % ev.grp)
         shown = self._shown(ev, rule)
         host = self._host(shown)

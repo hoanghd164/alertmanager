@@ -467,6 +467,12 @@ class HideLabelsAndGroupLine(Env):
         self.assertNotIn("Datasource_group", Notifier.render(n, ev, rule))
         rule.hide_labels = []
         self.assertIn("job=node", Notifier.render(n, ev, rule))
+        n.show_group = True
+        for name in ("datasource_group", "Datasource_Group"):          # a per-rule way to hide the fixed line, any case
+            rule.hide_labels = [name]
+            out = Notifier.render(n, ev, rule)
+            self.assertNotIn("Datasource_group", out, name)
+            self.assertIn("job=node", out)                              # other labels still shown
 
     def test_rule_key_and_setting_roundtrip(self):
         c = self.ctx()
