@@ -37,7 +37,7 @@
       '<div class="card"><div class="card-head"><h3>' + T('Alerts') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span>' +
       '<select class="select" id="frule"><option value="">' + T('All rules') + '</option></select><select class="select" id="fgrp"><option value="">' + T('All groups') + '</option></select>' +
       '<label class="search" style="width:220px;height:36px">' + icon('search') + '<input id="q" placeholder="' + esc(T('Filter rule, host, group')) + '" value="' + esc(st.q) + '"></label></div>' +
-      '<div class="row" id="selbar" hidden style="margin-bottom:12px;flex-wrap:wrap"><b id="seln"></b><button class="btn sm" id="bulk">' + icon('mute') + ' ' + T('Silence selected') + '</button><button class="btn sm ghost" id="clr">' + T('Clear selection') + '</button></div>' +
+      '<div class="row" id="selbar" hidden style="margin-bottom:12px;flex-wrap:wrap"><b id="seln"></b><button class="btn sm" id="bulk">' + icon('mute') + ' ' + T('Silence selected') + '</button><button class="btn sm" id="breset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset selected') + '</button><button class="btn sm ghost" id="clr">' + T('Clear selection') + '</button></div>' +
       '<div class="tablewrap" id="tbl">' + skeleton(8, 6) + '</div><div class="pager" id="pager"></div></div>';
     hydrate(c);
     API.get('/api/rules', null, { quiet: true }).then(function (rs) { document.getElementById('frule').insertAdjacentHTML('beforeend', rs.map(function (r) { return '<option value="' + esc(r.id) + '">' + esc(r.id) + '</option>'; }).join('')); });
@@ -54,6 +54,22 @@
       var cb = e.target.closest('[data-sel]');
       if (cb) { if (cb.checked) { st.sel[cb.dataset.sel] = st.items.filter(function (a) { return a.id === cb.dataset.sel; })[0]; } else delete st.sel[cb.dataset.sel]; selBar(); return; }
       var r = e.target.closest('tr[data-id]'); if (r) openAlert(r.dataset.id);
+    };
+    /* forget the selected alerts: the engine re-evaluates on its next loop (no cron needed). Still-bad series come back as NEW alerts and are
+       sent after the rule's `for`; leftovers whose series no longer exists simply disappear. No message is sent for the forgotten ones. */
+    document.getElementById('breset').onclick = function () {
+      var items = Object.keys(st.sel).map(function (k) { return st.sel[k]; }).filter(Boolean);
+      if (!items.length) return;
+      confirmBox(T('Reset {n} alerts?', { n: num(items.length) }),
+        T('Their state is forgotten on the engine’s next loop, with <b>no message</b> (no Resolved). Series whose metric is still bad come back as <b>new alerts</b> and are sent after the rule’s <b>for</b>; leftovers whose series no longer exists simply disappear.'),
+        function () {
+          Promise.all(items.map(function (a) { return API.post('/api/alerts/' + API.enc(a.id) + '/reset', {}, { quiet: true }).then(function () { return 1; }, function () { return 0; }); })).then(function (rs) {
+            var ok = rs.reduce(function (x, y) { return x + y; }, 0);
+            st.sel = {};
+            toast(T('{n} reset queued · the engine applies it on its next loop', { n: num(ok) }) + (ok < items.length ? ' · ' + T('{n} failed', { n: num(items.length - ok) }) : ''), ok < items.length ? 'err' : '');
+            go(); setTimeout(go, 35000);
+          });
+        }, T('Reset'));
     };
     document.getElementById('bulk').onclick = function () {
       var items = Object.keys(st.sel).map(function (k) { return st.sel[k]; }).filter(Boolean);

@@ -336,6 +336,8 @@ class WebCheckYamlWithRules(WebCheckYaml):
         for needle in ("id=\"dreset\"", "/reset", "alm:alerts-changed"):
             self.assertIn(needle, c)
         self.assertIn("alm:alerts-changed", p)
+        for needle in ("id=\"breset\"", "document.getElementById('breset').onclick", "/reset"):         # the bulk "Reset selected" in the selection bar
+            self.assertIn(needle, p)
 
     def test_static_rule_delete_uses_params_and_updates_the_list_at_once(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
