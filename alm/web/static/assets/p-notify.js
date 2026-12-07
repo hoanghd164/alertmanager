@@ -3,7 +3,25 @@
   var TAB = 'bots', N = null;
   var KIND = { bots: 'bot', receivers: 'receiver', groups: 'group', contacts: 'contact' };
   var used = function (id) { return (N.used_by && N.used_by[id]) || []; };
-  var usedHtml = function (id) { var u = used(id); return u.length ? '<span class="pill">' + T('{n} use(s)', { n: num(u.length) }) + '</span>' : '<span class="muted">—</span>'; };
+  /* "N use(s)" is a button (data-act="used"): it opens the list of what references the name; the tooltip shows the names too */
+  var usedHtml = function (id) {
+    var u = used(id);
+    return u.length ? '<button type="button" class="pill" data-act="used" style="cursor:pointer" title="' + esc(u.join(', ')) + '">' + T('{n} use(s)', { n: num(u.length) }) + ' ▸</button>' : '<span class="muted">—</span>';
+  };
+  var SETTING_NAMES = { datasource_notify: 'Datasource notices go to', healthcheck: 'Health check message', rule_defaults: 'Rule defaults (default notify)' };
+  function showUsed(id) {
+    var by = { rule: [], setting: [], group: [], receiver: [] };
+    used(id).forEach(function (w) { var i = String(w).indexOf(':'), k = String(w).slice(0, i), n = String(w).slice(i + 1); (by[k] || (by[k] = [])).push(n); });
+    var block = function (title, items) { return items.length ? '<div class="sec-title" style="margin-top:14px">' + esc(title) + ' · ' + num(items.length) + '</div><div class="row" style="flex-wrap:wrap;gap:6px">' + items.join('') + '</div>' : ''; };
+    var html = block(T('Rules'), by.rule.map(function (r) { return '<a class="pill" href="rules.html?edit=' + esc(API.enc(r)) + '">' + esc(r) + '</a>'; })) +
+      block(T('Settings'), by.setting.map(function (s) { return '<a class="pill" href="settings.html">' + esc(SETTING_NAMES[s] ? T(SETTING_NAMES[s]) : s) + '</a>'; })) +
+      block(T('Groups'), by.group.map(function (g) { return '<span class="pill">' + esc(g) + '</span>'; })) +
+      block(T('Receivers'), by.receiver.map(function (r) { return '<span class="pill">' + esc(r) + '</span>'; }));
+    var m = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(T('“{n}” is used by', { n: id })) + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+      '<div class="muted" style="font-size:13px">' + T('A name in use cannot be deleted: change these first.') + '</div>' + html +
+      '<div class="row" style="margin-top:16px;justify-content:flex-end"><button class="btn" data-x>' + T('Close') + '</button></div>');
+    m.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
+  }
   var admin = function () { return isAdmin(); };
   var acts = function (items) { return admin() ? rowMenu(items) : rowMenu(items.filter(function (i) { return i[1] === 'test' || i[1] === 'check'; })); };
 
@@ -91,6 +109,7 @@
     document.getElementById('tbl').onclick = function (e) {
       var tr = e.target.closest('tr[data-id]'); if (!tr) return; var id = tr.dataset.id, a = e.target.closest('[data-act]'), what = a ? a.dataset.act : (admin() ? 'edit' : '');
       if (what === 'check') { API.post('/api/notify/check', { id: id }).then(function (r) { toast(id + ': ' + (r.ok ? T('getMe OK') : r.detail), r.ok ? '' : 'err'); }); return; }
+      if (what === 'used') return showUsed(id);
       if (what === 'test') return sendTest(id);
       if (what === 'edit') return form(KIND[TAB], id);
       if (what === 'del') {

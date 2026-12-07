@@ -293,6 +293,16 @@ class WebCheckYamlWithRules(WebCheckYaml):
         v = Client(self.app, "viewer", VIEWER_PW)
         self.assertEqual(v.post("/api/alerts/disk~nope~G1/reset", json={}).status_code, 403)
 
+    def test_static_notify_used_by_opens_a_list(self):
+        d = os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets")
+        js = open(os.path.join(d, "p-notify.js"), encoding="utf-8").read()
+        for needle in ("data-act=\"used\"", "function showUsed", "what === 'used'", "rules.html?edit="):
+            self.assertIn(needle, js)
+        vi = open(os.path.join(d, "i18n.js"), encoding="utf-8").read()
+        self.assertIn("Rule defaults (default notify)", vi)                  # a runtime-translated label (T of a variable): not covered by the literal scan
+        notify = self.admin.get("/api/notify").get_json()
+        self.assertIn("used_by", notify)                                      # the API already lists who references each name
+
     def test_static_settings_datasource_notify_is_a_select(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8").read()
         self.assertIn("T('Datasource notices go to'), T('Receiver or group that hears about leader switches.'), 'notify']", js)      # not a free-text field
