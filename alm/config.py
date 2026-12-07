@@ -2062,7 +2062,7 @@ def _clean(o, keep_none=False):
 def _qs(o):
     """A str the writer CREATES that yaml.safe_load (the engine's loader) would read back as another type
     (yes, on, 10:30, 0123, ~, '') becomes a double-quoted scalar. Everything else is returned as is."""
-    if type(o) is str and not _safe_str(o):
+    if type(o) is str and (not _safe_str(o) or o in WHEN_OPS):      # `when` operators are always quoted (<= is legal bare YAML, but easy to misread)
         from ruamel.yaml.scalarstring import DoubleQuotedScalarString
         return DoubleQuotedScalarString(o)
     return o
