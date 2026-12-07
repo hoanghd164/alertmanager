@@ -334,7 +334,9 @@ Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
 ## 11. `hide_labels`, `show_labels`, `rename_labels`, `max_series`
 
 - `show_labels`: label in thành **dòng riêng** của tin (`Path: /etc/nginx/cert.pem`), sau dòng `Hostname:`/`Labels:`. Tên phải đúng bằng
-  tên label của metric. Trên web, form rule có nút **Dò label** (Detect labels) dưới ô query: chạy query một lần trên Prometheus thật và liệt kê
+  tên label của metric. Quy tắc dòng đầu: series có label host (`hostname`, `host`, `node`, `nodename`, `instance`, theo thứ tự đó) thì in
+  `Hostname: <giá trị>` và **không** in `Labels:`; không có label host nào thì in `Labels:` liệt kê các label còn lại. Nếu chính label host
+  được chọn làm dòng riêng (ví dụ `instance`) thì nó in ở dòng riêng (`Instance: ...`) thay cho `Hostname:`, và vẫn không in `Labels:`. Trên web, form rule có nút **Dò label** (Detect labels) dưới ô query: chạy query một lần trên Prometheus thật và liệt kê
   các label có thật thành chip để bấm chọn cho cả **Extra lines (show labels)** lẫn **Hide labels**, nên không gõ sai tên.
   Tab **Preview** bên phải form hiện đúng nội dung tin sẽ nhận (series thật nếu đã dò label, không thì host giả) và cập nhật khi bạn sửa form.
 - `hide_labels`: label **chỉ ẩn khỏi tin nhắn** (dòng `Hostname:` / `Labels:`), ví dụ `[job, instance]`. Không đổi định danh series

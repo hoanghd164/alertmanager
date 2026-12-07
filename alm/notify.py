@@ -246,11 +246,12 @@ class Notifier(object):
             lines.append("Datasource_group: %s" % ev.grp)
         shown = self._shown(ev, rule)
         extra = [n for n in (getattr(rule, "show_labels", None) or ()) if (ev.labels or {}).get(n) not in (None, "")]
+        host_key = next((k for k in HOST_LABELS if shown.get(k)), None)   # decided BEFORE the extra lines are taken out of `shown`
         if extra:                                                          # printed as their own lines, so not repeated in `Labels:`
             shown = {k: v for k, v in shown.items() if k not in extra}
-        host = self._host(shown)
-        if host:
-            lines.append("Hostname: %s" % host)
+        if host_key is not None:
+            if host_key not in extra:                                      # a host label picked as an extra line is printed there instead
+                lines.append("Hostname: %s" % ev.labels[host_key])
         elif shown or not extra:
             lines.append("Labels: %s" % self._labels_str(shown, getattr(rule, "rename_labels", None)))
         for n in extra:

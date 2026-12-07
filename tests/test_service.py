@@ -482,6 +482,30 @@ class HideLabelsAndGroupLine(Env):
             self.assertNotIn("Datasource_group", out, name)
             self.assertIn("job=node", out)                              # other labels still shown
 
+    def test_host_label_as_an_extra_line_keeps_the_labels_dump_off(self):
+        """A series with an `instance` label prints `Hostname:`; picking `instance` as an extra line must not make the message
+        fall back to the long `Labels:` line (the host label was taken out of the list before it was looked for)."""
+        from alm.notify import Notifier
+        from types import SimpleNamespace as N
+        ev = N(kind="alert", rule_id="r", grp="COMMON", skey="k", severity="critical", value=5.0, band="5", quiet=False, receivers=[],
+               labels={"cluster": "C1", "cn": "*.x.vn", "instance": "NGINX-1", "job": "node", "path": "/p"}, vars={})
+        rule = N(id="r", title="T", unit="d", runbook="", message="m", rename_labels={}, contacts=[], hide_labels=[], show_labels=[])
+        n = Notifier.__new__(Notifier)
+        n.show_group = False
+        out = Notifier.render(n, ev, rule)
+        self.assertIn("Hostname: NGINX-1", out)
+        self.assertNotIn("Labels:", out)
+        rule.show_labels = ["path", "cn", "instance"]
+        out = Notifier.render(n, ev, rule)
+        self.assertNotIn("Labels:", out)                                  # still no dump of cluster/job/...
+        self.assertNotIn("Hostname:", out)                                # not printed twice
+        self.assertIn("Instance: NGINX-1", out)
+        self.assertIn("Path: /p", out)
+        rule.show_labels = ["path"]
+        self.assertIn("Hostname: NGINX-1", Notifier.render(n, ev, rule))
+        ev.labels = {"cluster": "C1", "job": "node"}                      # no host label at all: the dump is the fallback
+        self.assertIn("Labels: cluster=C1, job=node", Notifier.render(n, ev, rule))
+
     def test_rule_key_and_setting_roundtrip(self):
         c = self.ctx()
         r = s.rule(c, "disk")
