@@ -1411,7 +1411,11 @@ def _update_ds(ctx, fn):
         res = cfgmod.update_datasources(ctx.dir, fn)
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
-    _post_reload(ctx)
+    if _post_reload(ctx) is not None:                       # a new/changed endpoint should be probed and a leader elected right away,
+        try:                                                # not after the next probe_interval
+            ctx.db_rw().control_post("probe_now", {}, now=ctx.now())
+        except Exception:
+            pass
     return res
 
 

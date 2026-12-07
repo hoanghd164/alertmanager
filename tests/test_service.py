@@ -415,6 +415,17 @@ class AlertSendTest(Env):
         self.assertEqual(code_of(s.alert_send_test, c, a["id"], "nobody"), "not_found")
 
 
+class EndpointAddProbesNow(Env):
+    def test_adding_an_endpoint_asks_the_engine_to_probe_now(self):
+        self.tick(1)
+        c = self.ctx()
+        s.endpoint_save(c, "G1", {"addr": "10.0.0.9:9090"})
+        kinds = [r["kind"] for r in self.db.control_poll()]
+        self.assertIn("reload", kinds)
+        self.assertIn("probe_now", kinds)
+        self.assertLess(kinds.index("reload"), kinds.index("probe_now"))        # reload first, so the new endpoint exists when probing
+
+
 class RuleSamples(Env):
     def test_samples_lint_clean_and_hide_labels_empty(self):
         import yaml

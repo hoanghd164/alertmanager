@@ -606,6 +606,7 @@
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
 "not probed yet": "chưa probe",
+"The engine of this project is not running, so endpoint states are not updated. Start it (alm-supervisor) — use Probe to test an endpoint meanwhile.": "Engine của project này không chạy nên trạng thái endpoint không được cập nhật. Hãy bật nó (alm-supervisor); trong lúc đó dùng Probe để thử endpoint.",
 "The probe answered, but the engine has not elected a leader yet. If this stays, check that the engine is running.": "Probe đã có phản hồi, nhưng engine chưa bầu leader. Nếu tình trạng này kéo dài, hãy kiểm tra engine có đang chạy không.",
 "probe OK · no leader elected yet": "probe OK · chưa bầu leader",
 "Also delete its history (events, baselines, silences aimed exactly at this rule). <b>This cannot be undone.</b>": "Xóa luôn lịch sử của rule (sự kiện, baseline, silence nhắm đúng rule này). <b>Không thể hoàn tác.</b>",

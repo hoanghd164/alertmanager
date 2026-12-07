@@ -2,7 +2,7 @@
   'use strict';
   var T_ = 'ds', GROUPS = [], epRe = /^[\w.-]+:\d{2,5}$/, HG = '', DAYS = 30;
   /* result of the last Probe click per endpoint ("group|addr"): the page shows it at once, the engine's own state catches up later */
-  var PROBED = {};
+  var PROBED = {}, POLL_T = 0, POLL_N = 0;
   function withProbe(g, e) {
     var p = PROBED[g + '|' + e.addr];
     if (!p || e.role === 'maint' || !(e.state === 'unknown' || Date.now() - p.t < 60000)) return e;   // the engine's state wins once it knows the endpoint
@@ -26,7 +26,12 @@
     return API.get('/api/endpoints').then(function (r) {
       GROUPS = r.groups;
       if (!GROUPS.length) return '<div class="empty card"><div class="big">🛰️</div>' + T('No datasource groups yet.') + '</div>';
-      return GROUPS.map(function (g) {
+      /* endpoints the engine has not probed yet (just added): re-read the panel every 5 s, at most 12 times, no page reload */
+      var unk = GROUPS.some(function (g) { return g.endpoints.some(function (e) { return e.state === 'unknown' && e.role !== 'maint'; }); });
+      clearTimeout(POLL_T);
+      if (unk && r.engine_alive && POLL_N < 12) { POLL_N++; POLL_T = setTimeout(function () { if (T_ === 'ds' && !document.hidden) refreshPanel(); }, 5000); } else if (!unk) POLL_N = 0;
+      var banner = r.engine_alive ? '' : '<div class="banner crit" style="margin-bottom:14px">' + icon('alert') + '<div>' + T('The engine of this project is not running, so endpoint states are not updated. Start it (alm-supervisor) — use Probe to test an endpoint meanwhile.') + '</div></div>';
+      return banner + GROUPS.map(function (g) {
         var lead = g.endpoints.filter(function (e) { return e.role === 'active'; })[0], a = admin();
         var probedUp = !lead && g.endpoints.some(function (e) { var w = withProbe(g.name, e); return w.probed && w.state === 'up'; });
         return '<div class="card" style="margin-bottom:20px" data-g="' + esc(g.name) + '"><div class="card-head"><h3>' + esc(g.name) + '</h3>' +
@@ -112,6 +117,7 @@
 
   /* probe a group (or all), remember the result and redraw only the panel: no page reload */
   function probeAndShow(group, addr, quiet) {
+    POLL_N = 0;                                             // a fresh action restarts the wait for the engine
     return API.post('/api/endpoints/probe', group ? { group: group } : {}).then(function (r) {
       var t = Date.now();
       r.groups.forEach(function (g) { g.endpoints.forEach(function (e) { PROBED[g.name + '|' + e.addr] = { state: e.state, latency_ms: e.latency_ms, err: e.err, canary_ok: e.canary_ok, canary_total: e.canary_total, t: t }; }); });
