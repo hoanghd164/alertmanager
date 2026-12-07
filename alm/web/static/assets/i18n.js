@@ -606,6 +606,7 @@
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
 "waiting for the engine": "đang chờ engine",
+"Real labels from your query (group {g}). That series is healthy right now (value {v}), so the value shown is a sample of the highest level.": "Label thật từ query của bạn (group {g}). Series đó hiện đang khoẻ (giá trị {v}) nên giá trị hiển thị là giá trị mẫu của mức cao nhất.",
 "A made-up host. Press Detect labels (under the query) to preview with a real series.": "Host giả. Bấm Detect labels (dưới ô query) để xem trước bằng một series thật.",
 "Detect labels": "Dò label",
 "Each label picked here becomes its own line in the message, for example <span class=\"mono\">Path: /etc/nginx/...</span>.": "Mỗi label chọn ở đây thành một dòng riêng trong tin, ví dụ <span class=\"mono\">Path: /etc/nginx/...</span>.",

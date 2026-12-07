@@ -1091,6 +1091,11 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
         else:
             labels, source = first[0], "live-labels"          # healthy series: real labels, sample value of the chosen band
     real = value is not None
+    if real and source == "sample" and rule_obj is not None and labels is not None:
+        # the editor's preview of a real series: when it is healthy right now (no band), keep its labels but show the sample value of
+        # the chosen band instead of failing (a healthy cert, a quiet disk ... still tells how the alert would look)
+        if classify(r, labels, float(value)) is None:
+            value, real, source = None, False, "live-labels"
     if real:                                               # a real series: its own value decides the band
         value = float(value)
         rb = classify(r, labels or {}, value)
@@ -1148,7 +1153,7 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     n = Notifier(project.notify, project.settings, ctx.clock)
     text = n.render(ev, r)
     out = {"rule": r.id, "kind": kind, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
-           "bands": keys, "sent": False, "results": [], "source": source if labels is None or source != "sample" else "live"}
+           "bands": keys, "sent": False, "results": [], "source": source if labels is None or source != "sample" else ("live" if real else "live-labels")}
     if not preview:
         out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]
         out["sent"] = any(x["ok"] for x in out["results"])

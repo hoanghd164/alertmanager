@@ -217,7 +217,8 @@
     function previewPane() {
       if (ro) return '<div class="muted">' + T('The message preview is available to administrators.') + '</div>';
       var live = DET && DET.sample && DET.key === detKey();
-      var note = live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
+      var note = live && PV.source === 'live-labels' ? T('Real labels from your query (group {g}). That series is healthy right now (value {v}), so the value shown is a sample of the highest level.', { g: DET.group, v: fmtVal(DET.sample.value) }) :
+        live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
         (DET ? T('The query or groups changed since the labels were detected: press Detect labels again for a real series.') : T('A made-up host. Press Detect labels (under the query) to preview with a real series.'));
       return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
         '<span class="muted" style="font-size:12px">' + T('Updates as you type. Nothing is sent.') + '</span></div>' +

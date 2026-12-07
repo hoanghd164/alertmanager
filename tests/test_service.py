@@ -803,6 +803,13 @@ class LiveCalls(Env):
         self.assertEqual(det["sample"]["labels"]["host"], "a")
         self.assertEqual(code_of(s.rule_detect_labels, c, "   "), "invalid")
         self.assertEqual(code_of(s.rule_detect_labels, c, "up", "("), "invalid")
+        # the sample series is HEALTHY (value in no band): the preview keeps its real labels and shows the sample value of a band
+        healthy = dict(s.rule(c, "disk")["rule"], id="unsaved-ok", show_labels=["mountpoint"])
+        pv = s.rule_preview(c, healthy, labels={"host": "b", "job": "j", "mountpoint": "/"}, value=10.0, grp="G1")
+        self.assertTrue(pv["ok"], pv)
+        self.assertEqual(pv["source"], "live-labels")
+        self.assertIn("Mountpoint: /", pv["text"])
+        self.assertNotIn("test-host-01", pv["text"])
         d = dict(s.rule(c, "disk")["rule"], id="unsaved-new", show_labels=["mountpoint"], hide_labels=["job"], message="{{ labels.host }}")
         pv = s.rule_preview(c, d, labels=det["sample"]["labels"], value=det["sample"]["value"], grp=det["group"])
         self.assertTrue(pv["ok"], pv)
