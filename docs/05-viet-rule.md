@@ -38,6 +38,7 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 | `message` | | tên state hoặc `value unit` | mẫu nội dung, §11 |
 | `resolved_message` | | `Back to normal` | mẫu nội dung cho Resolved |
 | `hide_labels` | | `[]` | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn). `drop_labels` cũ vẫn đọc được nhưng chỉ còn là bí danh của key này, kèm cảnh báo lint |
+| `show_labels` | | `[]` | label in thành **dòng riêng** của tin theo thứ tự khai báo, ví dụ `[path, cn]` cho `Path: /etc/...` và `Cn: *.x.tech`; series không có label đó thì bỏ qua; label đã in riêng không lặp lại ở dòng `Labels:` |
 | `rename_labels` | | `{}` | **chưa có tác dụng** (đọc vào, engine không dùng; xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)) |
 | `overrides` | | | ngưỡng khác theo label, §5 (chỉ levels) |
 | `band_change` | | `notify_band_change` | `up_only`/`improving`/`both` |
@@ -330,8 +331,12 @@ Placeholder lạ: ra chuỗi rỗng (lint cảnh báo). Lưu ý: lint còn chấ
 Không khai `message`: dùng tên state, hoặc `<value> <unit>`. Tin `nodata`, `flap_muted` dùng câu cố định.
 Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
 
-## 11. `hide_labels`, `rename_labels`, `max_series`
+## 11. `hide_labels`, `show_labels`, `rename_labels`, `max_series`
 
+- `show_labels`: label in thành **dòng riêng** của tin (`Path: /etc/nginx/cert.pem`), sau dòng `Hostname:`/`Labels:`. Tên phải đúng bằng
+  tên label của metric. Trên web, form rule có nút **Dò label** (Detect labels) dưới ô query: chạy query một lần trên Prometheus thật và liệt kê
+  các label có thật thành chip để bấm chọn cho cả **Extra lines (show labels)** lẫn **Hide labels**, nên không gõ sai tên.
+  Tab **Preview** bên phải form hiện đúng nội dung tin sẽ nhận (series thật nếu đã dò label, không thì host giả) và cập nhật khi bạn sửa form.
 - `hide_labels`: label **chỉ ẩn khỏi tin nhắn** (dòng `Hostname:` / `Labels:`), ví dụ `[job, instance]`. Không đổi định danh series
   hay dữ liệu lưu trong DB nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong `message`/`title` vẫn dùng được cho label bị ẩn.
 - Khoá cũ `drop_labels` đã **bỏ**: vẫn đọc được (kể cả `rule_defaults.drop_labels`) nhưng chỉ còn là bí danh của `hide_labels`, kèm cảnh báo lint.

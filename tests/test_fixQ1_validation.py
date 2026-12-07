@@ -260,6 +260,26 @@ class WebCheckYamlWithRules(WebCheckYaml):
         for needle in ("data-ycopy", "data-ypaste", "data-yapply", "with_rules: true"):
             self.assertIn(needle, js)
 
+    def test_preview_and_detect_endpoints(self):
+        import yaml
+        base = rule(id="prev-new", query="up")
+        base["show_labels"] = ["path"]
+        r = self.admin.post("/api/rules/preview", json={"rule": base, "labels": {"host": "h1", "path": "/etc/x.pem"}, "value": 1}).get_json()
+        self.assertTrue(r.get("ok") or r.get("errors"), r)                              # always a verdict, never a 500
+        bad = self.admin.post("/api/rules/preview", json={"rule": dict(base, query="")}).get_json()
+        self.assertFalse(bad["ok"])
+        self.assertEqual(self.admin.post("/api/rules/preview", json={"rule": "x"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/preview", json={"rule": dict(base, show_labels="path")}).status_code, 400)   # a list is required
+        self.assertEqual(self.admin.post("/api/rules/detect-labels", json={"query": "   "}).status_code, 400)
+        v = Client(self.app, "viewer", VIEWER_PW)
+        self.assertEqual(v.post("/api/rules/preview", json={"rule": base}).status_code, 403)
+        self.assertEqual(v.post("/api/rules/detect-labels", json={"query": "up"}).status_code, 403)
+
+    def test_static_rule_editor_has_preview_and_pickers(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
+        for needle in ("data-detect", "data-pk", "/api/rules/preview", "/api/rules/detect-labels", "data-t=\"preview\"", "pk_show", "pk_hide", "show_labels"):
+            self.assertIn(needle, js)
+
     def test_static_endpoints_probe_redraws_panel_only(self):
         """Every Probe click goes through probeAndShow (remembers the result, redraws #panel only, no page reload)."""
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-endpoints.js"), encoding="utf-8").read()

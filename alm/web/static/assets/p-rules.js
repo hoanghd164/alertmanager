@@ -38,7 +38,7 @@
   /* ---------------- editor ---------------- */
   function blank() {
     return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
-      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', hide_labels: [] };
+      depends_on: [], match_on: [], notify: DEFMAP ? { 'default': Object.keys(NOTIFY.groups)[0] || '' } : (Object.keys(NOTIFY.groups)[0] || ''), contacts: [], runbook: '', message: '', resolved_message: '', hide_labels: [], show_labels: [] };
   }
   function lk(o, key) {                                   // case-insensitive key lookup
     var r; Object.keys(o).forEach(function (k) { if (String(k).toLowerCase() === key && r === undefined) r = o[k]; }); return r;
@@ -47,7 +47,7 @@
     var isStates = !!d.states && !d.levels;
     var m = { id: d.id, title: d.title, enable: d.enable !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
       'for': d['for'] || '2m', repeat: zero(d.repeat), every: d.every || '30s', groups: d.groups || '.*', on_absent: (d.on_absent && d.on_absent.mode) || 'nodata', expire: (d.on_absent && d.on_absent.expire) || '1d',
-      hide: (d.hide_labels || []).concat((d.drop_labels || []).filter(function (x) { return (d.hide_labels || []).indexOf(x) < 0; })).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
+      hide: (d.hide_labels || []).concat((d.drop_labels || []).filter(function (x) { return (d.hide_labels || []).indexOf(x) < 0; })).join(', '), show: (d.show_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
       notify_crit: (d.notify && typeof d.notify === 'object' && lk(d.notify, 'critical')) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
     if (typeof d.notify === 'string') m.notify = d.notify;
     if (d.levels) Object.keys(d.levels).forEach(function (t) { m.levels.push({ t: t, s: d.levels[t] }); });
@@ -96,12 +96,17 @@
     d.contacts = m.contacts.slice(); d.runbook = m.runbook; d.message = m.message;
     delete d.drop_labels;                                   // removed key: saving converts it into hide_labels
     d.hide_labels = String(m.hide).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    d.show_labels = String(m.show).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
     return d;
   }
 
   function openEditor(src, mode, tab0) {                  // mode: new | edit | dup
-    var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'yaml', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
+    var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'preview', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
     var pasteOpen = false, pasteTxt = '', pasteMsg = '', pasteBad = false;
+    /* detected labels of the query (one live query, nothing stored) and the live message preview */
+    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvKind = 'alert', pvSeq = 0;
+    var detKey = function () { return m.query.trim() + '|' + m.groups; };
+    var splitList = function (s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
     var admin = isAdmin(), ro = !admin;
     if (mode === 'dup') { m.id = m.id + '-copy'; m.title = m.title + ' (copy)'; }
     var others = LIST.filter(function (x) { return x.id !== orig; }).map(function (x) { return [x.id, x.id]; });
@@ -124,6 +129,7 @@
       "groups": ["groups", T("Regex matched against the whole datasource group (cluster) name. `.*` = every group; `CEPH-.*` = only the Ceph clusters. The rule is evaluated once per matching group.")],
       "on_absent": ["on_absent.mode", T("What to do when a series that was bad disappears (exporter down, host removed, label changed). nodata: keep the alert open and send \"No data\". resolve: treat it as recovered.")],
       "expire": ["on_absent.expire", T("A No-data entry is closed silently (no message) after this long, so removed hosts do not stay open forever. Default 24h.")],
+      "show": ["show_labels", T("Labels printed as their own line of the message, in the order given, for example path gives a line Path: /etc/nginx/cert.pem. A label the series does not have is skipped. Pick them from the detected labels so the name is always right.")],
       "hide": ["hide_labels", T("Labels left out of the message, for example job or prometheus, to keep it short. Only the text changes: the alert keeps all its labels, so editing this is always safe, and {{ labels.x }} in the message still works for hidden labels. Add datasource_group to also hide the Datasource_group line for this rule (the Settings switch does it for every rule).")],
       "depends_on": ["depends_on", T("Parent rules. While a parent is pending or firing for the same target (see match_on) in the same group, this rule's messages are held, so you get one \"Node down\" instead of fifty child alerts.")],
       "match_on": ["match_on", T("Labels that must be equal on parent and child to count as the same target, for example hostname. Both rules must still carry the label.")],
@@ -149,6 +155,7 @@
           '<div class="hint' + (pasteBad ? ' err' : '') + '" id="ypm" style="margin-top:6px" aria-live="polite">' + esc(pasteMsg) + '</div></div>' : '');
     }
     function right() {
+      if (tab === 'preview') return previewPane();
       if (tab === 'yaml') return yamlTools() + (L.errors.length ? '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('The rule has {n} error(s): see the Lint tab.', { n: num(L.errors.length) }) + '</div></div>' : '') + yamlBlock(L.yaml || T('(nothing to show yet)'));
       if (tab === 'lint') {
         var h = L.errors.map(function (x) { return '<div class="it e">' + icon('alert') + '<div><b>' + T('Error') + '</b> ' + esc(x) + '</div></div>'; }).join('') + L.warnings.map(function (x) { return '<div class="it w">' + icon('alert') + '<div><b>' + T('Warning') + '</b> ' + esc(x) + '</div></div>'; }).join('');
@@ -169,6 +176,55 @@
       return API.post('/api/rules/lint', { rule: toDict(m, base), orig_id: orig }, { quiet: true }).then(function (r) { if (my !== seq) return; L = r; upd(); }, function () { /* server down: keep old result */ });
     }
     var lintSoon = debounce(lint, 400);
+
+    /* ---- label pickers (Hide / Extra lines): chips of the labels the metric really has, so a name is never mistyped ---- */
+    function pickNames(k) {
+      var all = DET ? DET.labels.map(function (x) { return x.name; }) : [];
+      if (k === 'hide' && all.indexOf('datasource_group') < 0) all.push('datasource_group');      // the fixed Datasource_group line has no label
+      splitList(m[k]).forEach(function (c) { if (all.indexOf(c) < 0) all.push(c); });             // names typed by hand stay visible
+      return all;
+    }
+    function pickHtml(k) {
+      var cur = splitList(m[k]), names = pickNames(k), sample = {};
+      if (DET) DET.labels.forEach(function (x) { sample[x.name] = x.sample; });
+      if (!DET) return '<span class="muted" style="font-size:12px">' + T('Press “Detect labels” (under the query) to pick from the labels your metric really has.') + '</span>' +
+        names.map(function (n) { return '<button type="button" class="chip ' + (cur.indexOf(n) >= 0 ? 'on' : '') + '" data-pk="' + k + '" data-v="' + esc(n) + '"' + dis + '>' + esc(n) + '</button>'; }).join('');
+      return names.map(function (n) { return '<button type="button" class="chip ' + (cur.indexOf(n) >= 0 ? 'on' : '') + '" data-pk="' + k + '" data-v="' + esc(n) + '" title="' + esc(sample[n] === undefined ? '' : n + ' = ' + sample[n]) + '"' + dis + '>' + esc(n) + '</button>'; }).join('');
+    }
+    function refreshPick(k) { var o = document.getElementById('pk_' + k); if (o) o.innerHTML = pickHtml(k); }
+    function setDet() {
+      var o = document.getElementById('dtm'); if (o) o.textContent = detBusy ? '…' : detMsg;
+      var b = document.querySelector('[data-detect]'); if (b) b.disabled = detBusy;
+    }
+    function detect() {
+      if (!m.query.trim()) { detMsg = T('Write the query first.'); setDet(); return Promise.resolve(); }
+      var key = detKey(); detTried = key; detBusy = true; setDet();
+      return API.post('/api/rules/detect-labels', { query: m.query, groups: m.groups }, { quiet: true }).then(function (r) {
+        r.key = key; DET = r; detBusy = false;
+        detMsg = T('{n} labels · {s} series · group {g}', { n: num(r.labels.length), s: num(r.series_count), g: r.group });
+        setDet(); refreshPick('hide'); refreshPick('show'); preview();
+      }, function (e) { detBusy = false; detMsg = '✘ ' + ((e && e.message) || e); setDet(); preview(); });
+    }
+    /* ---- live preview of the Telegram message (a real series when the labels were detected, else a made-up host) ---- */
+    function preview() {
+      if (ro) return Promise.resolve();                                   // read-only viewers cannot call the preview API
+      var my = ++pvSeq, body = { rule: toDict(m, base), kind: pvKind };
+      if (DET && DET.sample && DET.key === detKey()) { body.labels = DET.sample.labels; body.value = DET.sample.value; body.group = DET.group; }
+      return API.post('/api/rules/preview', body, { quiet: true }).then(function (r) { if (my === pvSeq) { PV = r; if (tab === 'preview') upd(); } },
+        function (e) { if (my === pvSeq) { PV = { ok: false, errors: [(e && e.message) || String(e)], text: '' }; if (tab === 'preview') upd(); } });
+    }
+    var previewSoon = debounce(preview, 450);
+    function previewPane() {
+      if (ro) return '<div class="muted">' + T('The message preview is available to administrators.') + '</div>';
+      var live = DET && DET.sample && DET.key === detKey();
+      var note = live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
+        (DET ? T('The query or groups changed since the labels were detected: press Detect labels again for a real series.') : T('A made-up host. Press Detect labels (under the query) to preview with a real series.'));
+      return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
+        '<span class="muted" style="font-size:12px">' + T('Updates as you type. Nothing is sent.') + '</span></div>' +
+        (PV.ok ? '<pre class="code" id="pvtxt" style="white-space:pre-wrap">' + esc(PV.text || '…') + '</pre>' :
+          '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('Fix this to see the preview:') + '<ul style="margin:6px 0 0 16px">' + (PV.errors || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>') +
+        '<div class="hint">' + esc(note) + '</div>';
+    }
     function upd() { var p = document.getElementById('rp'); if (!p) return; p.innerHTML = right(); hydrate(p); wireRight(); var n = L.errors.length + L.warnings.length, b = document.getElementById('lintn'); if (b) { b.textContent = n || ''; b.hidden = !n; } }
 
     function draw() {
@@ -185,27 +241,28 @@
         field(T('Rule id') + ' *', inp('id', 'disk-used', true), 2, T('Stable id: state follows it, not the title')) + field(T('Title') + ' *', inp('title', 'Disk used'), 2) +
         field(T('Type'), sel('type', [['levels', T('levels — numbers vs thresholds')], ['states', T('states — codes / status values')]], m.type), 2) +
         field(T('Enabled'), '<div class="row" style="height:40px"><button type="button" class="switch ' + (m.enable ? 'on' : '') + '" data-swf="enable"' + dis + ' aria-label="' + esc(T('Enabled')) + '"></button><span class="muted">' + (m.enable ? T('evaluated every loop') : T('ignored')) + '</span></div>', 2) +
-        field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button><span class="muted" style="font-size:12px" id="tq"></span></div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
+        field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button>' + (ro ? '' : '<button type="button" class="btn sm" data-detect>' + icon('search') + ' ' + T('Detect labels') + '</button>') + '<span class="muted" style="font-size:12px" id="tq"></span><span class="muted" style="font-size:12px" id="dtm">' + esc(detMsg) + '</span></div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
         (m.type === 'levels' ? field(T('Levels (threshold → severity)'), lvRows + (ro ? '' : '<button type="button" class="btn sm" data-add="lv">' + icon('rule') + ' ' + T('Add level') + '</button>'), 2) +
           field(T('Compare (when)'), sel('when', [['>=', T('>= value at or above threshold')], ['>', T('> value above threshold')], ['<=', T('<= value at or below threshold')], ['<', T('< value below threshold')]], m.when), 2, T('Use <span class="mono">&lt;=</span> or <span class="mono">&lt;</span> for "low is bad" (days left, free space): list thresholds from high to low, e.g. 30 warning, 7 critical')) +
           field(T('Unit & hysteresis'), '<div class="row"><input type="text" data-f="unit" style="width:90px" value="' + esc(m.unit) + '" placeholder="%"' + dis + '><input type="text" data-f="hysteresis" style="width:110px" value="' + esc(m.hysteresis) + '" placeholder="' + esc(T('hysteresis')) + '"' + dis + '></div>', 2, T('Hysteresis: leave a band only below (threshold − h)'))
           : field(T('States (value → name → severity)'), stRows + (ro ? '' : '<button type="button" class="btn sm" data-add="st">' + icon('rule') + ' ' + T('Add state') + '</button>'), 4, T('Values may be ranges like <span class="mono">4xx</span>, <span class="mono">5xx</span>.'))) +
         field('for', inp('for', '2m', true), 1, T('= N loops')) + field('repeat', inp('repeat', T('6h (empty = off)'), true), 1) + field('every', inp('every', '30s', true), 1) + field('groups', inp('groups', '.*', true), 1, T('Datasource group regex')) +
         field(T('When series disappear (on_absent)'), sel('on_absent', [['nodata', T('nodata — keep alert open, send "No data"')], ['resolve', T('resolve — treat as recovered')]], m.on_absent), 2) + field(T('Close No data after'), inp('expire', '1d', true), 2, T('Silent close')) +
-        field(T('Hide labels (message only)'), inp('hide', 'job, prometheus', true), 4, T('Safe: only shortens the message. To merge several series into one alert, use <span class="mono">max by (...)</span> in the query.')) +
+        field(T('Extra lines (show labels)'), inp('show', 'path, cn', true) + '<div class="chips" id="pk_show" style="margin-top:8px">' + pickHtml('show') + '</div>', 4, T('Each label picked here becomes its own line in the message, for example <span class="mono">Path: /etc/nginx/...</span>.')) +
+        field(T('Hide labels (message only)'), inp('hide', 'job, prometheus', true) + '<div class="chips" id="pk_hide" style="margin-top:8px">' + pickHtml('hide') + '</div>', 4, T('Safe: only shortens the message. To merge several series into one alert, use <span class="mono">max by (...)</span> in the query.')) +
         field(T('Depends on (parent rules)'), chipsOf('depends_on', others), 3, T('While a parent is firing for the same target, this rule stays quiet.')) + field(T('match_on labels'), inp('match_on', 'hostname', true), 1) +
         field(T('Notify (warning / default)'), sel('notify', routes.length ? routes : [['', '—']], m.notify), 2) + field(T('Notify critical (optional)'), sel('notify_crit', [['', T('— same as above —')]].concat(routes), m.notify_crit), 2) +
         field(T('Contacts (shown in message)'), chipsOf('contacts', Object.keys(NOTIFY.contacts).map(function (c) { return [c, c]; })), 4) +
         field(T('Message'), '<textarea data-f="message" rows="2" class="mono"' + dis + '>' + esc(m.message) + '</textarea>', 3, T('Placeholders: <span class="mono">{{ value }} {{ unit }} {{ state }} {{ labels.x }}</span>')) + field(T('Runbook URL'), inp('runbook', 'URL'), 1) +
-        '</div></div><div style="position:sticky;top:0"><div class="tabs" id="rt" style="margin-bottom:12px"><button data-t="yaml" class="' + (tab === 'yaml' ? 'on' : '') + '">YAML</button><button data-t="lint" class="' + (tab === 'lint' ? 'on' : '') + '">' + T('Lint') + ' <span class="badge b-warn" id="lintn" hidden></span></button><button data-t="sim" class="' + (tab === 'sim' ? 'on' : '') + '">' + T('Simulate') + '</button></div><div id="rp"></div></div></div>' +
+        '</div></div><div style="position:sticky;top:0"><div class="tabs" id="rt" style="margin-bottom:12px"><button data-t="preview" class="' + (tab === 'preview' ? 'on' : '') + '">' + T('Preview') + '</button><button data-t="yaml" class="' + (tab === 'yaml' ? 'on' : '') + '">YAML</button><button data-t="lint" class="' + (tab === 'lint' ? 'on' : '') + '">' + T('Lint') + ' <span class="badge b-warn" id="lintn" hidden></span></button><button data-t="sim" class="' + (tab === 'sim' ? 'on' : '') + '">' + T('Simulate') + '</button></div><div id="rp"></div></div></div>' +
         '<div class="row" style="margin-top:18px;justify-content:flex-end;flex-wrap:wrap"><span class="muted grow" style="font-size:12.5px">' + T('Saved to the rules file with an automatic backup, then hot reloaded.') + '</span><button class="btn" data-x>' + T('Close') + '</button>' + (ro ? '' : '<button class="btn primary" data-save>' + (mode === 'edit' ? T('Save changes') : T('Create rule')) + '</button>') + '</div>', true);
       wire(mm); upd();
     }
     function wire(mm) {
       mm.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
-      var changed = function () { lintSoon(); };
+      var changed = function () { lintSoon(); previewSoon(); };
       mm.querySelectorAll('[data-f]').forEach(function (i) {
-        i.oninput = function () { m[i.dataset.f] = i.value; changed(); };
+        i.oninput = function () { m[i.dataset.f] = i.value; if (i.dataset.f === 'hide' || i.dataset.f === 'show') refreshPick(i.dataset.f); changed(); };
         if (i.tagName === 'SELECT') i.onchange = function () {
           m[i.dataset.f] = i.value;
           if (i.dataset.f === 'type') { if (m.type === 'states' && !m.states.length) m.states = [{ v: '1', name: 'ok', bad: '' }, { v: '0', name: 'down', bad: 'warning' }]; if (m.type === 'levels' && !m.levels.length) m.levels = [{ t: '80', s: 'warning' }]; draw(); }
@@ -226,6 +283,15 @@
         API.post('/api/rules/' + API.enc(orig) + '/test', {}, { quiet: true }).then(function (r) { out.textContent = '✔ ' + T('{n} series · {ms} ms via {g} ({e})', { n: num(r.series_count), ms: num(Math.round(r.took_ms || 0)), g: r.group, e: r.endpoint }) + (m.query !== base.query ? ' · ' + T('saved version tested') : ''); },
           function (e) { out.textContent = '✘ ' + e.message; });
       };
+      var dbtn = mm.querySelector('[data-detect]'); if (dbtn) dbtn.onclick = function () { detect(); };
+      mm.addEventListener('click', function (e) {                       // chips of detected labels: toggle the name in the comma list
+        var c = e.target.closest('[data-pk]'); if (!c || ro) return;
+        var k = c.dataset.pk, cur = splitList(m[k]), n = c.dataset.v, i = cur.indexOf(n);
+        if (i < 0) cur.push(n); else cur.splice(i, 1);
+        m[k] = cur.join(', ');
+        var el = mm.querySelector('[data-f="' + k + '"]'); if (el) el.value = m[k];
+        c.classList.toggle('on'); changed();
+      });
       mm.querySelectorAll('#rt button').forEach(function (b) { b.onclick = function () { tab = b.dataset.t; mm.querySelectorAll('#rt button').forEach(function (x) { x.classList.toggle('on', x === b); }); upd(); }; });
       var sv = mm.querySelector('[data-save]');
       if (sv) sv.onclick = function () {
@@ -266,7 +332,7 @@
         if (it.errors.length) { say(T('The rule has {n} error(s)', { n: num(it.errors.length) }) + ': ' + it.errors.slice(0, 3).join(' · '), true); return; }
         base = clone(it.rule); m = toModel(base);
         pasteOpen = false; pasteTxt = ''; pasteMsg = ''; pasteBad = false;
-        draw(); lint();
+        draw(); lint(); preview();
         toast(T('Form filled from the YAML: review it and press Save'));
       }, function () { say(T('Could not check the YAML (server error)'), true); });
     }
@@ -277,6 +343,7 @@
       if (yp) yp.onclick = function () { pasteOpen = !pasteOpen; upd(); var t = document.getElementById('ypt'); if (t) t.focus(); };
       var yt = document.getElementById('ypt');
       if (yt) yt.oninput = function () { pasteTxt = yt.value; };
+      var pk = document.getElementById('pvk'); if (pk) pk.onchange = function () { pvKind = pk.value; preview(); };
       var ya = document.querySelector('[data-yapply]'); if (ya) ya.onclick = applyPaste;
       var yx = document.querySelector('[data-ycancel]'); if (yx) yx.onclick = function () { pasteOpen = false; upd(); };
       var g = document.getElementById('simgo'); if (!g) return;
@@ -286,6 +353,7 @@
       };
     }
     draw(); lint();
+    if (!ro && m.query.trim() && mode !== 'new') detect(); else preview();     // an existing rule: detect its labels once, so the preview is a real series
   }
 
   function openByIdThen(id, mode, tab) {

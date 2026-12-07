@@ -245,11 +245,16 @@ class Notifier(object):
         if self.show_group and "datasource_group" not in hidden:          # not a label: a fixed line, so hide_labels knows it by name too
             lines.append("Datasource_group: %s" % ev.grp)
         shown = self._shown(ev, rule)
+        extra = [n for n in (getattr(rule, "show_labels", None) or ()) if (ev.labels or {}).get(n) not in (None, "")]
+        if extra:                                                          # printed as their own lines, so not repeated in `Labels:`
+            shown = {k: v for k, v in shown.items() if k not in extra}
         host = self._host(shown)
         if host:
             lines.append("Hostname: %s" % host)
-        else:
+        elif shown or not extra:
             lines.append("Labels: %s" % self._labels_str(shown, getattr(rule, "rename_labels", None)))
+        for n in extra:
+            lines.append("%s: %s" % (n[:1].upper() + n[1:], ev.labels[n]))
         lines.append("Severity: %s" % self._header(ev, rule))
         lines.append("Message: %s" % self._message(ev, rule))
         if ev.kind == "resolved" and (ev.vars or {}).get("duration_s") is not None:

@@ -63,11 +63,11 @@ FAR_FUTURE = 253402300799.0                                          # `maintena
 # keys a rule may carry (anything else -> lint warning, typo catcher)
 RULE_KEYS = ("id", "title", "enable", "query", "when", "levels", "unit", "hysteresis", "states", "bad",
              "for", "repeat", "every", "groups", "on_absent", "depends_on", "match_on", "notify",
-             "contacts", "runbook", "message", "resolved_message", "drop_labels", "hide_labels", "rename_labels",
+             "contacts", "runbook", "message", "resolved_message", "drop_labels", "hide_labels", "show_labels", "rename_labels",
              "overrides", "band_change", "max_series")
 # rule keys that may be given a default in main.yml `rule_defaults`
 DEFAULTABLE = ("for", "repeat", "every", "groups", "on_absent", "notify", "contacts", "runbook",
-               "drop_labels", "hide_labels", "rename_labels", "band_change", "max_series", "hysteresis",
+               "drop_labels", "hide_labels", "show_labels", "rename_labels", "band_change", "max_series", "hysteresis",
                "message", "resolved_message")
 PLACEHOLDERS = ("value", "unit", "state", "labels", "rule", "group", "title", "severity",
                 "duration", "flaps", "band", "endpoint")
@@ -397,6 +397,7 @@ class Rule:
     message: str = ""
     resolved_message: str = ""                       # '' = same as message
     hide_labels: List[str] = field(default_factory=list)     # hidden from the message only; series identity and stored labels keep them (legacy `drop_labels` is folded in)
+    show_labels: List[str] = field(default_factory=list)     # labels printed as their own `Name: value` line in the message
     rename_labels: Dict[str, str] = field(default_factory=dict)
     overrides: List[Override] = field(default_factory=list)
     band_change: Optional[str] = None                # None = settings.notify_band_change
@@ -468,6 +469,7 @@ class Rule:
         d["message"] = self.message
         d["resolved_message"] = self.resolved_message
         d["hide_labels"] = list(self.hide_labels)
+        d["show_labels"] = list(self.show_labels)
         d["rename_labels"] = dict(self.rename_labels)
         if self.band_change:
             d["band_change"] = self.band_change
@@ -858,7 +860,7 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
         match_on=_str_list(merged.get("match_on"), "`match_on`", errs_rule),
         notify=notify, contacts=_str_list(merged.get("contacts"), "`contacts`", errs_rule),
         runbook=text("runbook"), message=text("message"), resolved_message=text("resolved_message"),
-        hide_labels=hide,
+        hide_labels=hide, show_labels=_str_list(merged.get("show_labels"), "`show_labels`", errs_rule),
         rename_labels={str(k): str(v) for k, v in rename.items()}, overrides=overrides,
         band_change=band, max_series=ms, notify_plain=notify_plain, file=file, line=line, unknown_keys=unknown,
         deprecated_keys=["drop_labels"] if raw.get("drop_labels") else [])

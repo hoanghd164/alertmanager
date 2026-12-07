@@ -924,6 +924,7 @@ def rule_samples(ctx) -> Dict[str, str]:
         "  message: \"CPU {{ labels.hostname }} {{ value }}{{ unit }}\"\n"
         "  resolved_message: \"\"\n"
         "  hide_labels: []                    # labels left out of the MESSAGE only, e.g. [job]; always safe to edit\n"
+        "  show_labels: []                    # labels printed as their own line, e.g. [path] gives `Path: /etc/...`\n"
         "  rename_labels: {}\n").replace("@NOTIFY@", to)
     states = (
         "# type: states - a code or status mapped to a name and a severity (up/down, HTTP 4xx/5xx ...)\n"
@@ -1048,7 +1049,8 @@ def rule_simulate(ctx, rule_dict_or_id, values, interval=30, hold=None, route=Tr
             "rule": r.id, "interval": interval}
 
 
-def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert", labels=None, value=None, grp=None, live=False) -> Dict[str, Any]:
+def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert", labels=None, value=None, grp=None, live=False,
+                   rule_obj=None) -> Dict[str, Any]:
     """Render the real alert message of a rule (sample host, a value inside `band`) and send it to `target` now.
 
     An admin action: it is delivered even when send_msg is false (send_msg only gates alerts). The text starts with [TEST].
@@ -1058,7 +1060,7 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     from .events import Event
     from .notify import Notifier
     project = ctx.project()
-    r = _rule_or_404(ctx, rule_id)
+    r = rule_obj if rule_obj is not None else _rule_or_404(ctx, rule_id)      # rule_obj: an unsaved rule (the editor's Preview)
     if not isinstance(target, str):
         raise _err("invalid", "target must be a string")
     if not preview and not target:
@@ -1151,6 +1153,54 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
         out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]
         out["sent"] = any(x["ok"] for x in out["results"])
     return out
+
+
+def rule_detect_labels(ctx, query, groups=".*") -> Dict[str, Any]:
+    """Run `query` once on a live leader (nothing stored) and list the label names of the returned series, so the editor can offer
+    them for hide_labels / show_labels: [{name, sample, count}], plus one real series (labels + value) for the message preview."""
+    if not isinstance(query, str) or not query.strip():
+        raise _err("invalid", "query is empty")
+    if not isinstance(groups, str):
+        raise _err("invalid", "groups must be a regex string")
+    try:
+        re.compile(groups or ".*")
+    except re.error as e:
+        raise _err("invalid", "groups is not a valid regex: %s" % e)
+    from types import SimpleNamespace
+    project = ctx.project()
+    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups or ".*"), None)
+    names: Dict[str, Dict[str, Any]] = {}
+    for lab, _v in res.series[:2000]:                              # the first 2000 series are plenty to learn the label names
+        for k, x in lab.items():
+            if k == "__name__":
+                continue
+            e = names.setdefault(k, {"name": k, "sample": str(x)[:80], "count": 0})
+            e["count"] += 1
+    first = res.series[0] if res.series else None
+    return {"group": chosen, "series_count": len(res.series), "took_ms": round(took),
+            "labels": sorted(names.values(), key=lambda e: e["name"]),
+            "sample": {"labels": {k: str(x) for k, x in first[0].items() if k != "__name__"}, "value": first[1]} if first else None}
+
+
+def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert") -> Dict[str, Any]:
+    """The message an alert of this (unsaved) rule would carry: -> {ok, text} or {ok: false, errors}. Nothing is sent or stored.
+
+    labels/value/grp = a real series (from rule_detect_labels); without them a made-up host is used."""
+    project = ctx.project()
+    try:
+        _d, rule = _rule_from_dict(project, rule_dict)
+    except ServiceError as e:
+        return {"ok": False, "errors": list(e.details or [e.message]), "text": ""}
+    if labels is not None and not isinstance(labels, dict):
+        raise _err("invalid", "labels must be a mapping")
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+        raise _err("invalid", "value must be a number")
+    try:
+        out = rule_send_test(ctx, rule.id, "", preview=True, kind=kind, labels=({str(k): str(x) for k, x in labels.items()} if labels else None),
+                             value=value, grp=grp, rule_obj=rule)
+    except ServiceError as e:
+        return {"ok": False, "errors": [e.message], "text": ""}
+    return {"ok": True, "text": out["text"], "severity": out["severity"], "value": out["value"], "band": out["band"], "source": out["source"]}
 
 
 def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict[str, Any]:

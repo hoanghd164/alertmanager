@@ -349,7 +349,7 @@ def create_app(base=None, config_dir=None):
             raise ApiError("invalid", "%s items must be strings%s" % (key, " or objects" if allow_dicts else ""), 400)
         return v
 
-    LIST_KEYS = ("depends_on", "match_on", "contacts", "drop_labels", "members")
+    LIST_KEYS = ("depends_on", "match_on", "contacts", "drop_labels", "hide_labels", "show_labels", "members")
 
     def check_lists(o, keys=LIST_KEYS):
         """Reject a string (or any non-list) for the keys that must be lists of strings."""
@@ -700,6 +700,21 @@ def create_app(base=None, config_dir=None):
     def r_rule_samples(ctx):
         """Ready-to-edit manifests of both rule types."""
         return service.rule_samples(ctx)
+
+    @api("/api/rules/detect-labels", ("POST",), audited=False)
+    def r_rule_detect_labels(ctx):
+        """Run the editor's query once on a live Prometheus and list the label names (for hide_labels / show_labels). Stores nothing."""
+        d = body()
+        return service.rule_detect_labels(ctx, d.get("query"), sfield(d, "groups", 256) or ".*")
+
+    @api("/api/rules/preview", ("POST",), audited=False)
+    def r_rule_preview(ctx):
+        """The message an alert of this unsaved rule would carry (a real series when labels/value are given). Sends and stores nothing."""
+        d = body()
+        if not isinstance(d.get("rule"), dict):
+            raise ApiError("invalid", "rule must be a mapping", 400)
+        return service.rule_preview(ctx, check_lists(d["rule"]), labels=d.get("labels"), value=d.get("value"),
+                                    grp=sfield(d, "group") or None, kind=sfield(d, "kind") or "alert")
 
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):

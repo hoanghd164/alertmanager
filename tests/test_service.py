@@ -468,6 +468,13 @@ class HideLabelsAndGroupLine(Env):
         self.assertNotIn("Datasource_group", Notifier.render(n, ev, rule))
         rule.hide_labels = []
         self.assertIn("job=node", Notifier.render(n, ev, rule))
+        rule.hide_labels = []
+        rule.show_labels = ["path", "missing"]                          # a label of its own line; an absent label prints nothing
+        out = Notifier.render(n, ev, rule)
+        self.assertIn("Path: /p", out)
+        self.assertNotIn("Missing", out)
+        self.assertNotIn("path=", [l for l in out.splitlines() if l.startswith("Labels:")][0])
+        rule.show_labels = []
         n.show_group = True
         for name in ("datasource_group", "Datasource_Group"):          # a per-rule way to hide the fixed line, any case
             rule.hide_labels = [name]
@@ -786,6 +793,25 @@ class LiveCalls(Env):
         # no series at all: an error, never a made-up message
         self.prom.set_result("disk_used", vec())
         self.assertEqual(code_of(s.rule_send_test, c, "disk", "", None, True, "alert", None, None, None, True), "invalid")
+
+    def test_detect_labels_and_preview_of_an_unsaved_rule(self):
+        self.prom.set_result("disk_used", vec(({"host": "a", "job": "j", "mountpoint": "/data"}, 95), ({"host": "b", "job": "j", "mountpoint": "/"}, 10)))
+        c = self.ctx()
+        det = s.rule_detect_labels(c, "disk_used", "G1")
+        self.assertEqual([e["name"] for e in det["labels"]], ["host", "job", "mountpoint"])      # sorted, no __name__
+        self.assertEqual(det["series_count"], 2)
+        self.assertEqual(det["sample"]["labels"]["host"], "a")
+        self.assertEqual(code_of(s.rule_detect_labels, c, "   "), "invalid")
+        self.assertEqual(code_of(s.rule_detect_labels, c, "up", "("), "invalid")
+        d = dict(s.rule(c, "disk")["rule"], id="unsaved-new", show_labels=["mountpoint"], hide_labels=["job"], message="{{ labels.host }}")
+        pv = s.rule_preview(c, d, labels=det["sample"]["labels"], value=det["sample"]["value"], grp=det["group"])
+        self.assertTrue(pv["ok"], pv)
+        self.assertIn("Mountpoint: /data", pv["text"])                    # its own line
+        self.assertNotIn("job=", pv["text"])                              # hidden
+        self.assertNotIn("mountpoint=", pv["text"])                       # not repeated in the Labels line
+        self.assertEqual(pv["source"], "live")
+        self.assertFalse(s.rule_preview(c, dict(d, query=""))["ok"])      # a broken rule reports errors, never raises
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)  # read only
 
     def test_alert_send_test_prefers_the_live_series(self):
         """The stored row may predate a label change; the preview uses the series as Prometheus returns it now (like a real alert)."""
