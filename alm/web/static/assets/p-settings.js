@@ -151,15 +151,18 @@
       if (!isAdmin() && t === 'sw') i.disabled = true;
       if (t === 'sw') i.onclick = ch; else i.oninput = i.onchange = ch;
     });
-    s.addEventListener('click', function (e) {                // log level chips: toggle one level, or All
-      var c = e.target.closest('[data-lvl]'); if (!c || !isAdmin()) return;
-      var box = c.closest('[data-lvls]'), k = box.dataset.lvls, cur = levelsOf(valOf(k, 'levels')), n = c.dataset.lvl, next;
-      if (n === '*') next = LVLS.slice();
-      else next = cur.indexOf(n) >= 0 ? cur.filter(function (x) { return x !== n; }) : cur.concat([n]);
-      if (!next.length) { toast(T('Keep at least one log level.'), 'err'); return; }
-      DIRTY[k] = LVLS.filter(function (x) { return next.indexOf(x) >= 0; });             // canonical order
-      box.outerHTML = ctl(k, 'levels'); setDirty();
-    });
+    if (!s._lvlBound) {                                       // wire() runs after every repaint: bind ONCE, or one click would toggle several times
+      s._lvlBound = true;
+      s.addEventListener('click', function (e) {              // log level chips: toggle one level, or All
+        var c = e.target.closest('[data-lvl]'); if (!c || !isAdmin()) return;
+        var box = c.closest('[data-lvls]'), k = box.dataset.lvls, cur = levelsOf(valOf(k, 'levels')), n = c.dataset.lvl, next;
+        if (n === '*') next = LVLS.slice();
+        else next = cur.indexOf(n) >= 0 ? cur.filter(function (x) { return x !== n; }) : cur.concat([n]);
+        if (!next.length) { toast(T('Keep at least one log level.'), 'err'); return; }
+        DIRTY[k] = LVLS.filter(function (x) { return next.indexOf(x) >= 0; });             // canonical order
+        box.outerHTML = ctl(k, 'levels'); setDirty();
+      });
+    }
     var snav = $('snav'); snav.onclick = function (e) { var a = e.target.closest('a'); if (!a) return; e.preventDefault(); $('s-' + a.dataset.n).scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     if (!isAdmin()) return;
     $('np').onclick = function () {

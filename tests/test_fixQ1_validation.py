@@ -293,6 +293,14 @@ class WebCheckYamlWithRules(WebCheckYaml):
         v = Client(self.app, "viewer", VIEWER_PW)
         self.assertEqual(v.post("/api/alerts/disk~nope~G1/reset", json={}).status_code, 403)
 
+    def test_logging_levels_round_trip_through_settings_save(self):
+        """The server stores and returns exactly the list the chips send, in order, for every selection."""
+        for lv in (["info", "error"], ["debug"], ["warning", "critical", "info"], ["debug", "info", "warning", "error", "critical"], ["error"]):
+            r = self.admin.put("/api/settings", json={"patch": {"logging": {"levels": lv}}})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True)[:200])
+            got = self.admin.get("/api/settings").get_json()["default"]["logging"]["levels"]
+            self.assertEqual(got, lv)
+
     def test_static_notify_used_by_opens_a_list(self):
         d = os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets")
         js = open(os.path.join(d, "p-notify.js"), encoding="utf-8").read()
@@ -389,6 +397,9 @@ class LogLevelsChoice(unittest.TestCase):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8").read()
         for needle in ("'logging.levels'", "t === 'levels'", "data-lvl", "Keep at least one log level."):
             self.assertIn(needle, js)
+        # wire() runs after every repaint: the chip click handler must be bound once, or a click toggles several times and the chips jump around
+        self.assertIn("if (!s._lvlBound)", js)
+        self.assertEqual(js.count("s.addEventListener('click'"), 1)
 
 
 class StaticImportModal(unittest.TestCase):
