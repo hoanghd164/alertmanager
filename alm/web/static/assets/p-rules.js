@@ -109,7 +109,7 @@
     var sel = function (f, opts, val, attr) { return '<select data-f="' + f + '"' + dis + (attr || '') + '>' + opts.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>'; };
     var RH = {
       "id": ["id", T("Stable identifier of the rule. Alert state, silences and history follow the id, not the title, so renaming the id makes a new rule and leaves the old state orphaned.")],
-      "title": ["title", T("Human name shown in messages and lists. Safe to change at any time.")],
+      "title": ["title", T("Human name shown in messages and lists. Safe to change at any time. Placeholders such as {{ labels.cn }} or {{ labels.hostname }} are filled from the alerting series (message header and Alerts page).")],
       "type": ["levels | states", T("levels: a number compared with thresholds (CPU %, disk %). states: a code or status mapped to names (up/down, HTTP 4xx/5xx). In the YAML there is no `type` key: the rule has either `levels` or `states`.")],
       "enable": ["enable", T("Off = the rule is not evaluated and sends nothing. Use it to park a rule without deleting it.")],
       "query": ["query", T("PromQL returning one value per series. Do not filter with a comparison (> 90) in the query: when the value is fine the series would vanish and the rule could not tell \"OK\" from \"no data\". Let the levels do the comparing.")],

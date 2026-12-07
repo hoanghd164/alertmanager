@@ -399,6 +399,13 @@ class AlertSendTest(Env):
         self.assertIn("Duration: ", sent[1])
         self.assertEqual(counts(), before)                                 # no series / event / outbox row was written
 
+    def test_title_placeholders_are_filled(self):
+        from types import SimpleNamespace
+        from alm.notify import render_template
+        ev = SimpleNamespace(value=95.0, grp="G1", severity="critical", band="90", labels={"cn": "*.x.tech", "host": "a"}, vars={})
+        rule = SimpleNamespace(id="r", title="", unit="%")
+        self.assertEqual(render_template("Cert {{ labels.cn }} on {{ labels.host }}", ev, rule), "Cert *.x.tech on a")
+
     def test_errors(self):
         self.make_alerts()
         c = self.ctx()

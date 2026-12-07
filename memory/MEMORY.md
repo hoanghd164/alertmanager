@@ -116,3 +116,4 @@ Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có i
 - 2026-12-07: rule form now has a "Compare (when)" select (>=, >, <=, <) beside Levels (p-rules.js, help entry `when`, VI in i18n.js; engine/lint already supported it). nginx 499 cause: proxy_pass https:// to plain-HTTP waitress (fix: http://). 836 tests OK.
 - 2026-12-07: rule editor YAML tab has Copy YAML + Paste YAML (inline textarea -> /api/rules/check-yaml with_rules:true -> fills form; re-indents a pasted first line; one rule only). 842 tests OK.
 - 2026-12-07: Alert drawer "Send test" -> POST /api/alerts/<id>/send-test (service.alert_send_test reuses rule_send_test with real labels/value/grp; read-only DB). 844 tests OK.
+- 2026-12-07: {{ labels.x }} placeholders now work in rule title (notify.render header + _alert_item for the Alerts page; digest keeps the raw title). 845 tests OK.

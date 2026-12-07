@@ -451,8 +451,14 @@ def _held_map(project, rows) -> Dict[Tuple[str, str, str], str]:
 
 def _alert_item(row, project, held) -> Dict[str, Any]:
     rule = project.rule(row["rule_id"]) if project is not None else None
+    title = rule.title if rule else row["rule_id"]
+    if rule is not None and "{{" in title:                  # show the title as the message header does: placeholders filled from this series
+        from types import SimpleNamespace
+        from .notify import render_template
+        title = render_template(title, SimpleNamespace(value=row["value"], grp=row["grp"], severity=row["sev"], band=row["band"],
+                                                       labels=row["labels"], vars={}), rule) or title
     return {"id": alert_id(row["rule_id"], row["grp"], row["skey"]), "rule": row["rule_id"],
-            "title": rule.title if rule else row["rule_id"], "group": row["grp"], "labels": row["labels"],
+            "title": title, "group": row["grp"], "labels": row["labels"],
             "state": row["state"], "severity": row["sev"], "band": row["band"], "value": row["value"],
             "since": row["since"], "notified_at": row["notified_at"], "receivers": row["receivers"],
             "quiet": bool(row["quiet"]), "held_by": held.get((row["rule_id"], row["grp"], row["skey"])),

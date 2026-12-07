@@ -230,6 +230,7 @@ class Notifier(object):
 
     def render(self, ev, rule) -> str:
         title = getattr(rule, "title", "") or getattr(rule, "id", "") or ev.rule_id
+        title = render_template(title, ev, rule) or title          # {{ labels.x }} / {{ value }} ... work in the title too
         lines = ["---- %s ----" % title, "Datasource_group: %s" % ev.grp]
         host = self._host(ev.labels or {})
         if host:
