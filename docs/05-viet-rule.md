@@ -358,7 +358,11 @@ Mặc định lấy từ `notify_band_change`. Timeline: [07 §3](07-co-che-canh
 Lỗi (chặn nạp config): thiếu `id`/`query`; `id` sai định dạng hoặc trùng; `levels` rỗng/trùng ngưỡng; thiếu `unit`
 ở rule levels; states không có state xấu; `notify` thiếu hoặc trỏ tên không tồn tại; `depends_on` sai/vòng;
 regex `groups`/`overrides.match` sai; `when: !=` hoặc `==` (đã bỏ, dùng `states`); `notify` dạng mapping không có
-`default` mà rule có severity chưa được khai; `match_on` nằm trong `drop_labels` (rule có `depends_on`).
+`default` mà rule có severity chưa được khai; `match_on` nằm trong `drop_labels` (rule có `depends_on`);
+`query` rỗng hoặc sai cấu trúc (ngoặc `()` `[]` `{}` / dấu nháy không đóng, danh sách nhãn sau `by`/`without`/`on`/
+`ignoring`/`group_left`/`group_right` thiếu `)` hoặc thiếu dấu phẩy; chỉ kiểm cấu trúc, không phải parser PromQL, báo
+vị trí ký tự đầu tiên bị lỗi); `message`/`resolved_message` có `{{ ... }}` không cân (thiếu `}}`, `}}` thừa, đóng bằng
+một `}`; dấu `{` `}` đơn lẻ như JSON thì không lỗi). Các lỗi này cũng chặn ghi rule (change refused).
 
 Cảnh báo: khoá lạ; query kết thúc bằng filter ngưỡng; `on_absent: resolve`; `for`/`every` không khớp; `every`
 < `interval`; `hysteresis` ≥ khoảng cách ngưỡng; `depends_on` không có `match_on`; placeholder lạ; contact lạ;

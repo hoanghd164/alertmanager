@@ -43,7 +43,7 @@ STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "
 REVOKED = {}          # session ids ended by logout -> expiry (in memory; a web restart forgets them, the 12 h idle limit still applies)
 MUST_CHANGE_OK = ("/api/me", "/api/password", "/api/logout")
 # mutations any logged-in user may call (own account)
-SELF_SERVICE = ("/api/password", "/api/logout")
+SELF_SERVICE = ("/api/password", "/api/logout", "/api/rules/check-yaml")    # check-yaml only validates, never writes
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -687,6 +687,14 @@ def create_app(base=None, config_dir=None):
         """Import rules from YAML text ({rules: [...]} or a bare list); the logic lives in service.rule_import."""
         d = body()
         return service.rule_import(ctx, d.get("text"), overwrite=bfield(d, "overwrite"))
+
+    @api("/api/rules/check-yaml", ("POST",), audited=False)
+    def r_rule_check_yaml(ctx):
+        """Validate pasted rules YAML (syntax + lint per rule) without saving; any signed-in user."""
+        d = body()
+        if not isinstance(d.get("text"), str):
+            raise ApiError("invalid", "text must be a string", 400)
+        return service.rule_check_text(ctx, d["text"])
 
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):

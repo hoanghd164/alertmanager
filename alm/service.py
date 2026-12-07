@@ -51,7 +51,10 @@ def _err(code, message, details=None):
 
 
 class YamlError(ValueError):
-    """User YAML could not be parsed (message is one short line)."""
+    """User YAML could not be parsed (message is one short line). `line`/`column` are 1-based when known."""
+    line = None
+    column = None
+    raw = ""
 
 
 def load_yaml12(text):
@@ -63,7 +66,16 @@ def load_yaml12(text):
     try:
         return YAML(typ="safe").load(text)
     except YAMLError as e:
-        raise YamlError(str(e).strip().splitlines()[0] if str(e).strip() else "YAML error")
+        mk = getattr(e, "problem_mark", None) or getattr(e, "context_mark", None)
+        what = str(getattr(e, "problem", "") or getattr(e, "context", "") or "").strip()
+        if not what:
+            what = str(e).strip().splitlines()[0] if str(e).strip() else "YAML error"
+        ye = YamlError(what.splitlines()[0][:200])
+        ye.raw = ye.args[0]
+        if mk is not None:
+            ye.line, ye.column = int(mk.line) + 1, int(mk.column) + 1
+            ye.args = ("%s (line %d, column %d)" % (ye.args[0], ye.line, ye.column),)
+        raise ye
     except (ValueError, OverflowError, TypeError, RecursionError) as e:
         raise YamlError(str(e).splitlines()[0] if str(e) else "YAML error")
 
@@ -813,6 +825,58 @@ def rule_import(ctx, text, overwrite=False) -> Dict[str, Any]:
     errors = [dict(e, code="conflict" if re.search(r"duplicate rule id|already exists", str(e.get("error"))) else "invalid")
               for e in out["errors"]]
     return {"imported": list(out["imported"]), "skipped": list(out["skipped"]), "errors": errors}
+
+
+def rule_check_text(ctx, text) -> Dict[str, Any]:
+    """Validate pasted rules YAML without saving: {ok, count, rules:[{id, errors, warnings}]} or {ok: false, yaml_error}."""
+    if not isinstance(text, str):
+        raise _err("invalid", "text must be a string")
+    if len(text) > 500000:
+        raise _err("invalid", "text is too large")
+    if not text.strip():
+        return {"ok": False, "count": 0, "rules": [], "yaml_error": {"message": "empty text", "line": 1, "column": 1}}
+    try:
+        _check_yaml_aliases(text)
+        doc = load_yaml12(text)
+    except ServiceError as e:
+        ye = {"message": str(e.message)[:200], "line": None, "column": None}
+        if "too many aliases" not in e.message:             # a plain syntax error: the YAML 1.2 loader knows the position
+            try:
+                load_yaml12(text)
+            except YamlError as y:
+                ye = {"message": (y.raw or str(y))[:200], "line": y.line, "column": y.column}
+        return {"ok": False, "count": 0, "rules": [], "yaml_error": ye}
+    except YamlError as e:
+        return {"ok": False, "count": 0, "rules": [],
+                "yaml_error": {"message": (e.raw or str(e))[:200], "line": e.line, "column": e.column}}
+    if isinstance(doc, dict) and "rules" in doc:
+        items = doc.get("rules")
+    elif isinstance(doc, dict):
+        items = [doc]
+    else:
+        items = doc
+    if not isinstance(items, list) or not items or not all(isinstance(x, dict) for x in items):
+        raise _err("invalid", "expected a list of rules, a `rules:` key or a single rule mapping")
+    if len(items) > 500:
+        raise _err("invalid", "too many rules (max 500)")
+    project = ctx.project()
+    out, seen, ok = [], set(), True
+    for rd in items:
+        rid = str(rd.get("id") or "?")
+        exists = project.rule(rid) is not None
+        try:
+            res = rule_lint(ctx, rd, orig_id=rid if exists else None)
+            errs, warns = list(res["errors"]), list(res["warnings"])
+        except ServiceError as e:
+            errs, warns = list(e.details or [e.message]), []
+        if exists:
+            warns.append("exists: will be skipped unless overwrite")
+        if rid in seen:
+            errs.append("duplicate rule id '%s' in this text" % rid)
+        seen.add(rid)
+        ok = ok and not errs
+        out.append({"id": rid, "errors": errs, "warnings": warns})
+    return {"ok": ok, "count": len(out), "rules": out}
 
 
 def rule_set_enabled(ctx, id, enabled) -> Dict[str, Any]:

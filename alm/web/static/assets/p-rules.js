@@ -248,6 +248,43 @@
     m.querySelector('[data-x]').onclick = closeAll;
   }
 
+  /* live check of the Import YAML textarea: debounced, stale responses ignored, server text only via textContent */
+  var ckSeq = 0, ckTimers = {};
+  function ckLine(cls, text) {
+    var d = document.createElement('div'); d.className = 'it ' + cls;
+    var b = document.createElement('div'); b.textContent = text; d.appendChild(b); return d;
+  }
+  function renderCheck(m, r) {
+    var box = m.querySelector('#ckst'), ok = m.querySelector('[data-ok]'); if (!box) return;
+    box.textContent = '';
+    var lines = [], bad = false;
+    if (r.yaml_error) {
+      bad = true;
+      var ye = r.yaml_error, pos = ye.line ? T('line {l}, col {c}', { l: num(ye.line), c: num(ye.column || 1) }) + ': ' : '';
+      lines.push(['e', pos + String(ye.message || '')]);
+    } else {
+      (r.rules || []).forEach(function (x) {
+        (x.errors || []).forEach(function (e) { bad = true; lines.push(['e', String(x.id) + ': ' + String(e)]); });
+        (x.warnings || []).forEach(function (w) { lines.push(['w', String(x.id) + ': ' + String(w)]); });
+      });
+      if (!lines.length || !bad) lines.unshift(['o', T('YAML OK · {n} rule(s)', { n: num(r.count || 0) })]);
+    }
+    var MAXL = 8;
+    lines.slice(0, MAXL).forEach(function (l) { box.appendChild(ckLine(l[0], l[1])); });
+    if (lines.length > MAXL) box.appendChild(ckLine('w', T('+{n} more', { n: num(lines.length - MAXL) })));
+    if (ok) ok.disabled = bad;
+  }
+  function checkNow(m, v) {
+    var text = String(v.text || ''), box = m.querySelector('#ckst'), ok = m.querySelector('[data-ok]'), my = ++ckSeq;
+    if (!text.trim()) { if (box) box.textContent = ''; if (ok) ok.disabled = false; return; }
+    API.post('/api/rules/check-yaml', { text: text }, { quiet: true }).then(function (r) { if (my === ckSeq) renderCheck(m, r); },
+      function (e) { if (my === ckSeq && box) { box.textContent = ''; box.appendChild(ckLine('w', String((e && e.message) || e))); if (ok) ok.disabled = false; } });
+  }
+  function checkSoon(m, v) {
+    clearTimeout(ckTimers.t);
+    ckTimers.t = setTimeout(function () { checkNow(m, v); }, 400);
+  }
+
   function sendTest(id) {
     var tgt = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
     var pseq = 0;                                              // a late preview response must never overwrite a newer one
@@ -300,6 +337,8 @@
       document.getElementById('imp').onclick = function () {
         formModal({ title: T('Import rules from YAML'), banner: T('Rules are linted first. Existing ids are skipped unless you tick overwrite.'), okLabel: T('Validate & import'),
           fields: [{ k: 'text', label: 'YAML', type: 'textarea', rows: 9, span: 4, ph: 'rules:\n  - id: my-rule\n    title: My rule\n    query: up\n    states: {0: down, 1: up}\n    bad: {0: critical}', req: true }, { k: 'ow', label: T('Overwrite'), type: 'switch', swLabel: T('replace rules with the same id'), span: 4 }],
+          extra: function () { return '<div id="ckst" class="lint" style="margin-top:10px" aria-live="polite"></div>'; },
+          live: function (m, v) { checkSoon(m, v); },
           onSave: function (v) { return act(API.post('/api/rules/import', { text: v.text, overwrite: !!v.ow }), null, function (r) { closeAll(); toast(T('{a} imported, {b} skipped, {c} failed', { a: num(r.imported.length), b: num(r.skipped.length), c: num(r.errors.length) }), r.errors.length ? 'err' : ''); rerender(); if (r.errors.length) importErrors(r.errors); }); } });
       };
     }

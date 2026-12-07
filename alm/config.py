@@ -1543,6 +1543,127 @@ def load_project(project_dir) -> Project:
 
 _TRAILING_FILTER = re.compile(r"(>=|<=|==|!=|>|<)\s*(bool\s+)?-?\d+(\.\d+)?\s*$")
 _PLACEHOLDER = re.compile(r"\{\{\s*([^}]*?)\s*\}\}")
+_GROUP_KW = re.compile(r"(?<![\w:.])(by|without|on|ignoring|group_left|group_right)\s*\(")
+_LABEL_LIST = re.compile(r"""\s*(?:(?:[A-Za-z_][\w.]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(?:\s*,\s*(?:[A-Za-z_][\w.]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))*\s*,?)?\s*\Z""")
+
+
+def _snip(text: str, pos: int, n: int = 36) -> str:
+    return " ".join(text[pos:pos + n].split())
+
+
+def template_brace_problems(text: str) -> List[str]:
+    """Unbalanced `{{ ... }}` in a message template. Literal single braces (JSON-like text) are fine."""
+    out: List[str] = []
+    s = str(text or "")
+    i, n, lit = 0, len(s), 0
+    while i < n:
+        two = s[i:i + 2]
+        if two == "{{":
+            j = s.find("}", i + 2)
+            if j < 0:
+                out.append("`%s` has no closing `}}`" % _snip(s, i))
+                break
+            inner = s[i + 2:j]
+            if "{{" in inner:
+                out.append("`%s` is not closed with `}}` before the next `{{`" % _snip(s, i, j - i + 1))
+                i = i + 2
+                continue
+            if s[j:j + 2] != "}}":
+                out.append("`%s` is not closed with `}}`" % _snip(s, i, j - i + 1))
+                i = j + 1
+                continue
+            i = j + 2
+            continue
+        c = s[i]
+        if c == "{":
+            lit += 1
+        elif c == "}":
+            if lit > 0:
+                lit -= 1
+            elif two == "}}":
+                out.append("`}}` at position %d has no opening `{{` (near `%s`)" % (i, _snip(s, max(0, i - 15), 30)))
+                i += 2
+                continue
+        i += 1
+    return out
+
+
+def promql_structure_problem(q: str) -> Optional[str]:
+    """Lightweight structural PromQL check (NOT a parser): empty query, closed strings, balanced () [] {},
+    and the label list after by/without/on/ignoring/group_left/group_right. First problem or None."""
+    s = str(q or "")
+    if not s.strip():
+        return "query is empty"
+    stack: List[Tuple[str, int]] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "#":
+            j = s.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if c in "\"'`":
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if (s[j] == "\\" and c != "`") else 1
+            if j >= n:
+                return "unclosed %s at position %d near `%s`" % (c, i, _snip(s, i))
+            i = j + 1
+            continue
+        if c in "([{":
+            stack.append((c, i))
+        elif c in ")]}":
+            if not stack:
+                return "unexpected `%s` at position %d near `%s`" % (c, i, _snip(s, max(0, i - 20), 30))
+            o, p = stack.pop()
+            if o != pairs[c]:
+                return "`%s` at position %d does not match `%s` opened at position %d near `%s`" % (c, i, o, p, _snip(s, max(0, i - 20), 30))
+        i += 1
+    if stack:
+        o, p = stack[-1]
+        return "unclosed `%s` at position %d near `%s`" % (o, p, _snip(s, p))
+    # label lists: contents of by (...) etc. must be comma separated names, so a forgotten `)` is caught even
+    # when the total parenthesis count still balances (e.g. `avg by (host rate(x[5m]))`)
+    depth_brace = 0
+    i = 0
+    while i < n:
+        c = s[i]
+        if c == "#":
+            j = s.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if c in "\"'`":
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if (s[j] == "\\" and c != "`") else 1
+            i = j + 1
+            continue
+        if c == "{":
+            depth_brace += 1
+        elif c == "}":
+            depth_brace -= 1
+        elif depth_brace <= 0 and c.isalpha():
+            m = _GROUP_KW.match(s, i)
+            if m and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] in "_:.")):
+                k = m.end()
+                j = k
+                while j < n and s[j] != ")":
+                    if s[j] in "\"'":
+                        q = s[j]
+                        j += 1
+                        while j < n and s[j] != q:
+                            j += 2 if s[j] == "\\" else 1
+                    j += 1
+                if j >= n or not _LABEL_LIST.match(s[k:j]):
+                    return "malformed `%s (...)` label list at position %d near `%s`: expected comma separated label names closed by `)`" % (m.group(1), i, _snip(s, i, 40))
+                i = j
+                continue
+            while i < n and (s[i].isalnum() or s[i] in "_:."):
+                i += 1
+            continue
+        i += 1
+    return None
 
 
 def _check_levels(levels, hysteresis, what, errs, warns):
@@ -1711,8 +1832,15 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
             W("`every` (%ds) is below the engine interval (%ss); it effectively runs every %ss"
               % (r.every_s, s.get("interval"), s.get("interval")))
 
+        # query structure (not a PromQL parser)
+        qp = promql_structure_problem(getattr(r, "query", ""))
+        if qp:
+            E("query: %s" % qp)
+
         # message placeholders
         for fld in ("message", "resolved_message"):
+            for bp in template_brace_problems(getattr(r, fld) or ""):
+                E("%s: unbalanced template braces: %s" % (fld, bp))
             for m in _PLACEHOLDER.finditer(getattr(r, fld)):
                 head = re.split(r"[.|\s\[]", m.group(1), 1)[0]
                 if head not in PLACEHOLDERS:
