@@ -210,6 +210,9 @@ def build_parser():
     x.add_argument("--limit", type=int, default=500)
     x = P(a, "show", "one alert with its timeline")
     x.add_argument("id")
+    x = P(a, "reset", "forget one alert (keeps the rule); if still bad it alerts again after `for` - a way to test alerting (dry run unless --yes)")
+    x.add_argument("id")
+    x.add_argument("--yes", action="store_true")
 
     e = P(sub, "endpoint", "Prometheus endpoints", aliases=["ds"]).add_subparsers(dest="sub", parser_class=_Parser, metavar="SUB")
     P(e, "list", "all endpoints with role/latency")
@@ -1017,7 +1020,20 @@ def cmd_alert(args, ctx, o):
         for e in a["timeline"]:
             o.p("    " + event_line(o, e))
         return EXIT_OK
-    raise UsageError("alert: choose list or show")
+    if args.sub == "reset":
+        res = service.alert_reset(ctx, args.id, dry=not args.yes)
+        if o.json:
+            o.dump(res)
+            return EXIT_OK
+        again = ("; if the metric is still bad it alerts again after %s" % res["will_realert_after"]) if res.get("will_realert_after") else \
+            "; its rule is %s, so it will not come back" % ("missing" if not res["rule_exists"] else "disabled")
+        if not args.yes:
+            o.p("DRY RUN - alert %s (state %s) would be forgotten without any message%s. Re-run with --yes." % (res["id"], res["state"], again))
+        else:
+            o.p("alert %s queued for reset: the engine forgets it on its next loop%s" % (res["id"], again)
+                + ("" if res.get("engine_alive") else "  (engine not running: it runs when the engine starts)"))
+        return EXIT_OK
+    raise UsageError("alert: choose list, show or reset")
 
 
 # ======================================================================================

@@ -288,6 +288,18 @@ class WebCheckYamlWithRules(WebCheckYaml):
             self.assertIn(needle, js)
         self.assertNotIn("location.reload", js)
 
+    def test_alert_reset_endpoint_permissions(self):
+        self.assertEqual(self.admin.post("/api/alerts/disk~nope~G1/reset", json={}).status_code, 404)
+        v = Client(self.app, "viewer", VIEWER_PW)
+        self.assertEqual(v.post("/api/alerts/disk~nope~G1/reset", json={}).status_code, 403)
+
+    def test_static_alert_drawer_has_reset(self):
+        d = os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets")
+        c, p = open(os.path.join(d, "common.js"), encoding="utf-8").read(), open(os.path.join(d, "p-alerts.js"), encoding="utf-8").read()
+        for needle in ("id=\"dreset\"", "/reset", "alm:alerts-changed"):
+            self.assertIn(needle, c)
+        self.assertIn("alm:alerts-changed", p)
+
     def test_static_rule_delete_uses_params_and_updates_the_list_at_once(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
         self.assertNotIn("'?purge_history=1'", js)                  # the client builds the query string itself (project=...)

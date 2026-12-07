@@ -291,6 +291,20 @@ class RuleCmds(CliEnv):
 
 
 class AlertCmds(CliEnv):
+    def test_reset_is_a_dry_run_unless_yes(self):
+        self.make_alerts()
+        rc, d, _ = self.j("alert", "list", "--severity", "critical")
+        aid = d["items"][0]["id"]
+        rc, out, _ = self.run_cli("alert", "reset", aid)
+        self.assertEqual(rc, 0)
+        self.assertIn("DRY RUN", out)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM control WHERE kind='alert_reset'")[0], 0)
+        rc, out, _ = self.run_cli("alert", "reset", aid, "--yes")
+        self.assertEqual(rc, 0)
+        self.assertIn("queued for reset", out)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM control WHERE kind='alert_reset'")[0], 1)
+        self.assertNotEqual(self.run_cli("alert", "reset", "disk~nope~G1", "--yes")[0], 0)
+
     def test_list_filters_and_show(self):
         self.make_alerts()
         rc, out, _ = self.run_cli("alert", "list")

@@ -572,6 +572,24 @@ def last_loop_id(ctx) -> int:
     return int(r[0]) if r else 0
 
 
+def alert_reset(ctx, id, dry=False) -> Dict[str, Any]:
+    """Forget one tracked alert (its state row), keeping the rule and the baseline: a way to test alerting. The engine does it on its next
+    loop (queued, never awaited); if the metric is still bad the series comes back as a new alert and is sent after the rule's `for`.
+    No message is sent for the forgotten one (no Resolved). dry=True validates and posts nothing."""
+    rule_id, grp, skey = split_alert_id(id)
+    row = ctx.db_ro().q1("SELECT state FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    if not row:
+        raise _err("not_found", "alert %s not found" % id)
+    rule = ctx.project().rule(rule_id) if ctx.project_or_none() is not None else None
+    out = {"id": id, "rule": rule_id, "state": row["state"], "dry": bool(dry), "rule_exists": rule is not None,
+           "will_realert_after": fmt_duration(rule.for_s) if rule is not None and rule.enable else None}
+    if dry:
+        return out
+    res = _control(ctx, "alert_reset", {"rule": rule_id, "group": grp, "skey": skey}, False)
+    out.update({"queued": True, "request_id": res.get("request_id"), "engine_alive": res.get("engine_alive")})
+    return out
+
+
 def alert(ctx, id) -> Dict[str, Any]:
     rule_id, grp, skey = split_alert_id(id)
     db = ctx.db_ro()

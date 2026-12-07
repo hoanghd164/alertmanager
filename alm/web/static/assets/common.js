@@ -65,13 +65,25 @@
         '</dd><dt>' + T('Value') + '</dt><dd><b>' + esc(fmtVal(a.value)) + '</b></dd><dt>' + T('State') + '</dt><dd>' + esc(a.state) + (a.band != null ? ' · ' + esc(a.band) : '') + '</dd><dt>' + T('Since') + '</dt><dd>' + esc(fmtTs(a.since)) +
         '</dd><dt>' + T('Notified') + '</dt><dd>' + esc(fmtTs(a.notified_at)) + '</dd><dt>' + T('Receivers') + '</dt><dd>' + esc((a.receivers || []).join(', ') || '—') + '</dd>' +
         (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') + '</dl>';
-      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
+      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
       d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
-        cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h']);
+        cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h', 'alm alert reset ' + a.id + ' --yes']);
       var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
       var b = document.getElementById('dsil');
       if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
       var tb = document.getElementById('dtest'); if (tb) tb.onclick = function () { alertSendTest(a); };
+      var rb = document.getElementById('dreset');
+      if (rb) rb.onclick = function () {                       // forget this one alert (keeps the rule): if still bad it alerts again after `for`
+        API.post('/api/alerts/' + API.enc(a.id) + '/reset', { dry: true }, { quiet: true }).then(function (pv) {
+          var again = pv.will_realert_after ? T('If the metric is still bad it comes back as a <b>new alert</b> and is sent after the rule’s <b>for</b> ({f}): a way to test alerting.', { f: esc(pv.will_realert_after) })
+            : T('The rule is missing or disabled, so the alert will not come back.');
+          confirmBox(T('Reset this alert?'), T('Its state is forgotten on the engine’s next loop, with <b>no message</b> (no Resolved). The rule and its baseline stay.') + '<div style="margin-top:10px">' + again + '</div>', function () {
+            act(API.post('/api/alerts/' + API.enc(a.id) + '/reset', {}), T('Reset queued · the engine applies it on its next loop'), function () {
+              closeAll(); document.dispatchEvent(new CustomEvent('alm:alerts-changed'));
+            });
+          }, T('Reset'));
+        }, function (e) { toast(e.message || String(e), 'err'); });
+      };
     }, function () { closeAll(); });
   };
   /* create / edit silence form; `done` runs after a successful save */

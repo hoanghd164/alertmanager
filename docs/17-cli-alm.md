@@ -455,6 +455,12 @@ warn  child      G1     n1      20     inhibited  2027-01-15 15:01  -           
 4 alert(s)
 ```
 
+### `alm alert reset ID [--yes]`
+
+Quên **một** alert (hàng trạng thái của series), giữ rule và baseline; dry-run mặc định, cần `--yes` mới xếp hàng. Engine thực hiện ở vòng lặp kế tiếp, không gửi tin
+nào (không có Resolved). Nếu metric vẫn xấu và rule còn bật, series quay lại như alert mới và được gửi sau thời gian `for` của rule: một cách để test cảnh báo.
+Khác `alm state reset` (xoá cả baseline, alert đang xấu lại bị ghi im lặng).
+
 ### `alm alert show ID`
 
 `ID` có dạng `rule~skey~group` (lấy từ `--json` hoặc `alert list`). ID sai định dạng ⇒ exit 3, không tồn tại ⇒ exit 2.

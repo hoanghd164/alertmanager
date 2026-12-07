@@ -650,6 +650,11 @@ def create_app(base=None, config_dir=None):
             pass
         return service.alert(ctx, alert_id)
 
+    @api("/api/alerts/<alert_id>/reset", ("POST",))
+    def r_alert_reset(ctx, alert_id):
+        """Forget one tracked alert (keeps the rule and its baseline); the engine does it on its next loop. Admin; audited."""
+        return service.alert_reset(ctx, alert_id, dry=bfield(body(), "dry"))
+
     @api("/api/events")
     def r_events(ctx):
         out = service.events(ctx, limit=iparam("limit", 100, 1, 1000), kind=sparam("kind"), rule=sparam("rule"),

@@ -241,6 +241,8 @@ class Engine(object):
                     res = self._state_reset(args.get("rule"))
                 elif kind == "rule_purge":
                     res = self._rule_purge(str(args.get("rule") or ""))
+                elif kind == "alert_reset":
+                    res = self._alert_reset(str(args.get("rule") or ""), str(args.get("group") or ""), str(args.get("skey") or ""))
                 elif kind == "silence_changed":
                     self._sil_loaded = 0
                     res = {"ok": True}
@@ -298,6 +300,17 @@ class Engine(object):
         self.baselines = {b for b in self.baselines if rule and b[0] != rule} if rule else set()
         self.db.x("DELETE FROM baseline" + (" WHERE rule_id=?" if rule else ""), (rule,) if rule else ())
         return {"cleared": n}
+
+    def _alert_reset(self, rule, grp, skey):
+        """Forget ONE tracked series (no message, no Resolved). The rule and the (rule, group) baseline stay, so if the metric is still bad
+        the series comes back on the next evaluation as a NEW alert (pending, then firing after `for`) and is announced normally."""
+        m = self.entries.get((rule, grp))
+        if not m or skey not in m:
+            return {"cleared": 0}
+        del m[skey]
+        self.dirty.pop((rule, grp, skey), None)
+        self.deleted.add((rule, grp, skey))
+        return {"cleared": 1}
 
     def _rule_purge(self, rule):
         """Delete the history of a rule that no longer exists: its events, baselines and the silences aimed at exactly this rule.

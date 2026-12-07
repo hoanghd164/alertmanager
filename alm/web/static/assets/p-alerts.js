@@ -68,5 +68,7 @@
         } });
     };
     setInterval(function () { if (!document.hidden && !document.querySelector('.modal.on')) go(); }, 30000);
+    /* an alert was reset from its drawer: re-read the list now and again after one engine loop (the engine applies it on its next loop) */
+    document.addEventListener('alm:alerts-changed', function () { go(); setTimeout(go, 35000); });
   } });
 })();

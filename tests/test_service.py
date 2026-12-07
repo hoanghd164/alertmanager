@@ -370,6 +370,37 @@ class Reads(Env):
         self.assertTrue([r for r in s.config_check(self.ctx(), network=False) if r["status"] == "FAIL"])
 
 
+class AlertReset(Env):
+    """alert_reset: forget ONE tracked alert; the rule and its baseline stay, so a still-bad metric alerts again after `for`."""
+    def test_reset_then_the_series_alerts_again(self):
+        self.make_alerts()
+        c = self.ctx()
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        sent0, base0 = len(self.sent), self.db.q1("SELECT COUNT(*) FROM baseline")[0]
+        dry = s.alert_reset(c, a["id"], dry=True)
+        self.assertTrue(dry["dry"] and dry["rule_exists"])
+        self.assertEqual(dry["will_realert_after"], "2m")                    # the rule's own `for`
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM control WHERE kind='alert_reset'")[0], 0)      # a dry run posts nothing
+        r = s.alert_reset(c, a["id"])
+        self.assertIs(r["queued"], True)
+        self.tick(1)                                                         # the engine runs the control, the series restarts as pending
+        self.assertEqual(len(self.sent), sent0)                              # forgetting sends nothing (no Resolved)
+        self.assertEqual(self.db.q1("SELECT state FROM series WHERE rule_id='disk' AND skey=?", (a["id"].split("~")[1],))[0], "pending")
+        self.tick(6)                                                         # still bad: announced again like any new alert
+        self.assertGreater(len(self.sent), sent0)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM baseline")[0], base0)      # unlike `state reset`, the baseline is kept
+
+    def test_errors_and_gone_rule(self):
+        self.make_alerts()
+        c = self.ctx()
+        self.assertEqual(code_of(s.alert_reset, c, "disk~nope~G1"), "not_found")
+        self.assertEqual(code_of(s.alert_reset, c, "garbage"), "invalid")
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        s.rule_set_enabled(c, "disk", False)
+        d = s.alert_reset(self.ctx(), a["id"], dry=True)
+        self.assertIsNone(d["will_realert_after"])                           # a disabled rule: it will not come back
+
+
 class AlertSendTest(Env):
     """alert_send_test: the real message of a tracked series, delivered as [TEST], without touching the state database."""
     def test_real_series_message_and_db_untouched(self):
