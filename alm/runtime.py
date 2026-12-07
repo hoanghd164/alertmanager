@@ -1,10 +1,16 @@
 """Wiring: build a real Engine (SQLite + datasource manager + notifier) for a project, set up logging, run it."""
 from __future__ import annotations
 
+import errno
 import logging
 import logging.handlers
 import os
 import sys
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 
 from . import config as cfgmod
 from . import paths
@@ -15,13 +21,45 @@ from .notify import Notifier
 from .util import Clock
 
 
+EXIT_ENGINE_LOCKED = 75          # another engine already owns this project (supervisor: do not restart-spam)
+_LOCK_FDS = []                   # held for the process lifetime
+
+
+def acquire_engine_lock(db_path, name):
+    """Single-instance guard: exclusive non-blocking flock on <db dir>/<name>.engine.lock. Returns the fd, or None when
+    another engine holds it. The fd stays open (and locked) until the process exits."""
+    d = os.path.dirname(os.path.abspath(db_path))
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(os.path.join(d, "%s.engine.lock" % name), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, IOError) as e:
+        os.close(fd)
+        if getattr(e, "errno", None) in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return None                                   # another engine holds the lock
+        raise OSError(e.errno, "cannot take the engine lock %s.engine.lock in %s: %s" % (name, d, e.strerror or e))
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+    except OSError:
+        pass
+    _LOCK_FDS.append(fd)
+    return fd
+
+
 def root_dir():
     return paths.base()
 
 
+def _ident(project):
+    """Name for the DB / lock / log files (paths.project_name): the directory name in the standard layout."""
+    i = getattr(project, "ident", "")
+    return i if isinstance(i, str) and i else project.name
+
+
 def project_paths(project, base=None):
     base = paths.base(base)
-    return {"base": base, "db": paths.db_path(project.name, project.settings, base)}
+    return {"base": base, "db": paths.db_path(_ident(project), project.settings, base)}
 
 
 def setup_logging(project, base=None, console=None):
@@ -35,7 +73,7 @@ def setup_logging(project, base=None, console=None):
         root.removeHandler(h)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", "%Y-%m-%d %H:%M:%S")
     mode = str(s.get("rotate", "size"))
-    path = os.path.join(d, "%s.log" % project.name)
+    path = os.path.join(d, "%s.log" % (_ident(project)))
     if mode == "daily":
         fh = logging.handlers.TimedRotatingFileHandler(path, when="midnight", backupCount=int(s.get("backups", 7)), encoding="utf-8")
     elif mode == "none":
@@ -79,7 +117,15 @@ def run_engine(project_dir, base=None):
     project = cfgmod.load_project(project_dir)
     setup_logging(project, base)
     log = logging.getLogger("alm")
+    if fcntl is not None and acquire_engine_lock(paths.db_path(_ident(project), project.settings, base), _ident(project)) is None:
+        log.error("another engine already owns project %s (lock %s.engine.lock is held); exiting with code %d",
+                  project.name, _ident(project), EXIT_ENGINE_LOCKED)
+        sys.exit(EXIT_ENGINE_LOCKED)
     eng, warnings = build_engine(project_dir, base)
+    try:                                 # records which directory owns this DB (paths.project_name legacy-name check)
+        eng.db.set_meta("project_dir", os.path.realpath(project_dir))
+    except Exception:
+        log.exception("could not record meta.project_dir")
     for w in warnings:
         log.warning("lint: %s", w)
     import gc

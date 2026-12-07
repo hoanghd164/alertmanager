@@ -107,6 +107,9 @@ class SupTests(unittest.TestCase):
         self.write_registry({"a": True, "b": False, "c": True})
         self.sup.step()
         self.assertTrue(self.alive("c"))
+        self.assertFalse([p for p in self.procs if p.name == "b"][0].terminated)     # first absent read: not yet stopped
+        self.advance(sv.STOP_CONFIRM_SECONDS + 1)
+        self.sup.step()
         b = [p for p in self.procs if p.name == "b"][0]
         self.assertTrue(b.terminated)
         self.advance(sv.KILL_AFTER + 1)
@@ -124,7 +127,8 @@ class SupTests(unittest.TestCase):
         self.hb["a"] = (30.0, 30.0)
         self.sup.step()
         self.assertFalse(p.terminated)                               # healthy heartbeat
-        self.hb["a"] = (500.0, 30.0)
+        self.advance(300)
+        self.hb["a"] = (200.0, 30.0)                                 # 200 s old but written during this run
         self.sup.step()
         self.assertTrue(p.terminated)
         p.rc = -15
@@ -140,9 +144,11 @@ class SupTests(unittest.TestCase):
         self.sup.step()
         p = self.alive("a")[0]
         self.advance(sv.START_GRACE + 1)
+        self.advance(400)
         self.hb["a"] = (200.0, 60.0)                                 # 5 x 60 = 300 s allowed
         self.sup.step()
         self.assertFalse(p.terminated)
+        self.advance(sv.HB_CHECK_EVERY)
         self.hb["a"] = (301.0, 60.0)
         self.sup.step()
         self.assertTrue(p.terminated)
@@ -193,6 +199,77 @@ class SupTests(unittest.TestCase):
             f.write("projects: [unclosed\n")
         self.sup.step()
         self.assertEqual(len(self.alive("a")), 1)
+
+    def test_stale_heartbeat_of_previous_run_is_ignored_until_start_deadline(self):
+        self.write_registry({"a": True})
+        self.sup.step()
+        p = self.alive("a")[0]
+        self.advance(sv.START_GRACE + 1)
+        self.hb["a"] = (5000.0, 30.0)                                # written long before this child started
+        self.sup.step()
+        self.assertFalse(p.terminated)
+        self.advance(sv.START_DEADLINE)
+        self.sup.step()
+        self.assertTrue(p.terminated)                                # never produced a heartbeat of its own
+
+    def test_heartbeat_checked_at_most_every_10s(self):
+        self.write_registry({"a": True})
+        calls = []
+        self.sup.hb_reader = lambda n: calls.append(n) or None
+        self.sup.step()
+        self.advance(sv.START_GRACE + 1)
+        for _ in range(5):
+            self.sup.step()
+            self.advance(1)
+        self.assertEqual(len(calls), 1)
+
+    def test_interval_cached_on_config_signature(self):
+        from unittest import mock
+        from alm import config as cfgmod
+        sup = sv.Supervisor(base=self.tmp, spawn=self.spawn, clock=lambda: self.t[0], sleep=lambda s: None)
+        with mock.patch.object(cfgmod, "load_project", wraps=cfgmod.load_project) as lp:
+            for _ in range(3):
+                sup._read_heartbeat("a")
+            self.assertEqual(lp.call_count, 1)
+            with open(os.path.join(self.tmp, "config", "a", "main.yml"), "a") as f:
+                f.write("# changed\n")
+            sup._read_heartbeat("a")
+            self.assertEqual(lp.call_count, 2)
+
+    def test_empty_registry_needs_two_reads_to_stop_engines(self):
+        self.sup.step()
+        with open(os.path.join(self.tmp, "config", "projects.yml"), "w") as f:
+            f.write("")
+        self.sup.step()
+        self.assertFalse(any(p.terminated for p in self.procs))     # one odd read
+        self.write_registry({"a": True, "b": True, "c": False})
+        self.sup.step()
+        self.assertFalse(any(p.terminated for p in self.procs))
+        self.assertEqual(self.sup.children["a"].absent_reads, 0)    # counter reset by the good read
+
+    def test_enabled_must_be_a_real_bool(self):
+        from alm import projects as pm
+        with open(os.path.join(self.tmp, "config", "projects.yml"), "w") as f:
+            f.write("default: a\nprojects:\n  a: {enabled: 'false'}\n  b: {enabled: true}\n")
+        with self.assertRaises(ValueError):
+            pm.enabled(os.path.join(self.tmp, "config", "projects.yml"))
+        self.sup.step()
+        self.assertEqual(len(self.procs), 0)                         # invalid file: keep state, spawn nothing
+
+    def test_engine_locked_exit_backs_off_long_and_logs_once(self):
+        self.write_registry({"a": True})
+        self.sup.step()
+        with self.assertLogs("alm.supervisor", level="ERROR") as cm:
+            self.alive("a")[0].rc = sv.EXIT_ENGINE_LOCKED
+            self.sup.step()
+        self.assertEqual(len(cm.output), 1)
+        ch = self.sup.children["a"]
+        self.assertEqual(ch.next_start - self.t[0], sv.LOCKED_BACKOFF)
+        self.advance(sv.LOCKED_BACKOFF + 1)
+        self.sup.step()
+        self.alive("a")[0].rc = sv.EXIT_ENGINE_LOCKED
+        self.sup.step()
+        self.assertTrue(ch.locked_logged)
 
 
 if __name__ == "__main__":

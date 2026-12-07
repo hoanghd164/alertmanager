@@ -162,16 +162,26 @@ class DefaultAdminAndServiceAuth(unittest.TestCase):
         self.assertIsNone(service.authenticate(self.ctx, "admin", "nope"))
         self.assertIsNone(service.authenticate(self.ctx, "ghost", "nope"))
 
-    def test_throttle_per_user_and_per_ip(self):
+    def test_throttle_is_per_user_and_ip_pair(self):
         service.ensure_admin(self.ctx)
         for _ in range(5):
             self.assertIsNone(service.authenticate(self.ctx, "admin", "bad", ip="9.9.9.9"))
         with self.assertRaises(ServiceError) as cm:
-            service.authenticate(self.ctx, "admin", "admin", ip="8.8.8.8")        # user locked even from another ip
+            service.authenticate(self.ctx, "admin", "admin", ip="9.9.9.9")        # the attacking pair is locked
         self.assertEqual(cm.exception.code, "forbidden")
         self.assertGreater(cm.exception.details["retry_after"], 0)
+        self.assertIsNotNone(service.authenticate(self.ctx, "admin", "admin", ip="8.8.8.8"))   # the real admin elsewhere still logs in
         with self.assertRaises(ServiceError):
-            service.authenticate(self.ctx, "other", "x", ip="9.9.9.9")             # ip locked for any user
+            service.authenticate(self.ctx, "other", "x", ip="9.9.9.9")             # the ip itself is locked for any user
+
+    def test_user_counter_never_locks_but_reports_spraying(self):
+        service.ensure_admin(self.ctx)
+        for i in range(55):
+            service.authenticate(self.ctx, "admin", "bad", ip="10.0.%d.%d" % (i // 200, i % 200 + 1))   # 55 distinct ips, none locked
+        self.assertIsNotNone(service.authenticate(self.ctx, "admin", "admin", ip="7.7.7.7"))       # the real admin is NOT locked out
+        self.assertEqual(auth.THROTTLE.locked("user", "admin"), 0)
+        self.assertEqual(auth.THROTTLE.pop_spray(), ["admin"])
+        self.assertEqual(auth.THROTTLE.pop_spray(), [])
 
     def test_change_password_flow_and_revocation(self):
         service.ensure_admin(self.ctx)
@@ -202,8 +212,7 @@ class DefaultAdminAndServiceAuth(unittest.TestCase):
             service.user_add(self.ctx, "x1", "Abcdefghij12", "root")
         self.assertEqual({u["name"] for u in service.users(self.ctx)}, {"admin", "linh"})
         service.user_lock(self.ctx, "linh")
-        with self.assertRaises(ServiceError):
-            service.authenticate(self.ctx, "linh", "Abcdefghij12")
+        self.assertIsNone(service.authenticate(self.ctx, "linh", "Abcdefghij12"))     # locked: same answer as a wrong password
         self.assertIsNone(service.session_user(self.ctx, "linh", "x"))
         service.user_unlock(self.ctx, "linh")
         self.assertIsNotNone(service.authenticate(self.ctx, "linh", "Abcdefghij12"))

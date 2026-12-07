@@ -9,6 +9,7 @@ import argparse
 import difflib
 import getpass
 import glob
+import hashlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import yaml
 
 from . import __version__, cli_write, paths, service
+from . import config as cfgmod
 from .service import Context, ServiceError
 from .util import fmt_duration, fmt_ts, parse_duration
 
@@ -590,6 +592,106 @@ def cmd_config(args, ctx, o):
     raise UsageError("config: choose check, show, diff, get, set, unset or console")
 
 
+def _backups_of(pd, bk, rel):
+    """Backups of THIS source path, oldest first (<base>.<stamp>.<sha1(relpath)[:6]>[.NNN]); same-named files elsewhere are ignored."""
+    if not os.path.isdir(bk):
+        return []
+    base = os.path.basename(rel)
+    rx = cfgmod._backup_name_re(base, hashlib.sha1(cfgmod._rel(pd, os.path.join(pd, rel)).encode("utf-8")).hexdigest()[:6])
+    return [os.path.join(bk, f) for f in sorted(os.listdir(bk)) if rx.match(f)]
+
+
+_SECRET_KEY = re.compile(r"(?<![A-Za-z0-9])(?:tokens?|passwords?|passwd|secrets?|api[_-]?keys?|passphrase)(?![A-Za-z0-9])", re.I)
+_KV = re.compile(r"""(?<![\w.-])([\w.-]+)(["']?[ \t]*[:=][ \t]*)""")
+_URL_CREDS = re.compile(r"(://[^/:@\s]+:)([^@/\s]+)@")
+_COMMENT = re.compile(r"\s+#")
+
+
+def _value_end(rest: str, flow: bool) -> int:
+    """Index in `rest` where the value ends: closing quote (escapes honoured), else end of line minus a trailing ` # comment`
+    (in a flow mapping a plain value also stops at `,` `}` `]`)."""
+    if rest[:1] in ('"', "'"):
+        q, i = rest[0], 1
+        while i < len(rest):
+            if q == '"' and rest[i] == "\\":
+                i += 2
+                continue
+            if rest[i] == q:
+                if q == "'" and rest[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                return i + 1
+            i += 1
+        return len(rest)
+    end = len(rest)
+    m = _COMMENT.search(rest)
+    if m:
+        end = m.start()
+    if flow:
+        m2 = re.search(r"[,}\]]", rest[:end])
+        if m2:
+            end = m2.start()
+    return len(rest[:end].rstrip())
+
+
+def _mask_diff_lines(lines, other=None):
+    """Hide secrets (token/password/secret/api_key settings, `key=value` forms, block-scalar continuation lines, user:pass@ in
+    URLs) in config lines. Returns (masked lines, {(key, n): value}); with `other` (the same dict of the OTHER side) a secret
+    whose value differs shows `<hidden (changed)>` so a rotation is visible."""
+    out, vals, counts = [], {}, {}
+    skip = None                                    # (indent, value key) while inside the continuation of a secret value
+
+    def record(key, value):
+        n = counts[key] = counts.get(key, 0) + 1
+        vals[(key, n)] = value
+        return "\x00%s:%d\x00" % (key, n)             # resolved after the whole file is read (continuation lines extend the value)
+
+    for raw in lines:
+        nl = "\n" if raw.endswith("\n") else ""
+        ln = raw[:-1] if nl else raw
+        ind = len(ln) - len(ln.lstrip(" "))
+        if skip is not None:
+            if not ln.strip():
+                out.append(raw)
+                continue
+            if ind > skip[0]:
+                vals[skip[1]] += "\n" + ln.strip()
+                out.append(" " * ind + "<hidden>" + nl)
+                continue
+            skip = None
+        pos, res = 0, ""
+        for m in _KV.finditer(ln):
+            if m.start() < pos or not _SECRET_KEY.search(m.group(1)):
+                continue
+            rest = ln[m.end():]
+            flow = bool(re.search(r"[{\[]", ln[:m.start()]))
+            end = _value_end(rest, flow)
+            key = m.group(1).lower()
+            res += ln[pos:m.end()] + record(key, rest[:end])
+            pos = m.end() + end
+            if not flow:
+                skip = (ind, (key, counts[key]))   # more-indented lines below belong to this secret
+                break
+        res += ln[pos:]
+
+        def url_sub(m):
+            return m.group(1) + record("url-credentials", m.group(2)) + "@"
+        out.append(_URL_CREDS.sub(url_sub, res) + nl)
+
+    def resolve(m):
+        k, n = m.group(1), int(m.group(2))
+        changed = other is not None and other.get((k, n)) != vals[(k, n)]
+        if k == "url-credentials":
+            return "***(changed)" if changed else "***"
+        return "<hidden (changed)>" if changed else "<hidden>"
+    return [re.sub("\x00([^\x00:]+):(\\d+)\x00", resolve, ln) for ln in out], vals
+
+
+def _mask_diff_line(ln: str) -> str:
+    """Single-line convenience wrapper (kept for callers/tests)."""
+    return _mask_diff_lines([ln])[0][0]
+
+
 def _config_diff(args, ctx, o):
     pd = ctx.dir
     bk = os.path.join(pd, ".backup")
@@ -598,16 +700,15 @@ def _config_diff(args, ctx, o):
     for rel in files:
         cur = os.path.join(pd, rel)
         base = os.path.basename(rel)
-        cands = sorted(glob.glob(os.path.join(bk, base + ".*"))) if os.path.isdir(bk) else []
+        cands = _backups_of(pd, bk, rel)
         if not cands or not os.path.exists(cur):
             continue
         with open(cands[-1], "r", encoding="utf-8", errors="replace") as f:
             old = f.read().splitlines(True)
         with open(cur, "r", encoding="utf-8", errors="replace") as f:
             new = f.read().splitlines(True)
-        if base == "notify.yml":                       # never print tokens
-            old = [re.sub(r"(bot_token:\s*).*", r"\1<hidden>", ln) for ln in old]
-            new = [re.sub(r"(bot_token:\s*).*", r"\1<hidden>", ln) for ln in new]
+        old, old_vals = _mask_diff_lines(old)          # never print tokens, passwords or proxy credentials
+        new, _ = _mask_diff_lines(new, other=old_vals)   # a rotated secret shows "<hidden (changed)>" on the new side
         d = list(difflib.unified_diff(old, new, "backup/" + os.path.basename(cands[-1]), rel))
         if d:
             changed.append((rel, d))
@@ -686,7 +787,8 @@ def cmd_rule(args, ctx, o):
         o.p("  repeat     : %s     band change: %s     on_absent: %s (expire %s)" % (d["repeat"], d.get("band_change") or "default", d["on_absent"]["mode"], d["on_absent"]["expire"]))
         if d["depends_on"]:
             o.p("  depends_on : %s  match_on: %s" % (", ".join(d["depends_on"]), d["match_on"]))
-        o.p("  notify     : %s" % " · ".join("%s -> %s" % (k, v) for k, v in d["notify"].items()))
+        nt = d["notify"]
+        o.p("  notify     : %s" % (" · ".join("%s -> %s" % (k, v) for k, v in nt.items()) if isinstance(nt, dict) else "default -> %s" % nt))
         o.p("  groups     : %s  (%d groups)   labels dropped: %s" % (d["groups"], len(r["groups_matched"]), ", ".join(d["drop_labels"]) or "-"))
         if d["contacts"]:
             o.p("  contacts   : %s" % ", ".join(d["contacts"]))
@@ -758,8 +860,8 @@ def _rule_lint(args, ctx, o):
     else:
         try:
             with open(args.file, "r", encoding="utf-8") as f:
-                doc = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError) as e:
+                doc = service.load_yaml12(f.read()) or {}
+        except (OSError, service.YamlError) as e:
             raise ServiceError("invalid", "cannot read %s: %s" % (args.file, e))
         lst = doc if isinstance(doc, list) else (doc.get("rules") if isinstance(doc, dict) else None)
         if not isinstance(lst, list):
@@ -791,8 +893,8 @@ def cmd_sim(args, ctx, o):
     from .statemachine import Ctx as SmCtx, step, _sim_text, _n_loops
     try:
         with open(args.file, "r", encoding="utf-8") as f:
-            sc = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError) as e:
+            sc = service.load_yaml12(f.read()) or {}
+    except (OSError, service.YamlError) as e:
         raise ServiceError("invalid", "cannot read %s: %s" % (args.file, e))
     if not isinstance(sc, dict) or not isinstance(sc.get("series"), list) or not sc["series"]:
         raise ServiceError("invalid", "%s: expected `series:` list of {rule, labels, values}" % args.file)
@@ -1039,7 +1141,12 @@ def cmd_target(args, ctx, o):
         o.p("  targets:")
         for i in r["items"]:
             o.p("    %-10s %-22s %s  %s" % (i["job"], i["instance"], (o.c("green", "UP") if i["health"] == "up" else o.c("red", "DOWN")), i["last_error"]))
-        o.p("  parent rules: %s" % (", ".join(r["parent_rules"]) or "none"))
+        if r["parent_rules"]:
+            o.p("  parent rules: %s" % ", ".join(r["parent_rules"]))
+        elif r.get("watched") is None:
+            o.p(o.c("yellow", "  parent rules: unknown: rule(s) without a job matcher may apply: %s" % ", ".join(r["unscoped_rules"])))
+        else:
+            o.p("  parent rules: none")
         for a in r["parent_alerts"]:
             o.p("    %s %s %s since %s" % (a["rule"], a["state"], a["group"], short_ts(a["since"])))
         if r["held_children"]:
@@ -1047,12 +1154,14 @@ def cmd_target(args, ctx, o):
         return EXIT_OK
     t = service.targets(ctx, group=args.group, down_only=getattr(args, "down", False), host=getattr(args, "host", None), refresh=refresh,
                         job=getattr(args, "job", None))
-    unwatched = [c for c in t["coverage"] if not c["watched"]]
+    unwatched = [c for c in t["coverage"] if c["watched"] is False]
+    unknown = [c for c in t["coverage"] if c["watched"] is None]
+    unk_txt = "unknown: rule(s) without a job matcher may apply: %s" % ", ".join(t.get("unscoped_rules") or [])
     if o.json:
         o.dump(t)
     elif sub == "summary":
         o.table(["GROUP", "JOB", "UP / TOTAL", "DOWN", "WATCHED BY"], [[s["group"], s["job"], "%d / %d" % (s["up"], s["total"]), s["down"],
-                                                                   (", ".join(s["watched_by"]) + ("  (%d firing)" % s["parent_firing"] if s["parent_firing"] else "")) if s["watched_by"] else o.c("yellow", "- no parent rule")] for s in t["summary"]])
+                                                                   (", ".join(s["watched_by"]) + ("  (%d firing)" % s["parent_firing"] if s["parent_firing"] else "")) if s["watched_by"] else (o.c("yellow", "- " + unk_txt) if s.get("watched") is None else o.c("yellow", "- no parent rule"))] for s in t["summary"]])
         o.p("total %d / %d up · %d down · source: %s" % (t["up"], t["total"], t["total"] - t["up"], t["source"]))
     elif sub == "list":
         o.table(["GROUP", "JOB", "INSTANCE", "HOSTNAME", "HEALTH", "LAST ERROR"], [[i["group"], i["job"], i["instance"], i["hostname"] or "-",
@@ -1060,7 +1169,9 @@ def cmd_target(args, ctx, o):
         o.p("%d target(s)" % len(t["items"]))
     else:
         o.table(["JOB", "GROUPS", "TARGETS", "PARENT RULE", "NOTE"], [[c["job"], c["groups"], c["targets"], ", ".join(c["parent_rules"]) or "-",
-                                                                       "ok" if c["watched"] else o.c("yellow", "targets can die silently: add a rule on up{job=\"%s\"}" % c["job"])] for c in t["coverage"]])
+                                                                       "ok" if c["watched"] else (o.c("yellow", unk_txt) if c["watched"] is None else o.c("yellow", "targets can die silently: add a rule on up{job=\"%s\"}" % c["job"]))] for c in t["coverage"]])
+        if unknown and not o.json:
+            o.p("note: %d job(s) have unknown coverage (not counted as unwatched; exit code ignores them)" % len(unknown))
     if t["source"] == "none" and not o.json:
         o.p(o.c("yellow", "no data: the engine has not cached targets yet; omit --cached for a live query"))
     return EXIT_WARN if (sub == "coverage" and unwatched) else EXIT_OK
@@ -1178,12 +1289,14 @@ def cmd_state(args, ctx, o):
         return _control_report(o, res, "state prune")
     if args.sub == "reset":
         if not args.yes:
-            rows = [a for a in service.alerts(ctx, state="all", rule=args.rule, limit=5000)["items"]]
+            if args.rule and ctx.project().rule(args.rule) is None:      # the dry run fails exactly like the real run
+                raise ServiceError("not_found", "rule '%s' not found" % args.rule)
+            n_entries = service.alerts(ctx, state="all", rule=args.rule, limit=1)["total"]       # the real total, not a page
             if o.json:
-                o.dump({"dry": True, "entries": len(rows)})
+                o.dump({"dry": True, "entries": n_entries})
             else:
                 o.p("DRY RUN - nothing changed. state reset would forget %d entries%s; existing alerts are then recorded silently again "
-                    "(baseline), so no re-alert storm. Re-run with --yes to apply." % (len(rows), (" of rule %s" % args.rule) if args.rule else ""))
+                    "(baseline), so no re-alert storm. Re-run with --yes to apply." % (n_entries, (" of rule %s" % args.rule) if args.rule else ""))
             return EXIT_OK
         return _control_report(o, service.state_reset(ctx, rule=args.rule, wait=args.wait), "state reset")
     raise UsageError("state: choose orphans, prune or reset")
@@ -1223,6 +1336,9 @@ def cmd_project(args, ctx, o):
         res = service.project_delete(ctx, args.name)
     else:
         raise UsageError("project: choose list, enable, disable, default, create or delete")
+    if sub == "create" and not o.json:
+        for n in res.get("notes") or []:
+            o.p("note: %s" % n)
     o.dump(res) if o.json else o.p("project %s: %s" % (args.name, {"create": "created (disabled; edit its main.yml and notify.yml, then enable)", "delete": "moved to config/.trash"}.get(sub, sub)))
     return EXIT_OK
 
@@ -1310,6 +1426,17 @@ def cmd_logs(args, ctx, o):
     path = service.log_file(ctx, args.source)
     end = time.time() + args.timeout if args.timeout else None
     pos = os.path.getsize(path) if os.path.exists(path) else 0
+    partial = b""                                   # trailing bytes without a newline: carried to the next read (no torn lines)
+    pending: List[str] = []                         # complete lines of the last record: held until the next record header (or idle)
+
+    def emit(lines):
+        for l in service._parse_log(lines):
+            if args.level and service.LOG_LEVELS.get(l["level"], 20) < service.LOG_LEVELS.get(args.level.upper(), 0):
+                continue
+            if args.grep and args.grep.lower() not in l["msg"].lower():
+                continue
+            o.p(_log_line(l))
+        sys.stdout.flush()
     try:
         while end is None or time.time() < end:
             time.sleep(0.3 if end else 1.0)
@@ -1317,19 +1444,35 @@ def cmd_logs(args, ctx, o):
                 continue
             size = os.path.getsize(path)
             if size < pos:
-                pos = 0
-            if size > pos:
-                with open(path, "rb") as f:
-                    f.seek(pos)
-                    chunk = f.read()
-                pos = size
-                for l in service._parse_log(chunk.decode("utf-8", "replace").splitlines()):
-                    if args.level and service.LOG_LEVELS.get(l["level"], 20) < service.LOG_LEVELS.get(args.level.upper(), 0):
-                        continue
-                    if args.grep and args.grep.lower() not in l["msg"].lower():
-                        continue
-                    o.p(_log_line(l))
-                sys.stdout.flush()
+                pos, partial = 0, b""
+            if size <= pos:
+                if pending:                         # idle: the record is complete
+                    emit(pending)
+                    pending = []
+                continue
+            with open(path, "rb") as f:
+                f.seek(pos)
+                chunk = partial + f.read()
+            pos = size
+            *whole, partial = chunk.split(b"\n")
+            lines = [x.decode("utf-8", "replace").rstrip("\r") for x in whole]
+            if not lines:
+                continue
+            first = max([i for i, l in enumerate(lines) if service._LOG_RE.match(l)], default=None)
+            if first is None:
+                pending.extend(lines)               # only continuation lines: they extend the pending record
+                continue
+            emit(pending + lines[:first])           # everything before the newest header is a finished record
+            pending = lines[first:]
+    except KeyboardInterrupt:
+        pass
+    # the last record (and a final line without newline) is only flushed on idle: emit it after timeout / Ctrl+C too
+    try:
+        tail = list(pending)
+        if partial:
+            tail.append(partial.decode("utf-8", "replace").rstrip("\r"))
+        if tail:
+            emit(tail)
     except KeyboardInterrupt:
         pass
     return EXIT_OK
@@ -1409,6 +1552,12 @@ def main(argv: Optional[Sequence[str]] = None, ctx_factory: Optional[Callable[[A
         return EXIT_OK
     except KeyboardInterrupt:
         return 130
+    except Exception as e:                      # unexpected crash: one line (traceback only with --verbose), exit 2
+        sys.stderr.write("alm: unexpected error: %s: %s\n" % (type(e).__name__, e))
+        if getattr(args, "verbose", False):
+            import traceback
+            traceback.print_exc()
+        return EXIT_ERR
     finally:
         if ctx is not None:
             ctx.close()

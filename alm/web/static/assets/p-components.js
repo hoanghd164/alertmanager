@@ -23,7 +23,7 @@
       if (t.hasAttribute('data-tog')) t.classList.toggle('on');
       if (t.id === 't_ok') toast(T('Saved · hot reloaded')); if (t.id === 't_err') toast(T('Something failed'), 'err');
       if (t.id === 'm_conf') confirmBox(T('Delete rule “{id}”?', { id: 'disk-used' }), T('Nothing is deleted in this demo.'), function () { toast(T('Cancelled in demo')); });
-      if (t.id === 'm_form') formModal({ title: T('Example form'), fields: [{ k: 'a', label: T('Name'), req: true }], onSave: function () { closeAll(); } });
+      if (t.id === 'm_form') formModal({ title: T('Example form'), fields: [{ k: 'a', label: T('Name'), nohelp: true, req: true }], onSave: function () { closeAll(); } });
       if (t.id === 'd_open') openDrawer({ title: T('Drawer'), details: '<p>' + T('Row details go here.') + '</p>' });
     });
   } });

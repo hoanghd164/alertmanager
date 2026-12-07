@@ -7,32 +7,17 @@ import threading
 from typing import Any, Dict, List, Optional
 
 import requests
+from urllib.parse import urlsplit
 
-from ..util import scrub
+from ..util import _SECRETS, ScrubFilter, register_secret, scrub
 from .base import Channel, SendResult, register, split_text
 
 log = logging.getLogger("alm.channels.telegram")
 
-_KNOWN_TOKENS = set()
-
-
-class _ScrubFilter(logging.Filter):
-    """urllib3 logs request URLs (which contain the token) at DEBUG; scrub them."""
-
-    def filter(self, record):
-        try:
-            msg = record.getMessage()
-        except Exception:
-            return True
-        for t in list(_KNOWN_TOKENS):
-            msg = msg.replace(t, "<token>")
-        record.msg = scrub(msg)
-        record.args = ()
-        return True
-
+_KNOWN_TOKENS = _SECRETS          # tokens seen at runtime; util.scrub() also removes them from any log line
 
 for _name in ("urllib3", "urllib3.connectionpool", "requests"):
-    logging.getLogger(_name).addFilter(_ScrubFilter())
+    logging.getLogger(_name).addFilter(ScrubFilter())
 
 MAX_TRIES = 3
 RETRY_AFTER_CAP = 60.0
@@ -101,6 +86,13 @@ class TelegramChannel(Channel):
             url = "http://%s:%s" % (tp.get("ipaddr"), tp.get("port"))
         else:
             url = str(p)
+        try:
+            sp = urlsplit(url)
+            if sp.password:
+                register_secret(sp.password)
+                register_secret(url)
+        except ValueError:
+            pass
         return {"http": url, "https": url}
 
     def _session(self) -> requests.Session:
@@ -121,14 +113,15 @@ class TelegramChannel(Channel):
     def _post(self, cfg: Dict[str, Any], method: str, body: Optional[Dict[str, Any]], timeout):
         token = str(cfg.get("bot_token", ""))
         if token:
-            _KNOWN_TOKENS.add(token)
+            register_secret(token)
         url = "%s/bot%s/%s" % (self._api_base(), token, method)
         sess = self._session()
         if body is None:
             return sess.get(url, timeout=timeout, proxies=self._proxies(cfg))
         return sess.post(url, json=body, timeout=timeout, proxies=self._proxies(cfg))
 
-    def send(self, receiver_cfg: Dict[str, Any], text: str, timeout=(5, 10)) -> SendResult:
+    def send(self, receiver_cfg: Dict[str, Any], text: str, timeout=(5, 10), max_wait: Optional[float] = None) -> SendResult:
+        """Send one message. `max_wait` (seconds) caps any inline 429 sleep: a longer retry_after is returned as a failure at once."""
         token = str(receiver_cfg.get("bot_token", ""))
         errs = self.validate(receiver_cfg)
         if errs:
@@ -148,8 +141,11 @@ class TelegramChannel(Channel):
             body["message_thread_id"] = int(receiver_cfg["topic_id"])
         name = receiver_cfg.get("name", "?")
         limited = 0
+        plain_done = False
         last = SendResult(False, "no attempt", retryable=True)
-        for attempt in range(1, MAX_TRIES + 1):
+        attempt = 0
+        while attempt < MAX_TRIES:
+            attempt += 1
             wait = 0.0
             try:
                 r = self._post(receiver_cfg, "sendMessage", body, timeout)
@@ -163,25 +159,50 @@ class TelegramChannel(Channel):
                 try:
                     data = r.json()
                 except ValueError:
-                    data = {}
+                    data = None
+                params = data.get("parameters") if isinstance(data, dict) else None
+                params = params if isinstance(params, dict) else {}
                 desc = self._clean(data.get("description", "") if isinstance(data, dict) else "", token)
-                if code == 200 and isinstance(data, dict) and data.get("ok", True):
+                if code == 200 and isinstance(data, dict) and data.get("ok") is True:
                     return SendResult(True, "ok", rate_limited=limited)
-                if code == 429:
+                if code == 200 and not isinstance(data, dict):
+                    # proxy / captive portal / HTML page: not a Telegram answer, so the message was NOT delivered
+                    last = SendResult(False, "HTTP 200: unexpected non-JSON response body", retryable=True, rate_limited=limited)
+                    wait = 1.0 * (2 ** (attempt - 1))
+                    log.warning("telegram 200 for %s but the body is not a JSON object (try %d/%d)", name, attempt, MAX_TRIES)
+                elif code == 429:
                     limited += 1
-                    ra = float(((data.get("parameters") or {}).get("retry_after", 1)) if isinstance(data, dict) else 1)
-                    ra = min(max(ra, 0.0), RETRY_AFTER_CAP)
+                    try:
+                        ra = max(float(params.get("retry_after", 1)), 0.0)
+                    except (TypeError, ValueError):
+                        ra = 1.0
                     last = SendResult(False, "HTTP 429: %s" % (desc or "Too Many Requests"), retry_after=ra,
                                       retryable=True, rate_limited=limited)
-                    wait = ra
                     log.warning("telegram 429 for %s, retry_after=%ss (try %d/%d)", name, ra, attempt, MAX_TRIES)
-                elif code >= 500:
+                    if max_wait is not None and ra > max_wait:
+                        last.detail += " (retry_after %ss)" % ra
+                        return last
+                    wait = min(ra, RETRY_AFTER_CAP)           # only the inline sleep is capped; callers schedule with retry_after
+                elif code >= 500 or code in (407, 408):
                     last = SendResult(False, "HTTP %d: %s" % (code, desc or "server error"), retryable=True,
                                       rate_limited=limited)
                     wait = 1.0 * (2 ** (attempt - 1))
                     log.warning("telegram %d for %s (try %d/%d)", code, name, attempt, MAX_TRIES)
+                elif code == 400 and "can't parse entities" in desc.lower() and not plain_done and "parse_mode" in body:
+                    plain_done = True                          # one more try as plain text before giving up
+                    body = dict(body)
+                    body.pop("parse_mode", None)
+                    body["text"] = text
+                    attempt -= 1
+                    log.warning("telegram 400 for %s (%s): retrying once as plain text", name, desc)
+                    continue
                 else:
                     # 400/401/403/404 and anything else: retrying will not help
+                    if code == 400 and "migrate_to_chat_id" in (desc + str(params)):
+                        new_id = params.get("migrate_to_chat_id", "?")
+                        log.error("telegram chat for %s was upgraded to a supergroup: set chat_id to %s", name, new_id)
+                        return SendResult(False, "HTTP 400: chat migrated to a supergroup, set chat_id to %s" % new_id,
+                                          retryable=False, rate_limited=limited)
                     log.error("telegram %d for %s: %s", code, name, desc)
                     return SendResult(False, "HTTP %d: %s" % (code, desc or "rejected"), retryable=False,
                                       rate_limited=limited)
@@ -195,11 +216,17 @@ class TelegramChannel(Channel):
             return SendResult(False, "bot_token is required")
         try:
             r = self._post(channel_cfg, "getMe", None, timeout)
-            data = r.json()
+            try:
+                data = r.json()
+            except ValueError:
+                data = None
         except Exception as e:
             return SendResult(False, ("%s: %s" % (type(e).__name__, self._clean(e, token)))[:300], retryable=True)
-        if r.status_code == 200 and data.get("ok"):
-            return SendResult(True, "bot @%s" % (data.get("result") or {}).get("username", "?"))
+        if not isinstance(data, dict):
+            return SendResult(False, "HTTP %d: unexpected non-JSON response body" % r.status_code, retryable=True)
+        if r.status_code == 200 and data.get("ok") is True:
+            res = data.get("result")
+            return SendResult(True, "bot @%s" % (res.get("username", "?") if isinstance(res, dict) else "?"))
         return SendResult(False, "HTTP %d: %s" % (r.status_code, self._clean(data.get("description", ""), token)))
 
 

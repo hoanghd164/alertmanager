@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - depends on environment
         return _json.loads(b)
 
 _INF = float("inf")
+STANDBY_DOWN_COOLDOWN_S = 600.0     # min seconds between two "standby endpoint down" messages/events for one endpoint
 
 
 # --------------------------------------------------------------------------- policy
@@ -147,7 +148,9 @@ class EpObs:
     updated: Optional[float] = None
     leader_since: float = 0.0
     last_err: str = ""
+    fetch_fail_n: int = 0             # consecutive failed REAL fetches (a good cheap probe does not reset it)
     recent: List[bool] = field(default_factory=list)  # recent probe outcomes (True = ok), newest last
+    fetch_demoted_at: Optional[float] = None  # when it was demoted because of real-fetch failures (no re-promotion for min_active_s)
 
 
 @dataclass
@@ -186,6 +189,11 @@ def _promotable(o, now, p):
             and now - o.good_since >= p.promote_min_s and not _flapping(o, p))
 
 
+def _cooling(o, now, p):
+    """Demoted for real-fetch failures less than min_active_s ago: not eligible for leadership again yet."""
+    return o.fetch_demoted_at is not None and 0 <= now - o.fetch_demoted_at < p.min_active_s
+
+
 def _faster(a, b, p):
     """a is meaningfully faster than b (ratio AND absolute difference)."""
     if a.ewma_ms is None or b.ewma_ms is None:
@@ -198,9 +206,9 @@ def _pick(cands, p):
     top = max(o.priority for o in cands)
     pool = [o for o in cands if o.priority == top]
     best = pool[0]
-    for o in pool[1:]:
-        if _faster(o, best, p):
-            best = o
+    faster = [o for o in pool[1:] if _faster(o, best, p)]
+    if faster:                       # the FASTEST meaningfully-faster one, not the first in config order
+        best = min(faster, key=lambda o: o.ewma_ms)
     return best
 
 
@@ -256,10 +264,12 @@ def elect(gs, now, policy):
         return Decision(None, "group_down", gs.leader is not None, "no endpoint up")
 
     # ---- leader health
+    fetch_only = False                  # "down" only because real fetches fail while the cheap probes pass
     if lo.maintenance:
         bad = "maintenance"
-    elif lo.state != "up" or lo.fails >= p.unhealthy_after:
+    elif lo.state != "up" or lo.fails >= p.unhealthy_after or lo.fetch_fail_n >= p.unhealthy_after:
         bad = "down"
+        fetch_only = lo.state == "up" and lo.fails < p.unhealthy_after
     elif (not _canary_complete(lo)) and lo.nodata_n >= p.nodata_after:
         bad = "nodata"
     else:
@@ -268,12 +278,19 @@ def elect(gs, now, policy):
     others = [o for o in eps.values() if o is not lo]
 
     if bad:
-        why = "%s (fails=%d, canaries %d/%d%s)" % (bad, lo.fails, lo.canary_ok, lo.canary_total,
+        why = "%s (fails=%d, fetch_fails=%d, canaries %d/%d%s)" % (bad, lo.fails, lo.fetch_fail_n, lo.canary_ok, lo.canary_total,
                                                    (", err=%s" % lo.last_err) if lo.last_err else "")
-        tier1 = [o for o in others if _promotable(o, now, p)]
+        others_ok = others
+        if fetch_only:
+            # Real-fetch failures only: move to a replica that is not failing the same way and was not itself demoted for
+            # fetch failures a moment ago. When no such replica exists the leader stays (switching would only flap).
+            others_ok = [o for o in others if o.fetch_fail_n < p.unhealthy_after and not _cooling(o, now, p)]
+        tier1 = [o for o in others_ok if _promotable(o, now, p)]
         if tier1:
             return switch_to(_pick(tier1, p), bad, why)
-        tier2 = [o for o in others if _qualified(o)]
+        tier2 = [o for o in others_ok if _qualified(o)]
+        if fetch_only and not tier2:
+            return Decision(lo.name, "sticky", False, "fetch failures but no better replica: " + why)
         if tier2:   # leader is dead/useless: an unproven qualified candidate beats staying
             return switch_to(_pick(tier2, p), bad, why + "; candidate not yet promoted")
         fb = _fallback(gs, p, lo if bad == "nodata" else None)
@@ -285,7 +302,7 @@ def elect(gs, now, policy):
                         "no endpoint passes all canaries; %s has %d/%d; %s" % (fb.name, fb.canary_ok, fb.canary_total, why))
 
     # ---- leader is healthy: only soft reasons can move it, and only to a promoted candidate
-    cands = [o for o in others if _promotable(o, now, p)]
+    cands = [o for o in others if _promotable(o, now, p) and not _cooling(o, now, p)]
     target = None
     reason = ""
     detail = ""
@@ -297,12 +314,11 @@ def elect(gs, now, policy):
         target, reason = _pick(cands, p), "flapping"
         detail = "leader error rate %d/%d" % (sum(1 for x in lo.recent if not x), len(lo.recent))
     if (target is None and lo.slow_since is not None and now - lo.slow_since >= p.latency_for_s):
-        same = [o for o in cands if o.priority == lo.priority]
+        same = [o for o in cands if o.priority == lo.priority and _faster(o, lo, p)]
         if same:
-            b = _pick(same, p)
-            if _faster(b, lo, p):
-                target, reason = b, "latency"
-                detail = "leader %.0fms vs %s %.0fms for %ds" % (lo.ewma_ms or 0, b.name, b.ewma_ms or 0, now - lo.slow_since)
+            b = min(same, key=lambda o: o.ewma_ms)       # fastest candidate that beats the leader (ties: config order)
+            target, reason = b, "latency"
+            detail = "leader %.0fms vs %s %.0fms for %ds" % (lo.ewma_ms or 0, b.name, b.ewma_ms or 0, now - lo.slow_since)
     if target is None:
         return Decision(lo.name, "sticky", False, "")
     held = (gs.leader_since is not None) and (now - gs.leader_since < p.min_active_s)
@@ -542,7 +558,15 @@ class DatasourceManager(object):
         self._last_probe = {}
         self._last_accr = {}
         self._targets = {}       # grp -> (ts, leader, list)
+        self._lost_leader: Dict[str, str] = {}
         self._pool_obj = None
+        self._probe_pool_obj = None                  # probes get their own small pool: dead replicas must not delay fetches
+        self._pool_lock = threading.Lock()           # guards creation/shutdown of _pool_obj (separate from the RLock: no inversion)
+        self._custom_sf = session_factory is not None
+        self._cfg_maint = {}     # (grp, ep) -> maintenance_until value from config that was last APPLIED
+        self._grace_used = {}    # grp -> in_grace() was consulted since the last end_loop
+        self._grace_idle = {}    # grp -> end_loop calls with no consultation
+        self._standby_down_at = {}   # (grp, ep) -> ts of the last "standby down" notification
         self._load_groups(groups, canary, first=True)
 
     # ---- setup / reload
@@ -579,8 +603,10 @@ class DatasourceManager(object):
                         self._sess.pop((g, ep), None)
                         self._last_probe.pop((g, ep), None)
                         self._maint.pop((g, ep), None)
+                        self._cfg_maint.pop((g, ep), None)
                         if gs.leader == ep:
                             gs.leader, gs.leader_since = None, None
+                            self._lost_leader[g] = ep      # hot reload removed the leader: the next election is a failover, not a startup
                 new_order = {}
                 for ep, s in sp.items():
                     o = gs.eps.get(ep)
@@ -588,16 +614,26 @@ class DatasourceManager(object):
                         o = EpObs(ep)
                         self._restore(o, persisted.get((g, ep)), g)
                     o.priority = s.priority
-                    if ep not in old or old[ep].maint_until != s.maint_until:
+                    key = (g, ep)
+                    if first:
+                        # startup: config wins. A DB-restored maintenance with no config value is dropped.
                         if s.maint_until is not None:
-                            self._maint[(g, ep)] = s.maint_until
-                        elif (g, ep) in self._maint and ep in old:
-                            self._maint.pop((g, ep), None)
-                    elif (g, ep) not in self._maint and ep not in old and s.maint_until is not None:
-                        self._maint[(g, ep)] = s.maint_until
+                            self._maint[key] = s.maint_until
+                        else:
+                            self._maint.pop(key, None)
+                        self._cfg_maint[key] = s.maint_until
+                    elif s.maint_until != self._cfg_maint.get(key):
+                        # the config value itself changed: apply it. An unchanged config value never overrides control/DB state.
+                        if s.maint_until is not None:
+                            self._maint[key] = s.maint_until
+                        else:
+                            self._maint.pop(key, None)
+                        self._cfg_maint[key] = s.maint_until
                     new_order[ep] = o
                 gs.eps = new_order          # keep config order
                 self._spec[g] = sp
+                if first:
+                    self._purge_expired_maint(g, self.clock.now())
                 if first and gs.leader is None:
                     best = None
                     for o in gs.eps.values():
@@ -609,6 +645,12 @@ class DatasourceManager(object):
                     self._last_probe.pop((g, ep), None)   # re-probe soon after (re)load
                     if (g, ep) not in self._sess:
                         self._sess[(g, ep)] = self._sf(ep)
+
+    def _purge_expired_maint(self, g, now):
+        for k in [k for k in self._maint if k[0] == g and now >= self._maint[k]]:
+            del self._maint[k]
+            if k[1] in self._gs[g].eps and self.store is not None:
+                self._persist(g, k[1], now)
 
     def _restore(self, o, d, grp):
         if not d:
@@ -630,7 +672,7 @@ class DatasourceManager(object):
             o.good_since = o.updated or o.last_ok
 
     def _forget_group(self, g):
-        for d in (self._gs, self._spec, self._pol, self._grace, self._gdown, self._last_accr, self._targets):
+        for d in (self._gs, self._spec, self._pol, self._grace, self._gdown, self._last_accr, self._targets, self._lost_leader):
             d.pop(g, None)
         self._nodata_flag.discard(g)
         for k in [k for k in self._sess if k[0] == g]:
@@ -639,24 +681,123 @@ class DatasourceManager(object):
             del self._last_probe[k]
         for k in [k for k in self._maint if k[0] == g]:
             del self._maint[k]
+        for k in [k for k in self._cfg_maint if k[0] == g]:
+            del self._cfg_maint[k]
+        for d in (self._grace_used, self._grace_idle):
+            d.pop(g, None)
+        for k in [k for k in self._standby_down_at if k[0] == g]:
+            del self._standby_down_at[k]
 
-    def update_groups(self, groups, canary):
-        """Hot reload: keep state of unchanged endpoints, forget removed ones."""
-        self._load_groups(groups, canary, first=False)
+    def update_groups(self, groups, canary, settings=None):
+        """Hot reload: keep state of unchanged endpoints, forget removed ones.
+
+        With `settings` (project.settings) the datasource_policy is rebuilt: per-group Policy objects are recreated and the
+        cached HTTP sessions are dropped so new proxies / timeouts / worker limits apply. Everything that can raise (bad
+        per-group values, bad endpoint specs) is built into locals first; on any failure the old config stays in force."""
+        with self._lock:
+            drop = False
+            old = (self.policy, self._group_policy_in, self._sf, dict(self._sess))
+            snap = self._snapshot_groups()
+            try:
+                if settings is not None:
+                    dp = settings.get("datasource_policy") or {}
+                    new_policy = Policy.from_settings(dp)
+                    new_in = dict(dp.get("groups") or {})
+                    new_sf = self._sf if self._custom_sf else _default_session_factory(new_policy.max_workers, new_policy.proxies)
+                    for g in groups:                       # validate everything BEFORE touching live state
+                        o = new_in.get(g)
+                        if o is not None and not isinstance(o, Policy):
+                            new_policy.with_override(o)
+                    for specs in groups.values():
+                        for x in specs:
+                            _Spec(x)
+                    self.policy, self._group_policy_in, self._sf = new_policy, new_in, new_sf
+                    self._sess.clear()                   # _load_groups recreates them under the same lock
+                    drop = True
+                self._load_groups(groups, canary, first=False)
+            except Exception:
+                self.policy, self._group_policy_in, self._sf = old[0], old[1], old[2]
+                self._sess.clear()
+                self._sess.update(old[3])
+                self._restore_groups(snap)             # _load_groups mutates many dicts incrementally: undo all of it
+                raise
+        if drop:
+            self._drop_pool()
+            self._drop_pool(probe=True)
+
+    _GROUP_DICTS = ("_pol", "_gs", "_gdown", "_spec", "_maint", "_cfg_maint", "_last_probe", "_lost_leader",
+                    "_grace", "_last_accr", "_targets", "_grace_used", "_grace_idle", "_standby_down_at")
+
+    def _snapshot_groups(self):
+        """Copy of everything _load_groups mutates (caller holds the lock)."""
+        snap = {"_canary": dict(self._canary), "_nodata_flag": set(self._nodata_flag)}
+        for n in self._GROUP_DICTS:
+            snap[n] = dict(getattr(self, n))
+        snap["_gs_state"] = [(gs, dict(gs.eps), gs.leader, gs.leader_since) for gs in self._gs.values()]
+        return snap
+
+    def _restore_groups(self, snap):
+        self._canary = snap["_canary"]
+        self._nodata_flag.clear()
+        self._nodata_flag.update(snap["_nodata_flag"])
+        for n in self._GROUP_DICTS:
+            d = getattr(self, n)
+            d.clear()
+            d.update(snap[n])
+        for gs, eps, leader, since in snap["_gs_state"]:
+            gs.eps, gs.leader, gs.leader_since = eps, leader, since
+
+    def _drop_pool(self, only=None, probe=False):
+        """Detach and shut down the fetch pool (or the probe pool); only when it is still `only`, if given."""
+        with self._pool_lock:
+            pool = self._probe_pool_obj if probe else self._pool_obj
+            if pool is None or (only is not None and pool is not only):
+                return
+            if probe:
+                self._probe_pool_obj = None
+            else:
+                self._pool_obj = None
+        pool.shutdown(wait=False)
 
     def close(self):
-        with self._lock:
-            pool, self._pool_obj = self._pool_obj, None
-        if pool is not None:
-            pool.shutdown(wait=False)
+        self._drop_pool()
+        self._drop_pool(probe=True)
 
-    def _pool(self, workers=None):
+    def _pool(self, workers=None, probe=False):
         w = workers or self.policy.max_workers
+        if probe:
+            with self._pool_lock:
+                if self._probe_pool_obj is None:
+                    self._probe_pool_obj = ThreadPoolExecutor(max_workers=max(2, min(8, self.policy.max_workers)))
+                return self._probe_pool_obj, False
         if workers and workers != self.policy.max_workers:
             return ThreadPoolExecutor(max_workers=w), True
-        if self._pool_obj is None:
-            self._pool_obj = ThreadPoolExecutor(max_workers=self.policy.max_workers)
-        return self._pool_obj, False
+        with self._pool_lock:
+            if self._pool_obj is None:
+                self._pool_obj = ThreadPoolExecutor(max_workers=self.policy.max_workers)
+            return self._pool_obj, False
+
+    def _submit_many(self, calls, workers=None, probe=False):
+        """Run [(fn, args)] on the pool and return the results in order. A pool that was shut down by a concurrent hot reload
+        ('cannot schedule new futures after shutdown') is replaced and only the not-yet-submitted calls are submitted again."""
+        futs = []
+        for attempt in (0, 1):
+            pool, tmp = self._pool(workers, probe)
+            try:
+                try:
+                    while len(futs) < len(calls):
+                        fn, args = calls[len(futs)]
+                        futs.append(pool.submit(fn, *args))
+                except RuntimeError:
+                    if attempt:
+                        raise
+                    if not tmp:
+                        self._drop_pool(only=pool, probe=probe)
+                    continue
+                return [f.result() for f in futs]
+            finally:
+                if tmp:
+                    pool.shutdown(wait=False)
 
     # ---- public read API
 
@@ -681,13 +822,27 @@ class DatasourceManager(object):
             return not (o is not None and o.canary_total and o.canary_ok < o.canary_total)
 
     def in_grace(self, grp):
-        return self._grace.get(grp, 0) > 0
+        if self._grace.get(grp, 0) > 0:
+            self._grace_used[grp] = True
+            return True
+        return False
 
     def end_loop(self):
+        """A grace loop counts only when the loop actually consulted in_grace() while the grace was active, so a failover that
+        happens in the async probe thread MID-loop (after the engine already looked) does not burn one of the grace loops.
+        A group nobody consults decays after 2 idle loops."""
         with self._lock:
             for g in list(self._grace):
-                if self._grace[g] > 0:
+                if self._grace[g] <= 0:
+                    continue
+                if self._grace_used.pop(g, False):
                     self._grace[g] -= 1
+                    self._grace_idle[g] = 0
+                else:
+                    self._grace_idle[g] = self._grace_idle.get(g, 0) + 1
+                    if self._grace_idle[g] >= 2:
+                        self._grace[g] -= 1
+                        self._grace_idle[g] = 0
 
     def set_maintenance(self, grp, ep, until_ts):
         with self._lock:
@@ -750,16 +905,13 @@ class DatasourceManager(object):
                 pol = self._pol[g]
                 for ep in gs.eps:
                     last = self._last_probe.get((g, ep))
+                    if last is not None and now < last:      # wall clock stepped back: do not wait out the difference
+                        self._last_probe[(g, ep)] = now
+                        last = None
                     if force or last is None or now - last >= pol.probe_interval_s:
                         jobs.append((g, ep, list(self._canary.get(g, ())), pol, self._sess[(g, ep)]))
         if jobs:
-            pool, tmp = self._pool()
-            try:
-                futs = [(j, pool.submit(self._probe_one, j[0], j[1], j[2], j[3], j[4])) for j in jobs]
-                results = [(j, f.result()) for j, f in futs]
-            finally:
-                if tmp:
-                    pool.shutdown(wait=False)
+            results = list(zip(jobs, self._submit_many([(self._probe_one, (j[0], j[1], j[2], j[3], j[4])) for j in jobs], probe=True)))
             for j, pr in results:
                 self._apply_probe(j[0], j[1], pr, now)
         with self._lock:
@@ -833,8 +985,17 @@ class DatasourceManager(object):
         was = o.state
         if o.fails >= pol.unhealthy_after or o.state == "unknown":
             o.state = "down"
-        if was != "down" and o.state == "down" and gs.leader != o.name:
+        if was != "down" and o.state == "down" and gs.leader != o.name and self._standby_may_notify(grp, o.name, now):
             self._emit("down", grp, o.name, "", "down", "standby endpoint down: %s" % o.last_err, now)
+
+    def _standby_may_notify(self, grp, ep, now):
+        """Per-endpoint cooldown so a flapping standby does not produce a message+event on every fail/ok/fail cycle."""
+        k = (grp, ep)
+        last = self._standby_down_at.get(k)
+        if last is not None and 0 <= now - last < STANDBY_DOWN_COOLDOWN_S:
+            return False
+        self._standby_down_at[k] = now
+        return True
 
     def _state_dict(self, grp, o):
         return {"state": o.state, "last_ok": o.last_ok, "fails": o.fails, "latency_ms": o.latency_ms,
@@ -858,8 +1019,17 @@ class DatasourceManager(object):
         """Run election for grp and apply the decision. Caller holds the lock."""
         gs = self._gs[grp]
         pol = self._pol[grp]
+        if gs.leader_since is not None and gs.leader_since > now:       # wall clock stepped back
+            gs.leader_since = now
         for o in gs.eps.values():
+            for attr in ("good_since", "slow_since"):
+                if getattr(o, attr) is not None and getattr(o, attr) > now:
+                    setattr(o, attr, now)
             mu = self._maint.get((grp, o.name))
+            if mu is not None and now >= mu:                             # expired: purge so it is not restored later
+                del self._maint[(grp, o.name)]
+                self._persist(grp, o.name, now)
+                mu = None
             o.maintenance = mu is not None and now < mu
         update_slow(gs, now, pol)
         d = elect(gs, now, pol)
@@ -871,11 +1041,18 @@ class DatasourceManager(object):
         else:
             self._nodata_flag.discard(grp)
         if d.leader == old:
+            if old is None and not self._gdown.get(grp):
+                # group has no eligible endpoint at startup: announce it once (group_up follows, with grace)
+                self._gdown[grp] = True
+                self._emit("group_down", grp, "", "", "group_down", d.detail, now)
             return d
         day = _day(now)
         if old is not None and old in gs.eps:
             gs.eps[old].leader_since = 0.0
             gs.eps[old].slow_since = None
+            if gs.eps[old].fetch_fail_n >= pol.unhealthy_after:
+                gs.eps[old].fetch_demoted_at = now
+            gs.eps[old].fetch_fail_n = 0         # demoted: it must earn leadership back through the normal probe rules
         if d.leader is None:
             gs.leader, gs.leader_since = None, None
             self._gdown[grp] = True
@@ -891,11 +1068,15 @@ class DatasourceManager(object):
                     self._gdown[grp] = False
                     self._grace[grp] = pol.failover_grace_loops
                     self._emit("group_up", grp, "", d.leader, "group_up", d.detail, now)
+                elif grp in self._lost_leader:     # the leader was removed from the config by a hot reload: normal failover
+                    self._grace[grp] = pol.failover_grace_loops
+                    self._emit("switch", grp, self._lost_leader[grp], d.leader, d.reason, d.detail, now)
                 else:   # startup election: recorded for history, not notified
                     self._emit("switch", grp, "", d.leader, d.reason, d.detail, now, notify=False)
             else:
                 self._grace[grp] = pol.failover_grace_loops
                 self._emit("switch", grp, old, d.leader, d.reason, d.detail, now)
+            self._lost_leader.pop(grp, None)
         if old is not None:
             self._persist(grp, old, now)
         if d.leader is not None:
@@ -912,10 +1093,19 @@ class DatasourceManager(object):
             pol = self._pol[grp]
             o = gs.eps[ep]
             o.updated = now
+            o.fetch_fail_n += 1
             self._mark_fail(grp, o, err, now, pol)
             self.store.bump_stats(grp, ep, _day(now), probes=1)
             self._persist(grp, ep, now)
             self._elect(grp, now)
+
+    def note_success(self, grp, ep):
+        """A real fetch succeeded: the consecutive real-fetch failure counter restarts."""
+        with self._lock:
+            gs = self._gs.get(grp)
+            o = gs.eps.get(ep) if gs is not None else None
+            if o is not None and o.fetch_fail_n:
+                o.fetch_fail_n = 0
 
     # ---- fetching
 
@@ -924,19 +1114,14 @@ class DatasourceManager(object):
         out = {}
         if not jobs:
             return out
-        pool, tmp = self._pool(workers)
-        try:
-            futs = []
-            for g, q, ep in jobs:
-                pol = self._pol.get(g, self.policy)
-                to = timeout if timeout is not None else pol.timeout_s
-                ms = max_series if max_series is not None else pol.max_series
-                futs.append(((g, q), pool.submit(self._query_job, g, ep, q, (min(3.0, to), to), ms)))
-            for key, f in futs:
-                out[key] = f.result()
-        finally:
-            if tmp:
-                pool.shutdown(wait=False)
+        calls = []
+        for g, q, ep in jobs:
+            pol = self._pol.get(g, self.policy)
+            to = timeout if timeout is not None else pol.timeout_s
+            ms = max_series if max_series is not None else pol.max_series
+            calls.append((self._query_job, (g, ep, q, (min(3.0, to), to), ms)))
+        for (g, q, _ep), r in zip(jobs, self._submit_many(calls, workers)):
+            out[(g, q)] = r
         return out
 
     def _query_job(self, grp, ep, query, timeout, max_series):
@@ -961,9 +1146,16 @@ class DatasourceManager(object):
         results.update(self._run_queries(jobs, timeout, workers, max_series))
         # failures: count against the leader, re-elect, retry once on a replacement
         failed = {}
+        okeps = set()
         for (g, q), r in results.items():
+            if r.ok is True and r.endpoint:
+                okeps.add((g, r.endpoint))
             if r.ok is False and r.endpoint:
                 failed.setdefault(g, {}).setdefault(r.endpoint, r.err)
+        for g, ep in okeps:
+            self.note_success(g, ep)
+            failed.get(g, {}).pop(ep, None)      # one good query in this loop: the endpoint works, a bad query is not its fault
+        failed = {g: eps for g, eps in failed.items() if eps}
         retry = []
         for g, eps in failed.items():
             for ep, err in eps.items():
@@ -980,6 +1172,8 @@ class DatasourceManager(object):
             noted = set()
             for key, r in rr.items():
                 results[key] = r
+                if r.ok is True and r.endpoint:
+                    self.note_success(key[0], r.endpoint)
                 if r.ok is False and r.endpoint and (key[0], r.endpoint) not in noted:
                     noted.add((key[0], r.endpoint))
                     self.note_failure(key[0], r.endpoint, r.err)
@@ -1011,7 +1205,7 @@ class DatasourceManager(object):
             ld = self.leader(grp)
             c = self._targets.get(grp)
             ttl = self._pol[grp].targets_ttl_s if grp in self._pol else self.policy.targets_ttl_s
-            if c and c[1] == ld and now - c[0] < ttl:
+            if c and c[1] == ld and 0 <= now - c[0] < ttl:
                 return c[2]
             if ld is None:
                 return c[2] if c else []

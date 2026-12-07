@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hmac
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import secrets
@@ -24,6 +26,7 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, redirect, request, send_from_directory, session
 from flask.sessions import SecureCookieSessionInterface
 
+from alm import auth
 from alm import paths
 from alm import service
 from alm.service import ServiceError
@@ -69,23 +72,156 @@ class _Session(SecureCookieSessionInterface):
             return bool(app.config["ALM_COOKIE_SECURE"])
 
 
-def _load_secret(path):
-    """Read (or create, mode 0600) the session signing key stored next to the database."""
+def _write_secret_atomic(path):
+    """Write a fresh key to a temp file (0600), fsync, rename over `path` (never leaves a half-written file)."""
+    key = secrets.token_hex(32)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
-            f.write(secrets.token_hex(32))
-    except FileExistsError:
-        pass
+            f.write(key)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return key
+
+
+def _load_secret(path):
+    """Read (or create, mode 0600) the session signing key stored next to the database. An empty or truncated file
+    (crash during the first write) is regenerated atomically; this only logs the users out.
+    The whole read-or-create step runs under an flock on `<path>.lock`, so two web processes starting together agree on one key."""
+    lock_fd = None
+    try:
+        lock_fd = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except OSError:
+        lock_fd = None                                  # cannot lock (read-only fs ...): fall back to the O_EXCL protocol below
+    try:
+        return _load_secret_locked(path)
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
+def _load_secret_locked(path):
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        key = ""
+    if len(key) < 32:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            key = _write_secret_atomic(path)
+        except FileExistsError:
+            with open(path) as f:
+                key = f.read().strip()
+            if len(key) < 32:
+                key = _write_secret_atomic(path)
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
-    with open(path) as f:
-        key = f.read().strip()
-    if len(key) < 32:
-        raise RuntimeError("web secret file is too short: %s" % path)
     return key
+
+
+def _bad_const(name):
+    raise ApiError("invalid", "%s is not allowed in JSON (use a finite number)" % name, 400)
+
+
+def _finite(o):
+    if isinstance(o, float):
+        return math.isfinite(o)
+    if isinstance(o, dict):
+        return all(_finite(v) for v in o.values())
+    if isinstance(o, list):
+        return all(_finite(v) for v in o)
+    return True
+
+
+def _parse_json(raw):
+    """Strict JSON: NaN / Infinity / -Infinity and overflowing literals (1e999) are a 400, never a 500 or invalid output."""
+    try:
+        d = json.loads(raw.decode("utf-8"), parse_constant=_bad_const)
+    except ApiError:
+        raise
+    except (ValueError, RecursionError):
+        raise ApiError("invalid", "body must be valid JSON", 400)
+    if not _finite(d):
+        raise ApiError("invalid", "numbers must be finite", 400)
+    return d
+
+
+MAX_UNTIL_YEARS = 10
+_PATH_RE = re.compile(r"(?<![\w.:/])(?:/[^/\s,;:'\"()\[\]]+)+")
+_SECRET_KEY = re.compile(r"(token|password|passwd|secret|api_key)", re.I)
+
+
+def _basenames(text):
+    """Strip directory parts from absolute paths inside a message (viewers must not learn the install layout)."""
+    return _PATH_RE.sub(lambda m: m.group(0).rsplit("/", 1)[-1], str(text))
+
+
+_PATH_SKIP = ("/api/",)                                            # request paths in audit messages are not install paths
+_URL_CRED = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")                 # scheme://user:pass@host
+_BARE_CRED = re.compile(r"(?<![\w.@/:=-])[A-Za-z_][\w.-]*:(?=[^\s@/:]*[A-Za-z])[^\s@/:]{3,}@(?=[\w.-])")  # user:pass@host (no scheme)
+_REDACT_KEYS = ("msg", "message", "detail", "summary", "text")
+
+
+def _redact_paths(text):
+    """Basename-only for absolute paths (viewers must not learn the install layout); /api/... request paths are kept."""
+    def sub(m):
+        t = m.group(0)
+        return t if t.startswith(_PATH_SKIP) else t.rsplit("/", 1)[-1]
+    return _PATH_RE.sub(sub, str(text))
+
+
+def _redact_obj(o, key=None):
+    """Deep copy where message-like strings (msg/detail/summary...) lose their directory parts (viewer accounts)."""
+    if isinstance(o, dict):
+        return {k: _redact_obj(v, k) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_redact_obj(x, key) for x in o]
+    if isinstance(o, str) and key in _REDACT_KEYS:
+        return _redact_paths(o)
+    return o
+
+
+def _mask_creds(text, bare=True):
+    """Mask credentials inside a string: `://user:pass@host` and (viewers) a bare `user:pass@host`."""
+    text = _URL_CRED.sub(r"\1***:***@", text)
+    return _BARE_CRED.sub("***:***@", text) if bare else text
+
+
+def _mask_obj(o, bare=True):
+    if isinstance(o, dict):
+        return {k: _mask_obj(v, bare) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_mask_obj(x, bare) for x in o]
+    return _mask_creds(o, bare) if isinstance(o, str) else o
+
+
+_clean = auth.clean_for_log
+
+
+def _viewer_secrets(o):
+    """Deep copy where secret-looking strings show at most their last 4 characters (viewer accounts); credentials in
+    URLs / bare user:pass@host strings are masked in every string, whatever the key."""
+    if isinstance(o, dict):
+        return {k: (("***" + v[-4:] if len(v) >= 12 else "***") if _SECRET_KEY.search(str(k)) and isinstance(v, str) and v else _viewer_secrets(v))
+                for k, v in o.items()}
+    if isinstance(o, list):
+        return [_viewer_secrets(x) for x in o]
+    return _mask_creds(o) if isinstance(o, str) else o
 
 
 def web_options(base, config_dir):
@@ -143,11 +279,10 @@ def create_app(base=None, config_dir=None):
     def body():
         if request.content_length and request.content_length > MAX_BODY:
             raise ApiError("invalid", "request body too large", 413)
-        d = request.get_json(silent=True)
-        if d is None:
-            if request.get_data(cache=True) in (b"", None):
-                return {}
-            raise ApiError("invalid", "body must be valid JSON", 400)
+        raw = request.get_data(cache=True)
+        if raw in (b"", None):
+            return {}
+        d = _parse_json(raw)
         if not isinstance(d, dict):
             raise ApiError("invalid", "body must be a JSON object", 400)
         return d
@@ -170,6 +305,90 @@ def create_app(base=None, config_dir=None):
             return float(v)
         except ValueError:
             raise ApiError("invalid", "%s must be a number" % name, 400)
+
+    def bfield(d, key, default=False):
+        """A JSON boolean field: a missing key gives `default` (None = required), anything but a real bool is a 400."""
+        if key not in d:
+            if default is None:
+                raise ApiError("invalid", "%s is required (true or false)" % key, 400)
+            return default
+        v = d[key]
+        if not isinstance(v, bool):
+            raise ApiError("invalid", "%s must be true or false" % key, 400)
+        return v
+
+    def sfield(d, key, maxlen=128, required=False):
+        v = d.get(key)
+        if v is None or v == "":
+            if required:
+                raise ApiError("invalid", "%s is required" % key, 400)
+            return ""
+        if not isinstance(v, str):
+            raise ApiError("invalid", "%s must be a string" % key, 400)
+        return v[:maxlen]
+
+    def str_list(d, key, required=False, allow_dicts=False):
+        """A JSON list of strings (or, with allow_dicts, of {endpoint, priority, note} objects); a string or anything else is a 400."""
+        v = d.get(key)
+        if v is None:
+            if required:
+                raise ApiError("invalid", "%s is required (a list)" % key, 400)
+            return []
+        if not isinstance(v, list):
+            raise ApiError("invalid", "%s must be a list" % key, 400)
+        for x in v:
+            if isinstance(x, str):
+                continue
+            if allow_dicts and isinstance(x, dict):
+                continue
+            raise ApiError("invalid", "%s items must be strings%s" % (key, " or objects" if allow_dicts else ""), 400)
+        return v
+
+    LIST_KEYS = ("depends_on", "match_on", "contacts", "drop_labels", "members")
+
+    def check_lists(o, keys=LIST_KEYS):
+        """Reject a string (or any non-list) for the keys that must be lists of strings."""
+        if isinstance(o, dict):
+            for k in keys:
+                if k in o and o[k] is not None:
+                    str_list(o, k)
+        return o
+
+    def check_until(v, what="until", current=None):
+        """until: finite epoch / ISO / duration / the documented 'forever' keyword; must be in the future and within 10 years.
+        `current` = the stored value of the thing being edited: resending it unchanged is not re-validated (a 'forever' or
+        already expired silence can still get a new reason)."""
+        if v in (None, "", False):
+            return v
+        if current is not None and not isinstance(v, bool):
+            try:
+                if float(v) == float(current):
+                    return v
+            except (TypeError, ValueError):
+                pass
+        if isinstance(v, bool):
+            raise ApiError("invalid", "%s is not a time" % what, 400)
+        if isinstance(v, str) and v.strip().lower() in ("forever", "true", "indefinitely"):
+            return v
+        now = time.time()
+        try:
+            ts = service.parse_when(v, now, what)
+        except ServiceError:
+            raise
+        except (ValueError, OverflowError, OSError):
+            raise ApiError("invalid", "%s is not a valid time" % what, 400)
+        if not math.isfinite(ts) or ts <= now:
+            raise ApiError("invalid", "%s must be in the future" % what, 400)
+        if ts > now + MAX_UNTIL_YEARS * 365 * 86400:
+            raise ApiError("invalid", "%s is more than %d years away (use 'forever' for no end)" % (what, MAX_UNTIL_YEARS), 400)
+        return v
+
+    def num_field(d, key, default, lo, hi):
+        """A JSON number (int, not bool) inside [lo, hi]; a missing key gives the default."""
+        v = d.get(key, default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            raise ApiError("invalid", "%s must be a number between %s and %s" % (key, lo, hi), 400)
+        return v
 
     def bparam(name):
         return str(request.args.get(name, "")).lower() in ("1", "true", "yes", "on")
@@ -338,6 +557,8 @@ def create_app(base=None, config_dir=None):
             if e.code == "forbidden":
                 raise ApiError("too_many_attempts", e.message, 429, e.details)
             raise
+        for who in auth.THROTTLE.pop_spray():
+            audit(_clean(who), "possible password spraying on %s" % _clean(who))
         if not user:
             raise ApiError("invalid_credentials", "invalid username or password", 401)
         start_session(user)
@@ -383,7 +604,8 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/health")
     def r_health(ctx):
-        return service.health(ctx)
+        out = service.health(ctx)
+        return out if g.user["role"] == "admin" else _redact_obj(out)
 
     @api("/api/overview")
     def r_overview(ctx):
@@ -401,7 +623,7 @@ def create_app(base=None, config_dir=None):
             out["switches"] = service.endpoint_history(ctx, since=time.time() - 7 * 86400, limit=10)
         except Exception:
             out["switches"] = []
-        return out
+        return out if g.user["role"] == "admin" else _redact_obj(out)
 
     @api("/api/alerts")
     def r_alerts(ctx):
@@ -412,7 +634,7 @@ def create_app(base=None, config_dir=None):
     @api("/api/alerts/silence", ("POST",))
     def r_alert_silence(ctx):
         d = body()
-        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=check_until(d.get("until")),
                                     reason=d.get("reason") or "", by=g.user["name"])
 
     @api("/api/alerts/<alert_id>")
@@ -425,8 +647,9 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/events")
     def r_events(ctx):
-        return service.events(ctx, limit=iparam("limit", 100, 1, 1000), kind=sparam("kind"), rule=sparam("rule"),
-                              group=sparam("group"), before_id=iparam("before_id", None, 1, 2 ** 62))
+        out = service.events(ctx, limit=iparam("limit", 100, 1, 1000), kind=sparam("kind"), rule=sparam("rule"),
+                             group=sparam("group"), before_id=iparam("before_id", None, 1, 2 ** 62))
+        return out if g.user["role"] == "admin" else _redact_obj(out)
 
     # ---- rules
     @api("/api/rules")
@@ -436,18 +659,18 @@ def create_app(base=None, config_dir=None):
     @api("/api/rules", ("POST",))
     def r_rule_new(ctx):
         d = body()
-        return service.rule_save(ctx, d.get("rule", d), orig_id=None), 201
+        return service.rule_save(ctx, check_lists(d.get("rule", d)), orig_id=None), 201
 
     @api("/api/rules/lint", ("POST",), audited=False)
     def r_rule_lint(ctx):
         d = body()
-        return service.rule_lint(ctx, d.get("rule", {}), orig_id=d.get("orig_id"))
+        return service.rule_lint(ctx, check_lists(d.get("rule", {})), orig_id=d.get("orig_id"))
 
     @api("/api/rules/simulate", ("POST",), audited=False)
     def r_rule_sim(ctx):
         d = body()
         iv = d.get("interval", 30)
-        if not isinstance(iv, (int, float)) or iv < 1 or iv > 86400:
+        if isinstance(iv, bool) or not isinstance(iv, (int, float)) or iv < 1 or iv > 86400:
             raise ApiError("invalid", "interval must be 1..86400 seconds", 400)
         vals = str(d.get("values") or "")
         if len(vals) > 20000:
@@ -458,7 +681,7 @@ def create_app(base=None, config_dir=None):
     def r_rule_import(ctx):
         """Import rules from YAML text ({rules: [...]} or a bare list); the logic lives in service.rule_import."""
         d = body()
-        return service.rule_import(ctx, d.get("text"), overwrite=bool(d.get("overwrite")))
+        return service.rule_import(ctx, d.get("text"), overwrite=bfield(d, "overwrite"))
 
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):
@@ -467,7 +690,7 @@ def create_app(base=None, config_dir=None):
     @api("/api/rules/<rule_id>", ("PUT",))
     def r_rule_put(ctx, rule_id):
         d = body()
-        return service.rule_save(ctx, d.get("rule", d), orig_id=rule_id)
+        return service.rule_save(ctx, check_lists(d.get("rule", d)), orig_id=rule_id)
 
     @api("/api/rules/<rule_id>", ("DELETE",))
     def r_rule_del(ctx, rule_id):
@@ -476,21 +699,30 @@ def create_app(base=None, config_dir=None):
     @api("/api/rules/<rule_id>/enable", ("POST",))
     def r_rule_en(ctx, rule_id):
         d = body()
-        return service.rule_set_enabled(ctx, rule_id, bool(d.get("enabled")))
+        return service.rule_set_enabled(ctx, rule_id, bfield(d, "enabled", None))
 
     @api("/api/rules/<rule_id>/test", ("POST",), audited=False)
     def r_rule_test(ctx, rule_id):
         d = body()
         lim = d.get("limit", 50)
+        if isinstance(lim, bool):
+            raise ApiError("invalid", "limit must be a number", 400)
         lim = max(1, min(500, lim)) if isinstance(lim, int) else 50
-        return service.rule_test(ctx, rule_id, group=d.get("group"), limit=lim)
+        return service.rule_test(ctx, rule_id, group=sfield(d, "group") or None, limit=lim)
 
     @api("/api/rules/<rule_id>/send-test", ("POST",), audited=False)
     def r_rule_send_test(ctx, rule_id):
         """Render a sample alert of the rule and (unless preview) really send it to a receiver/group: always, even with send_msg false."""
         d = body()
-        return service.rule_send_test(ctx, rule_id, str(d.get("target") or "")[:128], band=d.get("band"), preview=bool(d.get("preview")),
-                                      kind=str(d.get("kind") or "alert"))
+        target = sfield(d, "target")
+        preview = bfield(d, "preview")
+        band = d.get("band")
+        if band is not None and not isinstance(band, (str, int, float)) or isinstance(band, bool):
+            raise ApiError("invalid", "band must be a string or number", 400)
+        out = service.rule_send_test(ctx, rule_id, target, band=band, preview=preview, kind=sfield(d, "kind") or "alert")
+        if not preview and g.user:
+            audit(g.user["name"], "rule-send-test rule=%s target=%s" % (rule_id, target))
+        return out
 
     # ---- endpoints
     @api("/api/endpoints")
@@ -508,21 +740,23 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/endpoints/probe", ("POST",), audited=False)
     def r_ep_probe(ctx):
-        return service.endpoint_probe(ctx, group=body().get("group"))
+        return service.endpoint_probe(ctx, group=sfield(body(), "group") or None)
 
     @api("/api/endpoints/groups", ("POST",))
     def r_grp_new(ctx):
         d = body()
-        return service.group_save(ctx, d.get("name"), d.get("endpoints") or [], d.get("canary") or [], orig_name=None), 201
+        return service.group_save(ctx, d.get("name"), str_list(d, "endpoints", allow_dicts=True), str_list(d, "canary"), orig_name=None), 201
 
     @api("/api/endpoints/groups/<name>", ("PUT",))
     def r_grp_put(ctx, name):
         d = body()
-        return service.group_save(ctx, d.get("name") or name, d.get("endpoints") or [], d.get("canary") or [], orig_name=name)
+        return service.group_save(ctx, d.get("name") or name, str_list(d, "endpoints", allow_dicts=True), str_list(d, "canary"), orig_name=name,
+                                  force=bfield(d, "force"), dry=bfield(d, "dry"))
 
     @api("/api/endpoints/groups/<name>", ("DELETE",))
     def r_grp_del(ctx, name):
-        return service.group_delete(ctx, name)
+        d = body()
+        return service.group_delete(ctx, name, force=bfield(d, "force"), dry=bfield(d, "dry"))
 
     @api("/api/endpoints/groups/<grp>/endpoints", ("POST",))
     def r_ep_new(ctx, grp):
@@ -540,7 +774,7 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/endpoints/groups/<grp>/endpoints/<addr>/maintenance", ("POST",))
     def r_ep_maint(ctx, grp, addr):
-        return service.endpoint_maintenance(ctx, grp, addr, until=body().get("until"))
+        return service.endpoint_maintenance(ctx, grp, addr, until=check_until(body().get("until")))
 
     @api("/api/targets")
     def r_targets(ctx):
@@ -560,26 +794,31 @@ def create_app(base=None, config_dir=None):
     # ---- notify
     @api("/api/notify")
     def r_notify(ctx):
-        return service.notify_get(ctx)
+        out = service.notify_get(ctx)
+        return out if g.user["role"] == "admin" else _viewer_secrets(out)
 
     @api("/api/notify/test", ("POST",), audited=False)
     def r_notify_test(ctx):
         d = body()
-        return service.notify_test(ctx, d.get("name"), text=d.get("text"))
+        name = sfield(d, "name", 128, required=True)
+        out = service.notify_test(ctx, name, text=sfield(d, "text", 2000) or None)
+        if g.user:
+            audit(g.user["name"], "notify-test name=%s" % name)
+        return out
 
     @api("/api/notify/check", ("POST",), audited=False)
     def r_bot_check(ctx):
-        return service.bot_check(ctx, body().get("id"))
+        return service.bot_check(ctx, sfield(body(), "id", 128, required=True))
 
     @api("/api/notify/<kind>", ("POST",))
     def r_notify_new(ctx, kind):
         d = body()
-        return service.notify_save(ctx, kind, d.get("item", d), orig_id=None), 201
+        return service.notify_save(ctx, kind, check_lists(d.get("item", d), ("members", "receivers") if kind == "group" else ()), orig_id=None), 201
 
     @api("/api/notify/<kind>/<item_id>", ("PUT",))
     def r_notify_put(ctx, kind, item_id):
         d = body()
-        return service.notify_save(ctx, kind, d.get("item", d), orig_id=item_id)
+        return service.notify_save(ctx, kind, check_lists(d.get("item", d), ("members", "receivers") if kind == "group" else ()), orig_id=item_id)
 
     @api("/api/notify/<kind>/<item_id>", ("DELETE",))
     def r_notify_del(ctx, kind, item_id):
@@ -593,7 +832,7 @@ def create_app(base=None, config_dir=None):
     @api("/api/silences", ("POST",))
     def r_sil_new(ctx):
         d = body()
-        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+        return service.silence_save(ctx, id=None, rule=d.get("rule"), match=d.get("match") or {}, until=check_until(d.get("until")),
                                     reason=d.get("reason") or "", by=g.user["name"]), 201
 
     @api("/api/silences/preview", ("POST",), audited=False)
@@ -604,7 +843,14 @@ def create_app(base=None, config_dir=None):
     @api("/api/silences/<sid>", ("PUT",))
     def r_sil_put(ctx, sid):
         d = body()
-        return service.silence_save(ctx, id=sid, rule=d.get("rule"), match=d.get("match") or {}, until=d.get("until"),
+        found = [x for x in service.silences(ctx) if x.get("id") == sid]
+        cur = found[0].get("until") if found else None
+        until = d.get("until")
+        if until in (None, "", False):
+            if not found:                                  # nothing to inherit `until` from: a missing silence is a 404, not a 400
+                raise ApiError("not_found", "silence %s not found" % sid, 404)
+            until = cur                                    # the UI omits an unchanged `until`
+        return service.silence_save(ctx, id=sid, rule=d.get("rule"), match=d.get("match") or {}, until=check_until(until, current=cur),
                                     reason=d.get("reason") or "", by=g.user["name"])
 
     @api("/api/silences/<sid>", ("DELETE",))
@@ -624,16 +870,16 @@ def create_app(base=None, config_dir=None):
     def r_prune(ctx):
         d = body()
         older = d.get("older_s", 0)
-        if not isinstance(older, int) or older < 0:
+        if isinstance(older, bool) or not isinstance(older, int) or older < 0:
             raise ApiError("invalid", "older_s must be a non-negative integer", 400)
-        return service.state_prune(ctx, older, dry=bool(d.get("dry", True)), wait=bool(d.get("wait", True)))
+        return service.state_prune(ctx, older, dry=bfield(d, "dry", True), wait=bfield(d, "wait", True))
 
     @api("/api/state/reset", ("POST",))
     def r_reset(ctx):
         d = body()
         if d.get("confirm") != "RESET":
             raise ApiError("invalid", "type RESET in `confirm` to reset state", 400)
-        return service.state_reset(ctx, rule=d.get("rule") or None, wait=bool(d.get("wait", True)))
+        return service.state_reset(ctx, rule=sfield(d, "rule", 128) or None, wait=bfield(d, "wait", True))
 
     # ---- settings / projects / users
     @api("/api/settings")
@@ -643,7 +889,7 @@ def create_app(base=None, config_dir=None):
             out["console"] = service.projects(ctx)["web"]
         except Exception:
             out["console"] = {}
-        return out
+        return _mask_obj(out, bare=False) if g.user["role"] == "admin" else _viewer_secrets(out)
 
     @api("/api/settings/console", ("PUT",))
     def r_settings_console(ctx):
@@ -659,7 +905,11 @@ def create_app(base=None, config_dir=None):
     @api("/api/settings", ("PUT",))
     def r_settings_put(ctx):
         d = body()
-        return service.settings_save(ctx, d.get("patch", d))
+        patch = d.get("patch", d)
+        if isinstance(patch, dict):
+            check_lists(patch)
+            check_lists(patch.get("rule_defaults"))
+        return service.settings_save(ctx, patch)
 
     @api("/api/projects")
     def r_projects(ctx):
@@ -699,30 +949,40 @@ def create_app(base=None, config_dir=None):
             raise ApiError("invalid", "source must be engine, supervisor or web", 400)
         lim = iparam("limit", 300, 1, 2000)
         q = sparam("q", 100)
-        rx = None
-        if q:
-            if len(q) > 64 or re.search(r"\)\s*[*+?{]", q) or re.search(r"\\[1-9]|\(\?[<P=]", q):
-                # a quantified group or a backreference can take exponential time (e.g. (.|.)*Z): not allowed in log search
-                raise ApiError("invalid", "regex too complex for log search (no quantified groups or backreferences; max 64 chars)", 400)
-            try:
-                rx = re.compile(q, re.I)
-            except re.error as e:
-                raise ApiError("invalid", "bad regex: %s" % e, 400)
-        lines = service.logs(ctx, source=src, level=sparam("level", 16), q=None, limit=2000 if rx else lim,
-                             before=sparam("before", 64))
-        if rx:
-            lines = [x for x in lines if rx.search(str(x.get("msg", ""))[:2000]) or rx.search(str(x.get("logger", "")))][-lim:]
         after = sparam("after", 64)
+        cursor = None
         if after:
-            lines = [x for x in lines if _after(x, after)]
+            try:
+                cursor = float(after)
+            except ValueError:
+                raise ApiError("invalid", "after must be a number", 400)
+            if not math.isfinite(cursor):
+                raise ApiError("invalid", "after must be a finite number", 400)
+        # `q` is a plain case-insensitive substring (done by the service): no regex, so no ReDoS
+        # with a cursor the service reads its maximum (5000 lines) and `limit` applies AFTER the cursor filter
+        lines = service.logs(ctx, source=src, level=sparam("level", 16), q=q, limit=5000 if cursor is not None else lim,
+                             before=sparam("before", 64))
+        truncated = False
+        if cursor is not None:
+            # the service only keeps its newest 5000 matching lines: when the oldest of them is already at/after the cursor, older new
+            # lines may have been dropped (hidden tab, busy log) and the UI is told so
+            truncated = len(lines) >= 5000 and _after(lines[0], cursor)
+            lines = [x for x in lines if _after(x, cursor)]
+            lines = lines[:lim]                     # oldest first: the cursor then advances page by page without gaps
+        if g.user["role"] != "admin":
+            lines = [dict(x, msg=_redact_paths(x.get("msg", ""))) if isinstance(x, dict) else x for x in lines]
+        if bparam("meta"):
+            return {"items": lines, "truncated": truncated}
         return lines
 
     def _after(line, cursor):
-        """Keep lines newer than the cursor (cursor = the `id` or `ts` of the newest line the client has)."""
+        """Keep lines at or after the cursor (cursor = the `ts` of the newest line the client has). `>=` so that lines of the same
+        second as the cursor are never lost (this also covers one ts step of DST fall-back skew); the client de-duplicates by
+        (ts, seq, text hash)."""
         for key in ("id", "ts", "t"):
             if isinstance(line, dict) and key in line:
                 try:
-                    return float(line[key]) > float(cursor)
+                    return float(line[key]) >= float(cursor)
                 except (TypeError, ValueError):
                     return False
         return True
@@ -731,15 +991,21 @@ def create_app(base=None, config_dir=None):
     def r_engine(ctx, kind):
         if kind not in ("reload", "pause", "resume", "probe_now"):
             raise ApiError("not_found", "unknown engine command", 404)
-        return service.engine_control(ctx, kind, wait=bool(body().get("wait", True)))
+        return service.engine_control(ctx, kind, wait=bfield(body(), "wait", True))
 
     @api("/api/config/check")
     def r_cfgcheck(ctx):
-        return service.config_check(ctx, network=bparam("network"))
+        out = service.config_check(ctx, network=bparam("network") and g.user["role"] == "admin")      # a network check probes out: admins only
+        if g.user["role"] != "admin":
+            out = [dict(x, detail=_basenames(x.get("detail", ""))) if isinstance(x, dict) else x for x in out]
+        return out
 
     @api("/api/db")
     def r_db(ctx):
-        return service.db_info(ctx)
+        out = service.db_info(ctx)
+        if g.user["role"] != "admin":
+            out = {k: v for k, v in out.items() if k != "path"}       # the file path is for admins only
+        return out
 
     @api("/api/db/backup", ("POST",))
     def r_db_backup(ctx):

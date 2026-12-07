@@ -21,14 +21,17 @@ from __future__ import annotations
 import fcntl
 import glob
 import os
+import threading
 import re
 import shutil
 import time
+import logging
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 from .util import atomic_write
 
+LOG = logging.getLogger(__name__)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(ROOT, "config")
 FILE = os.path.join(CONFIG_DIR, "projects.yml")
@@ -149,10 +152,23 @@ def save(data, path=FILE) -> None:
         _save(data, path)
 
 
-def enabled(path=FILE) -> List[str]:
-    """Names of enabled projects."""
-    data = load(path)
-    return [n for n, p in data["projects"].items() if (p or {}).get("enabled")]
+def enabled(path=FILE, create=True) -> List[str]:
+    """Names of enabled projects. `create=False` (supervisor): a missing file is never recreated."""
+    data = load(path, create=create)
+    if not isinstance(data.get("projects"), dict):
+        raise ValueError("projects must be a mapping of name -> {enabled: true|false}")
+    out = []
+    for n, p in data["projects"].items():
+        if p is None:
+            continue
+        if not isinstance(p, dict):
+            raise ValueError("project '%s': entry must be a mapping like {enabled: true}" % n)
+        flag = p.get("enabled", False)
+        if flag is not True and flag is not False:
+            raise ValueError("project '%s': enabled must be true or false (unquoted), got %r" % (n, flag))
+        if flag is True:
+            out.append(n)
+    return out
 
 
 def _mutate(path, fn):
@@ -189,12 +205,95 @@ def set_default(name, path=FILE):
     return _mutate(path, fn)
 
 
+class _ThreadNotes:
+    """List-like view of the notes of the last create() ON THIS THREAD (create() clears it at its start)."""
+    _tl = threading.local()
+
+    def _l(self):
+        if not hasattr(self._tl, "v"):
+            self._tl.v = []
+        return self._tl.v
+
+    def clear(self):
+        del self._l()[:]
+
+    def extend(self, items):
+        self._l().extend(items)
+
+    def __len__(self):
+        return len(self._l())
+
+    def __iter__(self):
+        return iter(list(self._l()))
+
+    def __getitem__(self, i):
+        return self._l()[i]
+
+    def __contains__(self, x):
+        return x in self._l()
+
+    def __bool__(self):
+        return bool(self._l())
+
+    def __eq__(self, other):
+        return list(self._l()) == list(other)
+
+
+create_notes = _ThreadNotes()           # notes about the last create() of the calling thread (shown after a copy)
+
+
+def _neutralise_shared_state(main_yml):
+    """Remove an explicit default.database.path / default.logging.dir from a COPIED main.yml: the copy would otherwise
+    share the source's database/log (two engines on one state = duplicate sends). A value containing `<project>` is already
+    per-project and is kept. Returns human-readable notes."""
+    notes = []
+    try:
+        with open(main_yml, encoding="utf-8", newline="") as f:
+            raw = f.read()
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        bom = raw.startswith("\ufeff")
+        text = raw.replace("\r\n", "\n")
+        if bom:
+            text = text[1:]
+        y = _yaml()
+        doc = y.load(text)
+        dflt = doc.get("default") if hasattr(doc, "get") else None
+        changed = False
+        for sec, key in (("database", "path"), ("logging", "dir")):
+            d = dflt.get(sec) if hasattr(dflt, "get") else None
+            if hasattr(d, "get") and key in d:
+                old = d[key]
+                if isinstance(old, str) and "<project>" in old:
+                    continue
+                del d[key]
+                changed = True
+                if not d:
+                    del dflt[sec]
+                notes.append("removed explicit default.%s.%s (%s) from the copy: it now uses the per-project default so it does "
+                             "not share state with the source project" % (sec, key, old))
+        if changed:
+            import io
+            buf = io.StringIO()
+            y.dump(doc, buf)
+            out = buf.getvalue()
+            if eol != "\n":
+                out = out.replace("\n", eol)
+            atomic_write(main_yml, ("\ufeff" if bom else "") + out)
+    except Exception as e:
+        notes.append("could not inspect main.yml of the copy (%s): check default.database.path / default.logging.dir by hand" % e)
+    for n in notes:
+        LOG.warning("project create: %s", n)
+    return notes
+
+
 def create(name, copy_from=None, path=FILE):
     """New project directory (disabled): a copy of another project, or a minimal skeleton."""
     check_name(name)
     if copy_from is not None:
         check_name(copy_from)
     cdir = _cdir(path)
+    create_notes.clear()
+    made = []                                    # dst created by THIS call (removed again on any failure)
 
     def fn(data):
         dst = os.path.join(cdir, name)
@@ -202,8 +301,14 @@ def create(name, copy_from=None, path=FILE):
             raise FileExistsError("config/%s already exists" % name)
         if copy_from:
             src = project_dir(copy_from, path)          # validated + inside the config dir
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".backup", ".lock", "*.tmp", ".tmp-*", "._*"))
+            os.mkdir(dst)                               # atomic: FileExistsError if someone else created it meanwhile
+            made.append(dst)
+            shutil.copytree(src, dst, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".backup", ".lock", "*.tmp", ".tmp-*", "._*"))
+            create_notes.extend(_neutralise_shared_state(os.path.join(dst, "main.yml")))
         else:
+            os.mkdir(dst)
+            made.append(dst)
             os.makedirs(os.path.join(dst, "rules"))
             for rel, text in (("main.yml", MINIMAL_MAIN), ("notify.yml", MINIMAL_NOTIFY),
                               (os.path.join("rules", "common.yml"), MINIMAL_RULES)):
@@ -211,7 +316,13 @@ def create(name, copy_from=None, path=FILE):
                     f.write(text)
         data["projects"][name] = {"enabled": False}
 
-    return _mutate(path, fn)
+    try:
+        return _mutate(path, fn)
+    except BaseException:
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)
+        create_notes.clear()
+        raise
 
 
 def delete(name, path=FILE):
@@ -223,7 +334,7 @@ def delete(name, path=FILE):
     def fn(data):
         if name not in data["projects"]:
             raise KeyError("project '%s' not found" % name)
-        if (data["projects"][name] or {}).get("enabled"):
+        if (data["projects"][name] or {}).get("enabled") is True:
             raise ValueError("disable the project first")
         src = project_dir(name, path)
         trash = os.path.join(cdir, ".trash")

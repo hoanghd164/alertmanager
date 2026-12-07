@@ -40,12 +40,15 @@
     return { id: '', title: '', enable: true, query: '', levels: { '80': 'warning' }, when: '>=', unit: '%', hysteresis: 0, 'for': '2m', repeat: 0, every: '30s', groups: '.*', on_absent: { mode: 'nodata', expire: '1d' },
       depends_on: [], match_on: [], notify: { 'default': Object.keys(NOTIFY.groups)[0] || '' }, contacts: [], runbook: '', message: '', resolved_message: '', drop_labels: ['job', 'instance'] };
   }
+  function lk(o, key) {                                   // case-insensitive key lookup
+    var r; Object.keys(o).forEach(function (k) { if (String(k).toLowerCase() === key && r === undefined) r = o[k]; }); return r;
+  }
   function toModel(d) {
     var isStates = !!d.states && !d.levels;
     var m = { id: d.id, title: d.title, enable: d.enable !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
       'for': d['for'] || '2m', repeat: zero(d.repeat), every: d.every || '30s', groups: d.groups || '.*', on_absent: (d.on_absent && d.on_absent.mode) || 'nodata', expire: (d.on_absent && d.on_absent.expire) || '1d',
-      drop: (d.drop_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && (d.notify['default'] || d.notify.warning)) || '',
-      notify_crit: (d.notify && d.notify.critical) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
+      drop: (d.drop_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
+      notify_crit: (d.notify && typeof d.notify === 'object' && lk(d.notify, 'critical')) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
     if (typeof d.notify === 'string') m.notify = d.notify;
     if (d.levels) Object.keys(d.levels).forEach(function (t) { m.levels.push({ t: t, s: d.levels[t] }); });
     if (d.states && typeof d.states === 'object') Object.keys(d.states).forEach(function (v) { m.states.push({ v: v, name: d.states[v], bad: (d.bad && d.bad[v]) || '' }); });
@@ -64,7 +67,23 @@
     d['for'] = m['for']; d.repeat = String(m.repeat).trim() === '' ? 0 : m.repeat; d.every = m.every; d.groups = m.groups;
     d.on_absent = { mode: m.on_absent, expire: m.expire };
     d.depends_on = m.depends_on.slice(); d.match_on = String(m.match_on).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
-    d.notify = m.notify_crit ? { 'default': m.notify, critical: m.notify_crit } : { 'default': m.notify };
+    // notify: keep EVERY key of the original map (info/warning/error/...), apply only the default/critical fields on top.
+    // A plain string = every severity to one target (never merged with rule_defaults.notify); an empty pick omits the
+    // key so rule_defaults.notify is inherited (never send "").
+    var on0 = base && base.notify, nm = {};
+    if (on0 && typeof on0 === 'object' && !Array.isArray(on0)) {
+      Object.keys(on0).forEach(function (k) { nm[String(k).toLowerCase()] = on0[k]; });   // normalise mixed-case keys
+      var nsrc = nm['default'] !== undefined ? 'default' : (nm.warning !== undefined ? 'warning' : 'default');   // the key that supplied the select value
+      if (m.notify) nm[nsrc] = m.notify; else delete nm[nsrc];
+      if (m.notify_crit) nm.critical = m.notify_crit; else delete nm.critical;
+    } else {
+      if (m.notify) nm['default'] = m.notify;
+      if (m.notify_crit) nm.critical = m.notify_crit;
+    }
+    var nk = Object.keys(nm);
+    if (!nk.length) delete d.notify;
+    else if (nk.length === 1 && nk[0] === 'default' && !m.notify_crit) d.notify = nm['default'];
+    else d.notify = nm;
     d.contacts = m.contacts.slice(); d.runbook = m.runbook; d.message = m.message;
     d.drop_labels = String(m.drop).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
     return d;
@@ -213,17 +232,27 @@
     return API.get('/api/rules/' + API.enc(id)).then(function (r) { openEditor(r.rule, mode, tab); });
   }
 
+  /* per-rule import failures: id + the reason, not only a count */
+  function importErrors(errs) {
+    var rows = errs.map(function (e) { return '<div class="it e">' + icon('alert') + '<div><b>' + esc(e && e.id ? e.id : '?') + '</b> ' + esc(e && e.error ? e.error : '') + '</div></div>'; }).join('');
+    var m = openModal('<h3 style="margin-bottom:8px">' + T('Import finished with errors') + '</h3><div style="max-height:50vh;overflow:auto;margin-bottom:14px">' + rows + '</div><div class="row" style="justify-content:flex-end"><button class="btn" data-x>' + T('Close') + '</button></div>');
+    m.querySelector('[data-x]').onclick = closeAll;
+  }
+
   function sendTest(id) {
     var tgt = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
+    var pseq = 0;                                              // a late preview response must never overwrite a newer one
     API.post('/api/rules/' + API.enc(id) + '/send-test', { preview: true }, { quiet: true }).then(function (pv) {
+      var dflt = tgt.some(function (o) { return o[0] === pv.default_target; }) ? pv.default_target : (tgt[0] || [''])[0];
       var body = function (v, pvw) { var b = { band: v.band, kind: v.kind || 'alert' }; if (pvw) b.preview = true; else b.target = v.target; return b; };
       var show = function (m, v) {
         var o = m.querySelector('#stp'); if (!o) return;
-        API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, true), { quiet: true }).then(function (r) { o.textContent = r.text; }, function (e) { o.textContent = e.message || String(e); });
+        var my = ++pseq;
+        API.post('/api/rules/' + API.enc(id) + '/send-test', body(v, true), { quiet: true }).then(function (r) { if (my === pseq) o.textContent = r.text; }, function (e) { if (my === pseq) o.textContent = e.message || String(e); });
       };
       formModal({ title: T('Send a test alert') + ' · ' + id, okLabel: T('Send now'),
         banner: T('Sends a sample alert of this rule (made-up host) to the chosen Telegram target right now. It is delivered even if “Send messages” is off, because an administrator asked for it. The text starts with [TEST].'),
-        values: { target: pv.default_target || (tgt[0] || [''])[0], band: pv.band, kind: 'alert' },
+        values: { target: dflt, band: pv.band, kind: 'alert' },
         fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }, { k: 'band', label: T('Level / state'), type: 'select', options: pv.bands.map(function (b) { return [b, b]; }), span: 2 }],
         extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
         live: function (m, v) { var sig = v.band + '|' + v.kind; if (sig !== show.last) { show.last = sig; if (show.last !== undefined && (show.n = (show.n || 0) + 1) > 1) show(m, v); } },
@@ -260,7 +289,7 @@
       document.getElementById('imp').onclick = function () {
         formModal({ title: T('Import rules from YAML'), banner: T('Rules are linted first. Existing ids are skipped unless you tick overwrite.'), okLabel: T('Validate & import'),
           fields: [{ k: 'text', label: 'YAML', type: 'textarea', rows: 9, span: 4, ph: 'rules:\n  - id: my-rule\n    title: My rule\n    query: up\n    states: {0: down, 1: up}\n    bad: {0: critical}', req: true }, { k: 'ow', label: T('Overwrite'), type: 'switch', swLabel: T('replace rules with the same id'), span: 4 }],
-          onSave: function (v) { return act(API.post('/api/rules/import', { text: v.text, overwrite: !!v.ow }), null, function (r) { closeAll(); toast(T('{a} imported, {b} skipped, {c} failed', { a: num(r.imported.length), b: num(r.skipped.length), c: num(r.errors.length) }), r.errors.length ? 'err' : ''); rerender(); }); } });
+          onSave: function (v) { return act(API.post('/api/rules/import', { text: v.text, overwrite: !!v.ow }), null, function (r) { closeAll(); toast(T('{a} imported, {b} skipped, {c} failed', { a: num(r.imported.length), b: num(r.skipped.length), c: num(r.errors.length) }), r.errors.length ? 'err' : ''); rerender(); if (r.errors.length) importErrors(r.errors); }); } });
       };
     }
     document.getElementById('tbl').onclick = function (e) {

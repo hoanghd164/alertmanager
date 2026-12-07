@@ -70,7 +70,7 @@ class FakeDS(object):
         self.data = {}
         self.leader_of = {g: "ep" for g in groups}
 
-    def update_groups(self, groups, canary):
+    def update_groups(self, groups, canary, settings=None):
         self.groups = list(groups)
 
     def probe_all(self, now, force=False):

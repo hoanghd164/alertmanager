@@ -50,7 +50,7 @@ class RuleWrite(CliEnv):
     def test_add_invalid_rule_is_refused_and_nothing_written(self):
         before = rule_ids(self)
         rc, out, err = self.run_cli("rule", "add", "-f", "-", stdin="id: bad\ntitle: Bad\nquery: q\nnotify: {default: nope}\nlevels: {1: warning}\n")
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertEqual(rule_ids(self), before)
         rc, _, err = self.run_cli("rule", "add", "-f", "-", stdin="a: [1")
         self.assertEqual(rc, 3)
@@ -138,7 +138,7 @@ class RuleWrite(CliEnv):
         self.assertEqual(rc, 0, err)
         self.assertEqual(service.rule(self.ctx(), "disk")["rule"]["title"], "Disk used NEW")
         rc, out, err = self.run_cli("rule", "import", "-", stdin="rules:\n  - {id: bad1, title: x, query: q, notify: {default: nope}, levels: {1: warning}}\n")
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertIn("bad1", out)
         self.assertEqual(self.run_cli("rule", "import", "-", stdin="just text")[0], 3)
 

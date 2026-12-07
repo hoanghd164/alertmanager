@@ -72,7 +72,8 @@ class FakeDS(object):
         self.grace_on_fetch = set()       # groups that switch leader INSIDE fetch_all (they are in grace afterwards)
         self.incomplete = set()           # groups whose leader fails some canary (cephadm: replica without ceph metrics)
 
-    def update_groups(self, groups, canary):
+    def update_groups(self, groups, canary, settings=None):
+        self.last_settings = settings
         self.groups = list(groups)
 
     def probe_all(self, now, force=False):

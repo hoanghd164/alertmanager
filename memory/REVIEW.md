@@ -52,3 +52,58 @@ C1–C8, D1–D5: giao cho WEB agent / bước đóng gói (chưa xong).
 ## Opus verification round 1 (2026-12-05) — review/OPUS_REPORT_1.md — ALL FIXED same day (401 tests pass on Mac + lab py3.10)
 V1 failover inside fetch_all bypassed grace → fixed (engine re-checks `ds.in_grace` after fetch) · V2/V3 flap: owed Resolved forgotten / second alert without Resolved → fixed (carry_resolved; flush before reopen; randomized invariant test 4000 seqs) · V4 messages lost on 3 s outage (B5) → fixed (retry with backoff until TTL; persistent `outbox` table; notifier flush BEFORE state persist = at-least-once) · V5 clock backwards freezes → fixed (reschedule) · V6 max_series truncation → false No data → fixed (absence ignored when answer incomplete) · V7 cephadm leader failing canary → fixed (`ds.data_ok`) · V8 receiver-level token/proxy password visible → fixed (_mask_secrets) · V9 log regex ReDoS → fixed (no quantified groups/backrefs, ≤64 chars) · V10 disabled rule / groups regex change left entries firing → fixed (silent prune) · V11 DB lock aborted tick; web vacuum wrote DB → fixed (tolerant tick; vacuum via engine control) · V12 healthcheck exact minute (B3) → fixed (1 h catch-up window) · V13 logout didn't revoke → fixed (server-side revoked sid, in memory) · V14 skey cache 1.2 GB → cap 250k · V15 throttle never forgets → fixed · V16 ARCH rule 9 vs code → ARCH aligned. NITs: pymongo removed, URI-quote ro path. Telegram 4096 counted in UTF-16 units → fixed.
 Also found by the lab e2e run (not by unit tests): `alm web` crashed at start (UnboundLocalError from my web.log patch) → fixed + `MainEntry` tests.
+
+## Review 2026-12-07 (6 agent đọc code A->Z, CHƯA SỬA, chờ user chọn) — nguồn: báo cáo agent, tôi chỉ tự kiểm lại 3 mục đánh dấu (✔)
+
+### Cao / nên sửa trước
+- R1 ✔ `service.db_prune_history(before="30d")` dùng parse_when => cutoff ở TƯƠNG LAI, `--yes` xoá hết endpoint history (service.py:2198).
+- R2 ✔ `parse_when` ISO bỏ "Z" => lệch múi giờ (silence/maintenance/prune lệch giờ) (service.py:281).
+- R3 ✔ `config._find_rule` bỏ qua file rule dạng list => web/CLI không sửa/tắt/xoá được rule trong file đó (config.py:1818).
+- R4 `default:` có section rỗng (`database:`/`msg:`...) => AttributeError hoặc settings None, engine crash (config.py:1328,1157).
+- R5 `_transaction` chỉ so lỗi load, bỏ lint khi project đang hỏng => ghi được rule notify sai (config.py:1759).
+- R6 Không có single-instance guard cho engine (flock) => 2 engine = tin trùng (runtime.py:78).
+- R7 Flap counter không decay: 3 sự cố cách nhau hàng giờ bị "Flapping muted" + mute 30 phút (statemachine.py:275-284).
+- R8 Silence/pause nuốt alert vĩnh viễn: announced=False, hết silence/resume không báo lại nếu band không đổi (engine.py:602, đã ghi docs/07 §11).
+- R9 Gửi tin nhiều chunk: lỗi ở chunk k => retry gửi lại từ chunk 1 (trùng) hoặc mất phần còn lại (notify.py:432-458).
+- R10 Shutdown/restart: lỗi tạm thời khi stop() => item bị drop + xoá khỏi outbox (notify.py:454,466).
+- R11 Telegram HTTP 200 body không phải JSON (proxy/captive portal) bị coi là gửi thành công (telegram.py:164).
+- R12 queue_max đầy => drop tin MỚI (kể cả Resolved/critical) trước khi ghi outbox (notify.py:320).
+- R13 Lost update: notify_save/group_save/endpoint_*/maintenance đọc ngoài lock; web+CLI cùng sửa => mất thay đổi; `rule edit` $EDITOR ghi đè không version check (service.py:1165-1578).
+
+### Trung bình
+- R14 reload_if_changed half-applied config, sig cập nhật trước _apply_project, không retry (engine.py:143-166).
+- R15 datasource_policy không áp dụng khi hot reload (engine.py:89, datasource.py:566).
+- R16 maintenance_until: config vs control không nhất quán qua restart (datasource.py:589-626).
+- R17 Failover latency bỏ sót ứng viên nhanh hơn (datasource.py:299, _pick 196).
+- R18 Fetch thật lỗi liên tục nhưng probe `query=1` ok => leader không bị loại (datasource.py:970).
+- R19 control rows cũ chạy lại sau restart (state_reset...), pause không persist (db.py:320).
+- R20 Dùng wall clock cho khoảng thời gian (NTP lùi => engine/probe đứng) (datasource.py:753, engine.py:725).
+- R21 Supervisor load lại toàn bộ config mỗi giây mỗi project (supervisor.py:72-86); hung-check dùng heartbeat cũ (127-130).
+- R22 Standby flap gửi "standby down" mỗi ~45s, không rate limit (datasource.py:834).
+- R23 Projects.yml rỗng/hỏng 1 lần => supervisor SIGTERM tất cả engine; `enabled:"false"` coi là true (projects.py:100).
+- R24 write_rule(file=...) ghi vào file không bao giờ được load (config.py:1859).
+- R25 atomic_write đổi mode về 0600 => engine user khác không đọc được (util.py:97).
+- R26 FAR_FUTURE (`maintenance: true`) làm EndpointSpec.to_dict crash ở TZ dương (config.py:48,819).
+- R27 Lint thiếu: notify per-severity không có default; match_on ∩ drop_labels; parent disabled/groups lệch; severity ngược thứ tự (config.py:1515-1567).
+- R28 NaN/inf qua _num/_validate_settings rồi nổ ở chỗ khác; channel không hashable crash (config.py).
+- R29 Login throttle khoá theo user không theo IP => khoá admin từ xa (auth.py, service.py:1950).
+- R30 `/api/rules/import` mỗi rule một backup+reload => đè hết 20 backup, 500 rule = 500 reload (service.py:718).
+- R31 `rule set/edit/copy` ghim toàn bộ default vào YAML; `_parse_pairs` YAML 1.1 (10:30->630, off->False); `config unset` key lạ tạo null; `rule set levels.X` không dùng được (cli_write.py).
+- R32 Xoá/đổi tên group không báo rule `groups:` đang trỏ tới (service.py:1165,1204).
+- R33 notify rename receiver luôn bị từ chối vì users có group:* (service.py:1493).
+- R34 `/api/config/check?network=1` viewer kích hoạt probe ra ngoài; bool() trên JSON ("false" thành True); 500 thay vì 400 ở vài input sai kiểu; send-test/notify-test không audit.
+
+### Thấp
+- R35 digest header dùng dữ liệu item đầu (Resolved digest mất Duration); token bucket cho burst 20; send_test bỏ qua pacing/_busy; filter scrub token chỉ gắn 3 logger; retry_after 429 cuối bị bỏ; 407/408 không retry; 400 parse entities không fallback plain.
+- R36 group down lúc startup không báo; grace lệch 1 vòng; db.init không có migration; endpoint_events không prune tự động; COUNT(*) mỗi loop.
+- R37 coverage heuristic `_parent_rules` khớp sai (job `node` ~ `node-exporter`, `"up" in r.id` khớp `backup`); state reset dry-run không validate rule; rename rule không cảnh báo silence; `--project-dir` trùng basename dùng chung DB; settings_save `has_masked` quá rộng.
+- R38 .web_secret rỗng sau crash làm web không lên; REVOKED trong RAM (V13); Logs live tail bỏ dòng cùng giây, rows không giới hạn; import rule không hiện lỗi chi tiết; lộ "account is locked" khi mật khẩu đúng.
+- Sạch (đã kiểm): XSS/innerHTML, CSRF, path traversal tên project/log source, token không lộ ra viewer, path config_files, dep-cycle.
+
+### Kết quả sửa (cập nhật 2026-12-07 đêm): đã sửa R1-R38 + các lỗi vòng 2-5
+- Vòng 1 (R1-R38): 6 agent sửa theo nhóm file. Vòng 2 review: ~50 mục (supervisor giết engine khi config lỗi, fetch_fail_n làm leader flap, ident DB lệch, _quote_unsafe phá `off/no`, ReDoS log search, lock admin từ xa...) -> đã sửa.
+- Vòng 3: reload datasource atomic, `ok is False` không còn im lặng, backup secret 0600, notify_plain round-trip, merge-key YAML, project ma khi gõ sai -p, mask diff secret, byte-preservation (CRLF/BOM/indent), comment theo item -> đã sửa.
+- Vòng 4: copy-from neutralise sai chỗ (default.database.path), rule_errors theo (rule,group), UNKNOWN heartbeat không kill, delete_rule báo thành công giả, làm rỗng list, symlink, editor mất route severity, has_masked với list, _PATH_RE phá URL -> đã sửa.
+- Vòng 5: _db_owner fail-open (giữ DB cũ), _sample_indent bare-list, editor notify `warning`, trailing newline khi xoá rule cuối, create notes, mkdir nguyên tử, snapshot datasource -> đã sửa. 795 test pass (Mac, py3.12).
+- Đã biết còn lại (chấp nhận, ghi docs/04 + docs/14): anchor không dùng và trailing spaces bị bỏ khi ghi lại; file trộn nhiều kiểu thụt lề bị chuẩn hoá; merge-key không xoá được khoá thừa kế; `job:node@host` có thể bị che nhầm với viewer; live tail log so sánh theo `ts` giây (DST); K19 fallback (rule enable khi main.yml hỏng) chưa làm; `notify show` pagination none.
+- SỰ CỐ: alm/supervisor.py bị agent làm rỗng rồi dựng lại từ bản đọc trước đó (306 dòng, đối chiếu docs/tests OK, 795 test pass) — nếu có git/Dropbox history thì so lại.

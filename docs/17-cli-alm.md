@@ -37,11 +37,13 @@ hoặc `$ALM_PYTHON`). Tương đương: `python -m alm ...`.
 | 0 | OK |
 | 1 | WARN (health `HEALTH_WARN`, `config check` có WARN, `rule lint` có cảnh báo, `target coverage` có job không ai giám sát) |
 | 2 | ERR / CRIT, hoặc yêu cầu thất bại (không tìm thấy, xung đột, engine chết, DB hỏng...) |
-| 3 | lỗi cách dùng (sai tham số, giá trị không hợp lệ, project không nạp được) |
+| 3 | lỗi cách dùng / dữ liệu không hợp lệ (sai tham số, giá trị không hợp lệ, rule không qua lint, project không nạp được) |
 | 130 | Ctrl+C |
 
+Lỗi ngoài dự kiến (crash) cũng in một dòng `alm: unexpected error: ...` và exit 2; thêm `-v` để có traceback. `-p` sai tên project ⇒ `not_found`, không tạo file DB. `config diff` ẩn mọi giá trị bí mật (kể cả block scalar, `key=value`); secret đổi giá trị hiện `<hidden (changed)>`.
+
 Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` in `{"error": {"code", "message", "details"}}` ra stdout. Mã lỗi
-`invalid` ⇒ exit 3, các mã khác ⇒ exit 2.
+`invalid` ⇒ exit 3, các mã khác ⇒ exit 2. Quy ước chung: **dữ liệu không hợp lệ = 3** (kể cả `rule add/import` có rule bị lint từ chối, `rule set` sai giá trị), **xung đột / không áp dụng được = 2** (trùng id, group còn rule trỏ tới, rule đổi giữa lúc `rule edit`, không tìm thấy).
 
 ### Quy ước ghi
 
@@ -204,7 +206,9 @@ notify:
 
 ### `alm config diff`
 
-So config trên đĩa với bản backup gần nhất (`config/<project>/.backup/`) và với config engine đang chạy. Chỉ đọc, token không hiện.
+Giá trị giống bí mật (`*token*`, `*password*`, `*secret*`, `*key*`, `user:pass@` trong URL) luôn bị che trong đầu ra, cho cả `main.yml` và `notify.yml`. Khi project không load được, `config set/unset`, `rule enable/disable/set`, `notify set` vẫn chạy để sửa lỗi (chỉ từ chối thay đổi làm xấu thêm). `endpoint group rename/rm` chỉ từ chối khi một regex `groups:` của rule khớp tên cũ mà không còn khớp tên mới (rename) hoặc không còn khớp group nào khác (rm).
+
+So config trên đĩa với bản backup gần nhất **của đúng file đó** (`config/<project>/.backup/`, chọn theo hash đường dẫn tương đối nên file trùng tên ở thư mục khác không lẫn) và với config engine đang chạy. Chỉ đọc, token không hiện.
 
 ```text
 $ alm config diff
@@ -218,8 +222,8 @@ no differences against the last backup
 
 ```
 alm config get [KEY]              in một giá trị (khoá lồng nhau dùng dấu chấm, tính từ khối `default:` của main.yml) hoặc tất cả
-alm config set KEY=VALUE...       đổi giá trị (VALUE là YAML), ví dụ msg.send_msg=true flapping.max_reopens=5
-alm config unset KEY...           bỏ khoá (quay về mặc định có sẵn)
+alm config set KEY=VALUE... [--str]   đổi giá trị (VALUE là YAML; KEY:=RAW / --str giữ chuỗi), ví dụ msg.send_msg=true flapping.max_reopens=5
+alm config unset KEY...               bỏ khoá (quay về mặc định có sẵn); khoá không tồn tại ⇒ exit 2, không ghi file
 alm config console [--title T] [--language en|vi] [--theme auto|light|dark]    tuỳ chọn web console; không tham số = in ra
 ```
 
@@ -383,18 +387,24 @@ Exit 0; 2 nếu một `rule:` trong kịch bản không có trong project; 3 n�
 
 ```
 alm rule add -f FILE|-                       tạo rule từ YAML (một rule, danh sách, hoặc khoá `rules:`)
-alm rule edit ID                             mở $EDITOR với YAML của rule, kiểm lint rồi lưu
-alm rule set ID KEY=VALUE... [--unset KEY]   đổi từng trường (VALUE là YAML; khoá lồng nhau dùng dấu chấm)
+alm rule edit ID [--force]                   mở $EDITOR với YAML của rule (đúng như trong file, không điền default), kiểm lint rồi lưu; rule đổi trên đĩa trong lúc sửa ⇒ exit 2, trừ khi --force
+alm rule set ID KEY=VALUE... [--str] [--unset KEY]   đổi từng trường (VALUE là YAML; khoá lồng nhau dùng dấu chấm; KEY:=RAW hoặc --str giữ chuỗi)
 alm rule rm ID [--yes]                       xoá (dry-run mặc định)
 alm rule enable ID | disable ID              bật / tắt
 alm rule copy ID NEW_ID [--enable]           nhân bản (bản sao TẮT trừ khi có --enable, tránh báo trùng)
 alm rule import FILE|- [--overwrite]         nhập nhiều rule từ YAML (id đã có bị bỏ qua)
 alm rule export [ID...] [-o FILE] [--force]  in YAML (tất cả hoặc theo id); đích đã có thì cần --force
-alm rule send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]   gửi THẬT một alert mẫu của rule tới receiver/group (bỏ qua send_msg=false)
+alm rule send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]   gửi THẬT một alert mẫu của rule tới receiver/group (bỏ qua send_msg=false); mặc định band nặng nhất theo thứ hạng severity (toán tử `>`/`<` dùng giá trị mẫu vượt ngưỡng một chút; `--kind resolved` với rule `states` chỉ có state xấu dùng giá trị nằm ngoài mọi khoảng); exit 2 nếu BẤT KỲ receiver nào gửi lỗi
 ```
 
 `set` đọc rule hiện tại, áp các cặp `KEY=VALUE`, rồi lưu qua đúng đường kiểm lint của web. `VALUE` được parse như YAML nên số, danh sách và map đều
 được: `for=5m`, `groups='CEPH.*'`, `notify.default=escalate`, `'levels={75: warning, 95: critical}'`, `depends_on='[]'`. `--unset KEY` bỏ một khoá.
+`set`, `edit` và `copy` làm việc trên đúng các khoá đang có trong file YAML của rule (không ghim default như `when`, `hysteresis`, `groups`... vào file), nên diff chỉ có đúng chỗ bạn đổi.
+
+Giá trị theo YAML 1.1 có vài bẫy (`10:30` thành 630, `0123` thành 83, `yes/no/on/off` thành bool). `10:30` và số có số 0 đứng đầu được giữ là **chuỗi** (kèm `note:`); muốn ép chuỗi dùng `KEY:=RAW` (không parse) hoặc `--str` (mọi VALUE là chuỗi). Giá trị không phải YAML hợp lệ (`unit=%`, `message={{ rule }}`, `contacts=@alice`) được giữ nguyên là chuỗi kèm `note:` thay vì báo lỗi; các chuỗi giống số (`0x1f`, `1_000`, `2026-12-07`, `+84901`, `1.10`) cũng được giữ là chuỗi kèm `note:`. File rule/notify đọc lại theo YAML 1.2 (`on`, `no`, `NO` là chuỗi, không phải bool) nên `rule set/edit/copy/import` không làm hỏng khoá `on:`/`no:` không liên quan. Sau khi ghi, lệnh in lại kết quả parse, ví dụ `for=3m (str)`, `flapping.max_reopens=5 (int)`.
+
+Khoá `levels`/`states`/`bad` nhận số: `levels.90=warning` (đổi/thêm một ngưỡng; khớp khoá số đang có), `levels.95.5=warning` hoặc `'levels."95.5"=warning'` (ngưỡng thập phân), `--unset levels.70`, hoặc thay cả map `'levels={75: warning, 95: critical}'`. Không thể ghi `a.b=...` khi `a` đang là giá trị đơn (báo lỗi, exit 3).
+
 Đổi `id` bằng `rule set ID id=NEW_ID` (hoặc sửa dòng `id:` trong `rule edit`). Rule đang được rule khác `depends_on` thì không đổi tên và không xoá được.
 
 ```text
@@ -427,7 +437,7 @@ imported 0, skipped 1 (already exist: use --overwrite), errors 0
 (exit 0)
 ```
 
-`import`/`add` exit 2 nếu có rule bị từ chối (lint, trùng id); `edit` cần `$EDITOR` hoặc `$VISUAL` (không có ⇒ exit 3). `export` ra YAML `rules:` mà `import` đọc lại được.
+`add` exit 3 nếu mọi rule bị từ chối vì lint, exit 2 nếu có rule trùng id; `import` exit 3 nếu có rule bị lint từ chối (mỗi mục `errors` có `code`: `invalid` hoặc `conflict`; chỉ có xung đột ⇒ exit 2); `edit` cần `$EDITOR` hoặc `$VISUAL` (không có ⇒ exit 3). `export` ra YAML `rules:` mà `import` đọc lại được.
 
 ## 6. Alert
 
@@ -502,12 +512,12 @@ maintenance of G1/127.0.0.1:64969 cleared (engine reloads within one loop)
 ### `alm target ...`
 
 `summary`, `list`, `coverage` nhận `--group G` và `--cached` (dùng bản cache của engine thay vì gọi live); `list` thêm `--job J`, `--down`, `--host H`;
-`show HOST` nhận `--group`, `--cached`. `coverage` exit 1 nếu có job không có rule cha (target có thể chết mà không ai biết); `show` host không có ⇒ exit 2.
+`show HOST` nhận `--group`, `--cached`. `coverage` exit 1 chỉ khi có job chắc chắn không có rule cha (target có thể chết mà không ai biết); job mà rule của nó không có matcher `job` thì coverage là **unknown** (liệt kê các rule đó, in ghi chú, không tính là chưa giám sát); `show` host không có ⇒ exit 2.
 
 ```text
 $ alm target summary --group G1
 GROUP  JOB       UP / TOTAL  DOWN  WATCHED BY
-G1     blackbox  1 / 1       0     - no parent rule
+G1     blackbox  1 / 1       0     - unknown: rule(s) without a job matcher may apply: node-down, disk
 G1     node      1 / 2       1     node-down  (1 firing)
 total 2 / 3 up · 1 down · source: live
 
@@ -520,7 +530,7 @@ $ alm target coverage --group G1
 JOB       GROUPS  TARGETS  PARENT RULE  NOTE
 blackbox  1       1        -            targets can die silently: add a rule on up{job="blackbox"}
 node      1       2        node-down    ok
-(exit 1)
+(exit 1; job "unknown" không làm exit 1)
 
 $ alm target show h2 --group G1
 host h2
@@ -531,10 +541,12 @@ host h2
 
 ### Ghi datasource: `endpoint add | set | rm`, `endpoint group add | set | rm`
 
+Xoá hoặc đổi tên group mà còn rule trỏ tới nó qua `groups:` (regex hẹp hơn `.*`): dry-run liệt kê các rule đó, lệnh thật bị từ chối (exit 2, kèm danh sách) trừ khi thêm `--force`.
+
 ```
 alm endpoint group add NAME HOST:PORT... [--canary QUERY]...   tạo group (1 đến N replica Prometheus)
-alm endpoint group set NAME [--rename NEW] [--canary Q]... [--no-canary]
-alm endpoint group rm NAME [--yes]                              xoá group (alert của nó đóng IM LẶNG; dry-run mặc định)
+alm endpoint group set NAME [--rename NEW] [--canary Q]... [--no-canary] [--force]
+alm endpoint group rm NAME [--yes] [--force]                            xoá group (alert của nó đóng IM LẶNG; dry-run mặc định)
 alm endpoint add GROUP HOST:PORT [--priority N] [--note TEXT]
 alm endpoint set GROUP HOST:PORT [--priority N] [--note TEXT] [--rename NEW_HOST:PORT]
 alm endpoint rm GROUP HOST:PORT [--yes]                         không xoá được endpoint cuối cùng của group
@@ -621,7 +633,7 @@ alm notify add receiver NAME --bot BOT --chat-id ID [--topic-id N]
 alm notify add group NAME --members NAME...
 alm notify add contact NAME --value @handle
 alm notify set KIND NAME [cùng các tuỳ chọn] [--rename NEW]    chỉ trường được nêu thay đổi
-alm notify rm KIND NAME [--yes]                                 dry-run mặc định; từ chối khi đang được dùng
+alm notify rm KIND NAME [--yes]                                 dry-run mặc định (kiểm tra y như chạy thật, kể cả contact đang được rule dùng); từ chối khi đang được dùng
 alm notify check BOT                                            gọi getMe: token còn dùng được không
 ```
 
@@ -737,6 +749,7 @@ project q: created (disabled; edit its main.yml and notify.yml, then enable)
 Tài khoản web console (lưu trong DB của project mặc định). `add`: `--role admin|viewer` (mặc định `viewer`), `--password-stdin` (đọc một dòng từ stdin; không
 có thì hỏi hai lần trên TTY), `--must-change` (bắt đổi ở lần đăng nhập đầu). `passwd` cùng `--password-stdin` / `--must-change`. `del` là dry-run trừ khi có `--yes`.
 Mật khẩu phải ≥ 12 ký tự, có chữ hoa, chữ thường và chữ số, không được là `admin` hoặc tên user (vi phạm ⇒ exit 3). Mật khẩu không bao giờ nằm trong tham số dòng lệnh.
+`unlock` chỉ xoá bộ đếm đăng nhập sai trong **tiến trình CLI**; web đang chạy giữ bộ đếm riêng trong RAM và tự hết hạn (≤ 60 giây), hoặc restart web.
 
 ```text
 $ echo 'Abcdefghij12' | alm user add linh --role viewer --password-stdin
@@ -753,12 +766,12 @@ DRY RUN - user linh would be deleted. Re-run with --yes.
 ### `alm db backup [--dest FILE] | info | vacuum [--yes]`
 
 `backup`: sao lưu trực tuyến bằng SQLite backup API (an toàn khi engine chạy); không có `--dest` thì ghi `db/backup/<project>-<yyyymmdd-hhmmss>.sqlite`; đích đã
-tồn tại ⇒ exit 2. `info`: đường dẫn, journal mode, kích thước, schema, `integrity_check`, số dòng mỗi bảng (exit 2 nếu integrity khác `ok` hoặc DB không có). `vacuum`: dry-run
+tồn tại ⇒ exit 2. File backup chứa hash mật khẩu nên được tạo với quyền 0600 (thư mục 0700). `info`: đường dẫn, journal mode, kích thước, schema, `integrity_check`, số dòng mỗi bảng (exit 2 nếu integrity khác `ok` hoặc DB không có). `vacuum`: dry-run
 trừ khi `--yes`; chặn ghi của engine trong giây lát. Quy trình sao lưu/khôi phục: [12 §5](12-log-va-luu-tru.md#5-sao-lưu-và-khôi-phục).
 
 ```text
 $ alm db info
-/srv/alm-demo/db/p.sqlite  WAL  0.0 MB (wal 0.5 MB)  schema 1  integrity ok
+/srv/alm-demo/db/p.sqlite  WAL  0.0 MB (wal 0.5 MB)  schema 5  integrity ok
   series 4 · events 3 · loops 7 · endpoint_events 0 · endpoint_state 0 · endpoint_stats 0 · silences 0 · control 6 · users 0
 
 $ alm db vacuum

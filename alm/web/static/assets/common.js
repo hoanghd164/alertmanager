@@ -57,10 +57,11 @@
       fields: [{ k: 'rule', label: T('Rule (regex)'), mono: true, req: true, hint: T('<span class="mono">.*</span> = every rule') },
         { k: 'match', label: T('Labels (label=regex, comma separated)'), mono: true, span: 2, ph: 'hostname=ceph-hcm05-.*, group_name=CEPH-HCM05',
           validate: function (v) { return v && v.split(',').some(function (p) { return !/^\s*\w+=.+$/.test(p); }) ? T('use label=regex') : ''; } },
-        { k: 'until', label: T('Until'), mono: true, req: true, ph: 'YYYY-MM-DD HH:MM', validate: function (v) { var t = parseLocalInput(v); return t === null ? 'YYYY-MM-DD HH:MM' : t < Date.now() / 1000 && !ed ? T('must be in the future') : ''; } },
+        { k: 'until', label: T('Until'), nohelp: true, mono: true, req: true, ph: 'YYYY-MM-DD HH:MM', validate: function (v) { var t = parseLocalInput(v); return t === null ? 'YYYY-MM-DD HH:MM' : t < Date.now() / 1000 && !(ed && v === v0.until) ? T('must be in the future') : ''; } },
         { k: 'reason', label: T('Reason'), span: 4, req: true, hint: T('Shown in the log and to whoever sees the muted alert.') }],
       onSave: function (v) {
-        var body = { rule: v.rule, match: textToMatch(v.match), until: parseLocalInput(v.until), reason: v.reason };
+        var body = { rule: v.rule, match: textToMatch(v.match), reason: v.reason };
+        if (!ed || v.until !== v0.until) body.until = parseLocalInput(v.until);       /* an unchanged `until` (forever / already expired) is not resent: the server keeps the stored value */
         return act(ed ? API.put('/api/silences/' + API.enc(s.id), body) : API.post('/api/silences', body), T('Silence saved'), function () { closeAll(); if (done) done(); });
       } });
   };

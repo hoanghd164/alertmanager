@@ -392,8 +392,8 @@ class Live(CliEnv):
                              {"labels": {"job": "blackbox", "instance": "http://x/"}, "health": "up"}]
         rc, out, _ = self.run_cli("target", "summary", "--group", "G1")
         self.assertEqual(rc, 0)
-        self.assertIn("2 / 3 up" if False else "node-down", out)
-        self.assertIn("no parent rule", out)
+        self.assertIn("blackbox", out)
+        self.assertIn("unknown: rule(s) without a job matcher may apply:", out)
         self.assertIn("total 2 / 3 up", out)
         rc, out, _ = self.run_cli("target", "list", "--group", "G1", "--down")
         self.assertIn("h2", out)
@@ -402,15 +402,18 @@ class Live(CliEnv):
         rc, out, _ = self.run_cli("target", "list", "--group", "G1", "--job", "blackbox")
         self.assertIn("1 target(s)", out)
         rc, out, _ = self.run_cli("target", "coverage", "--group", "G1")
-        self.assertEqual(rc, 1)                                    # an unwatched job is a WARN
+        self.assertEqual(rc, 0)                                    # unknown coverage is NOT counted as unwatched
         self.assertIn("blackbox", out)
+        self.assertIn("unknown coverage", out)
         rc, out, _ = self.run_cli("target", "show", "h2", "--group", "G1")
-        self.assertIn("parent rules: node-down", out)
+        self.assertIn("parent rules: unknown: rule(s) without a job matcher may apply:", out)
         self.assertEqual(self.run_cli("target", "show", "nobody", "--group", "G1")[0], 2)
         rc, out, _ = self.run_cli("target", "summary", "--cached")
         self.assertIn("no data", out)
         rc, d, _ = self.j("target", "coverage", "--group", "G1")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
+        self.assertTrue(d["unscoped_rules"])
+        self.assertTrue(all(c["watched"] is None for c in d["coverage"]))
 
 
 class NotifyCmds(CliEnv):

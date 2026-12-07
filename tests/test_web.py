@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import re
 import stat
 import unittest
@@ -130,9 +131,10 @@ class OpusWeb(Base):
         self.assertEqual(c2.get("/api/me").status_code, 401)     # the copied cookie is dead too
 
     def test_v9_log_regex_with_quantified_group_is_refused(self):
-        for q in ("(.|.)*Z", "(a|aa)+$", "(a*)*b", "(\\w+\\s?)+x", "a" * 70):
-            self.assertEqual(self.admin.get("/api/logs", query_string={"q": q}).status_code, 400, q)
-        self.assertEqual(self.admin.get("/api/logs", query_string={"q": "error|warn"}).status_code, 200)
+        for q in ("(.|.)*Z", "(a|aa)+$", "(a*)*b", "(\\w+\\s?)+x", "a" * 70, ".*.*.*.*.*.*x"):     # H6-1: plain substring now, never a regex
+            t0 = time.time()
+            self.assertEqual(self.admin.get("/api/logs", query_string={"q": q}).status_code, 200, q)
+            self.assertLess(time.time() - t0, 2)
 
     def test_v8_receiver_level_secrets_are_masked_for_everyone(self):
         import yaml
@@ -337,15 +339,16 @@ class Routes(Base):
     def test_events_and_logs(self):
         self.assertIsInstance(self.ok(self.admin.get("/api/events?limit=5")), list)
         self.assertEqual(self.admin.get("/api/logs?source=etc-passwd").status_code, 400)
-        self.assertEqual(self.admin.get("/api/logs?q=(a%2B)%2B").status_code, 400)
-        self.assertEqual(self.admin.get("/api/logs?q=%5B").status_code, 400)
+        self.assertEqual(self.admin.get("/api/logs?q=(a%2B)%2B").status_code, 200)       # plain text since H6-1
+        self.assertEqual(self.admin.get("/api/logs?q=%5B").status_code, 200)
         with open(os.path.join(self.env.base, "log", "p.log"), "w") as f:
             f.write("2026-12-05 10:00:00,123 INFO alm.engine hello one\n2026-12-05 10:00:01,000 ERROR alm.engine bad two\n")
         self.assertEqual(len(self.ok(self.admin.get("/api/logs"))), 2)
-        self.assertEqual(len(self.ok(self.admin.get("/api/logs?q=bad%20t.o"))), 1)
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?q=BAD%20tw"))), 1)
         self.assertEqual(len(self.ok(self.admin.get("/api/logs?level=ERROR"))), 1)
         first = self.ok(self.admin.get("/api/logs"))[0]["ts"]
-        self.assertEqual(len(self.ok(self.admin.get("/api/logs?after=%s" % first))), 1)
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?after=%s" % first))), 2)       # >=: same-second lines are kept
+        self.assertEqual(len(self.ok(self.admin.get("/api/logs?after=%s" % (first + 1)))), 1)
 
     def test_rules_crud(self):
         rules = self.ok(self.admin.get("/api/rules"))
@@ -384,7 +387,7 @@ class Routes(Base):
         self.assertEqual(self.admin.post("/api/endpoints/groups", json={"name": "G3", "endpoints": ["10.9.9.1:9090"]}).status_code, 409)
         self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints", json={"addr": "10.9.9.2:9090", "priority": 5}), 201)
         self.ok(self.admin.put("/api/endpoints/groups/G3/endpoints/10.9.9.2:9090", json={"addr": "10.9.9.3:9090", "note": "n"}))
-        self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints/10.9.9.3:9090/maintenance", json={"until": 4102444800}))
+        self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints/10.9.9.3:9090/maintenance", json={"until": int(time.time()) + 365 * 86400}))
         self.ok(self.admin.post("/api/endpoints/groups/G3/endpoints/10.9.9.3:9090/maintenance", json={"until": None}))
         self.ok(self.admin.put("/api/endpoints/groups/G3", json={"name": "G3b", "endpoints": ["10.9.9.1:9090"], "canary": []}))
         self.assertEqual(self.admin.delete("/api/endpoints/groups/G3b/endpoints/10.9.9.1:9090").status_code, 409)
@@ -458,18 +461,18 @@ class Routes(Base):
         self.assertEqual(self.admin.post("/api/notify/test", json={"name": "nope"}).status_code, 404)
 
     def test_silences(self):
-        s = self.ok(self.admin.post("/api/silences", json={"rule": "disk", "match": {"host": ".*"}, "until": 4102444800, "reason": "x"}), 201)
+        s = self.ok(self.admin.post("/api/silences", json={"rule": "disk", "match": {"host": ".*"}, "until": int(time.time()) + 365 * 86400, "reason": "x"}), 201)
         self.assertEqual(self.ok(self.admin.post("/api/silences/preview", json={"rule": "disk", "match": {}}))["matches"], 1)
         self.assertEqual(len(self.ok(self.admin.get("/api/silences?active_only=1"))), 1)
-        self.ok(self.admin.put("/api/silences/" + s["id"], json={"rule": "disk", "match": {}, "until": 4102444800, "reason": "y"}))
+        self.ok(self.admin.put("/api/silences/" + s["id"], json={"rule": "disk", "match": {}, "until": int(time.time()) + 365 * 86400, "reason": "y"}))
         self.ok(self.admin.post("/api/silences/%s/expire" % s["id"]))
         self.assertEqual(len(self.ok(self.admin.get("/api/silences?active_only=1"))), 0)
         self.ok(self.admin.delete("/api/silences/" + s["id"]))
         self.assertEqual(self.admin.delete("/api/silences/s-nope").status_code, 404)
-        self.assertEqual(self.admin.post("/api/silences", json={"rule": "(", "until": 4102444800, "reason": "x"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/silences", json={"rule": "(", "until": int(time.time()) + 365 * 86400, "reason": "x"}).status_code, 400)
         self.assertEqual(self.admin.post("/api/silences", json={"rule": "disk", "until": 1, "reason": "x"}).status_code, 400)
         a = self.ok(self.admin.get("/api/alerts"))["items"][0]
-        self.ok(self.admin.post("/api/alerts/silence", json={"rule": a["rule"], "match": {}, "until": 4102444800, "reason": "q"}))
+        self.ok(self.admin.post("/api/alerts/silence", json={"rule": a["rule"], "match": {}, "until": int(time.time()) + 365 * 86400, "reason": "q"}))
         self.assertEqual(self.ok(self.admin.get("/api/silences"))[0]["created_by"], "admin")
 
     def test_state_maintenance(self):

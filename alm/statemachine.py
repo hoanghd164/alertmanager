@@ -275,7 +275,10 @@ def step(rule, entry, value, ctx, labels, grp, skey):
         if e.flap_until and now > e.flap_until:
             flaps, flap_until = 0, 0.0
         else:
-            flaps = e.flaps + 1 if (now - e.closed_at) <= st.flap_window else 0
+            # R7: only reopens that follow a SHORT episode count; a previous episode longer than the window was a real incident
+            long_prev = e.closed_at and e.since and (e.closed_at - e.since) > st.flap_window
+            long_prev = long_prev and e.flap_until <= now      # an active flap mute is never cancelled by the decay
+            flaps = e.flaps + 1 if ((now - e.closed_at) <= st.flap_window and not long_prev) else 0
             flap_until = e.flap_until
         had_deferred = bool(e.pending_resolved)
         carry = e.pending_resolved

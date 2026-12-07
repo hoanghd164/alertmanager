@@ -21,16 +21,25 @@ import copy
 import datetime as _dt
 import fcntl
 import http
+import hashlib
 import io
+import logging
+import math
 import os
+import tempfile
+import time
 import re
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from . import paths
 from .util import atomic_write, parse_duration
+
+log = logging.getLogger("alm.config")
 
 # --------------------------------------------------------------------------------------
 # constants
@@ -71,6 +80,7 @@ class ConfigError(Exception):
         if isinstance(problems, str):
             problems = [problems]
         self.problems = list(problems)
+        self.internal = False                  # True: an unexpected failure (I/O, bug), not a user mistake
         Exception.__init__(self, "%d config problem(s):\n  - %s" % (len(self.problems), "\n  - ".join(self.problems)))
 
 
@@ -159,6 +169,10 @@ class LDict(dict):
     line = 0
 
 
+class _Unreadable(Exception):
+    """File exists but cannot be read as UTF-8 text."""
+
+
 class _Loader(yaml.SafeLoader):
     def __init__(self, stream):
         yaml.SafeLoader.__init__(self, stream)
@@ -166,17 +180,22 @@ class _Loader(yaml.SafeLoader):
 
 
 def _construct_map(loader, node):
-    loader.flatten_mapping(node)
+    own = [(kn, vn) for kn, vn in node.value if kn.tag != "tag:yaml.org,2002:merge"]
+    loader.flatten_mapping(node)               # `<<: *base` entries first; explicit keys override them
     d = LDict()
     d.line = node.start_mark.line + 1
+    seen = set()
+    own_ids = set(id(kn) for kn, _ in own)
     for knode, vnode in node.value:
         k = loader.construct_object(knode, deep=True)
         try:
             hash(k)
         except TypeError:
             raise yaml.constructor.ConstructorError(None, None, "unhashable key", knode.start_mark)
-        if k in d:
-            loader.dup_keys.append((k, knode.start_mark.line + 1))
+        if id(knode) in own_ids:               # duplicates are only reported among the node's OWN keys
+            if k in seen:
+                loader.dup_keys.append((k, knode.start_mark.line + 1))
+            seen.add(k)
         d[k] = loader.construct_object(vnode, deep=True)
     return d
 
@@ -184,20 +203,27 @@ def _construct_map(loader, node):
 _Loader.add_constructor("tag:yaml.org,2002:map", _construct_map)
 
 
-def _read_text(path, overlay=None):
+def _read_text(path, overlay=None, raw=False):
+    """File text (None when missing). raw=True keeps CR/LF bytes as they are (the writer needs the EOL style)."""
     path = os.path.abspath(path)
     if overlay and path in overlay:
         return overlay[path]
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8", newline="" if raw else None) as f:
             return f.read()
     except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise _Unreadable("%s" % e)
 
 
 def _load_yaml(path, rel, errors, overlay=None, required=True):
     """Parse a YAML file into plain data. Problems are appended to `errors`; returns None on failure."""
-    text = _read_text(path, overlay)
+    try:
+        text = _read_text(path, overlay)
+    except _Unreadable as e:
+        errors.append("%s: cannot read file: %s" % (rel, e))
+        return None
     if text is None:
         if required:
             errors.append("%s: file not found" % rel)
@@ -209,6 +235,9 @@ def _load_yaml(path, rel, errors, overlay=None, required=True):
         mark = getattr(e, "problem_mark", None)
         where = ":%d" % (mark.line + 1) if mark else ""
         errors.append("%s%s: YAML syntax error: %s" % (rel, where, getattr(e, "problem", None) or e))
+        return None
+    except (ValueError, OverflowError, TypeError, RecursionError) as e:
+        errors.append("%s: YAML error: %s" % (rel, e))
         return None
     finally:
         ld.dispose()
@@ -225,20 +254,25 @@ def fmt_num(x) -> str:
     """75.0 -> '75', 0.5 -> '0.5' (band keys)."""
     try:
         f = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(x)
+    if not math.isfinite(f):
+        return repr(f)
     return str(int(f)) if f == int(f) and abs(f) < 1e15 else repr(f)
 
 
 def _num(x, what="value"):
     if isinstance(x, bool):
         raise ValueError("%s %r must be a number" % (what, x))
-    if isinstance(x, (int, float)):
-        return float(x)
     try:
-        return float(str(x).strip())
+        f = float(x) if isinstance(x, (int, float)) else float(str(x).strip())
     except ValueError:
         raise ValueError("%s %r is not a number" % (what, x))
+    except OverflowError:
+        raise ValueError("%s is too large" % what)
+    if not math.isfinite(f):
+        raise ValueError("%s %r must be a finite number (nan/inf are not allowed)" % (what, x))
+    return f
 
 
 def _dur_str(sec: int):
@@ -251,9 +285,19 @@ def _dur_str(sec: int):
     return "%ds" % sec
 
 
+def _pdur(v, default=0):
+    """parse_duration that only ever raises ValueError (nan/inf/huge numbers included)."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("bad duration %r (must be a finite number)" % (v,))
+    try:
+        return parse_duration(v, default)
+    except OverflowError:
+        raise ValueError("bad duration %r (too large)" % (v,))
+
+
 def _dur(v, what, errs, default=0):
     try:
-        n = parse_duration(v, default)
+        n = _pdur(v, default)
     except ValueError as e:
         errs.append("%s: %s" % (what, e))
         return default
@@ -353,6 +397,7 @@ class Rule:
     overrides: List[Override] = field(default_factory=list)
     band_change: Optional[str] = None                # None = settings.notify_band_change
     max_series: Optional[int] = None                 # None = datasource_policy.max_series
+    notify_plain: bool = False                       # the rule's own `notify` was a plain string (no merge)
     file: str = field(default="", compare=False)
     line: int = field(default=0, compare=False)
     unknown_keys: List[str] = field(default_factory=list, compare=False)
@@ -409,7 +454,10 @@ class Rule:
         d["on_absent"] = {"mode": self.on_absent, "expire": _dur_str(self.nodata_expire_s)}
         d["depends_on"] = list(self.depends_on)
         d["match_on"] = list(self.match_on)
-        d["notify"] = dict(self.notify)
+        if self.notify_plain and set(self.notify) == {"default"}:
+            d["notify"] = self.notify["default"]   # plain string: re-parsing must not merge rule_defaults.notify
+        else:
+            d["notify"] = dict(self.notify)
         d["contacts"] = list(self.contacts)
         d["runbook"] = self.runbook
         d["message"] = self.message
@@ -432,7 +480,12 @@ class Rule:
 
 
 def _numkey(x):
-    f = float(x)
+    try:
+        f = float(x)
+    except (OverflowError, TypeError, ValueError):
+        raise ConfigError(["number %r is not a usable finite number" % (str(x)[:40],)])
+    if not math.isfinite(f):
+        raise ConfigError(["number %r must be finite (nan/inf are not allowed)" % (x,)])
     return int(f) if f == int(f) and abs(f) < 1e15 else f
 
 
@@ -715,9 +768,11 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
 
     for_s = _dur(merged.get("for", 0), "`for`", errs_rule)
     repeat_s = _dur(merged.get("repeat", 0), "`repeat`", errs_rule)
-    every_s = _dur(merged.get("every", 30), "`every`", errs_rule, default=30)
+    n_before = len(errs_rule)
+    every_s = _dur(merged.get("every", 30), "`every`", errs_rule, default=0)   # "0"/"off"/numeric 0 -> 0 -> error
     if every_s <= 0:
-        e("`every` must be greater than 0")
+        if len(errs_rule) == n_before:
+            e("`every` must be greater than 0")
         every_s = 30
 
     # on_absent
@@ -725,7 +780,7 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
     exp_default = 86400
     if isinstance(d_abs, dict) and d_abs.get("expire") is not None:
         try:
-            exp_default = parse_duration(d_abs.get("expire"), 0)
+            exp_default = _pdur(d_abs.get("expire"), 0)
         except ValueError:
             pass
     oa = merged.get("on_absent", "nodata")
@@ -748,8 +803,10 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
     nt_what = "`notify`"
     notify = _norm_notify(merged.get("notify"), nt_what, errs_rule)
     dn = _norm_notify(defaults.get("notify"), "rule_defaults.notify", [])
-    if notify and "default" not in notify and "default" in dn:
-        notify["default"] = dn["default"]
+    notify_plain = bool(notify) and isinstance(raw.get("notify"), str)
+    if notify and isinstance(raw.get("notify"), dict):   # a plain-string notify is the rule's single target: no merge
+        for k, v in dn.items():                 # whole rule_defaults.notify map; the rule's own keys win
+            notify.setdefault(k, v)
 
     band = merged.get("band_change")
     if band is not None:
@@ -763,7 +820,7 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
             ms = int(ms)
             if ms < 1:
                 raise ValueError
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             e("`max_series` must be a positive integer")
             ms = None
 
@@ -794,7 +851,7 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
         runbook=text("runbook"), message=text("message"), resolved_message=text("resolved_message"),
         drop_labels=_str_list(merged.get("drop_labels"), "`drop_labels`", errs_rule),
         rename_labels={str(k): str(v) for k, v in rename.items()}, overrides=overrides,
-        band_change=band, max_series=ms, file=file, line=line, unknown_keys=unknown)
+        band_change=band, max_series=ms, notify_plain=notify_plain, file=file, line=line, unknown_keys=unknown)
     return rule, errs_rule
 
 
@@ -815,8 +872,18 @@ class EndpointSpec:
             d["priority"] = _numkey(self.priority)
         if self.note:
             d["note"] = self.note
-        if self.maintenance_until is not None:
-            d["maintenance_until"] = _dt.datetime.fromtimestamp(self.maintenance_until).strftime("%Y-%m-%dT%H:%M:%S")
+        mu = self.maintenance_until
+        if mu is not None:
+            iso = None
+            if isinstance(mu, (int, float)) and math.isfinite(mu) and mu < FAR_FUTURE:
+                try:
+                    iso = _dt.datetime.fromtimestamp(mu).strftime("%Y-%m-%dT%H:%M:%S")
+                except (OverflowError, OSError, ValueError):
+                    iso = None
+            if iso is None:                       # FAR_FUTURE / out of range -> the `maintenance: true` form
+                d["maintenance"] = True
+            else:
+                d["maintenance_until"] = iso
         return d
 
 
@@ -825,16 +892,21 @@ def _parse_until(v, what, errs):
         return None
     if isinstance(v, bool):
         return FAR_FUTURE
-    if isinstance(v, (int, float)):
-        return float(v)
-    if isinstance(v, _dt.datetime):
-        return v.timestamp()
-    if isinstance(v, _dt.date):
-        return _dt.datetime(v.year, v.month, v.day).timestamp()
+    bad = "%s: maintenance_until %r is not an ISO time like 2026-12-06T06:00:00" % (what, v)
     try:
-        return _dt.datetime.fromisoformat(str(v).strip()).timestamp()
-    except ValueError:
-        errs.append("%s: maintenance_until %r is not an ISO time like 2026-12-06T06:00:00" % (what, v))
+        if isinstance(v, (int, float)):
+            f = float(v)
+            if not math.isfinite(f):
+                errs.append(bad)
+                return None
+            return min(f, FAR_FUTURE)
+        if isinstance(v, _dt.datetime):
+            return min(v.timestamp(), FAR_FUTURE)
+        if isinstance(v, _dt.date):
+            return min(_dt.datetime(v.year, v.month, v.day).timestamp(), FAR_FUTURE)
+        return min(_dt.datetime.fromisoformat(str(v).strip()).timestamp(), FAR_FUTURE)
+    except (ValueError, OverflowError, OSError):
+        errs.append(bad)
         return None
 
 
@@ -994,7 +1066,7 @@ class NotifyConfig(object):
                 err.append("%s: must be a mapping {channel:, chat_id:, topic_id:}" % w)
                 continue
             ch = r.get("channel")
-            if ch not in self.channels:
+            if not isinstance(ch, str) or ch not in self.channels:
                 err.append("%s: channel %r does not exist (channels: %s)" % (w, ch, ", ".join(self.channels) or "none"))
                 typ = ""
             else:
@@ -1109,22 +1181,24 @@ _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 def _validate_settings(s, errs):
-    def get(path):
-        cur = s
+    def get(path, root=None):
+        cur = s if root is None else root
         for p in path.split("."):
             if not isinstance(cur, dict) or p not in cur:
                 return None
             cur = cur[p]
         return cur
 
-    def num(path, lo=None, integer=False):
-        v = get(path)
+    def num(path, lo=None, integer=False, root=None, label=None):
+        v = get(path, root)
+        label = label or "default." + path
         if v is None:
             return
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or (integer and int(v) != v):
-            errs.append("main.yml: default.%s must be %s (got %r)" % (path, "an integer" if integer else "a number", v))
+        if (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                or (integer and int(v) != v)):
+            errs.append("main.yml: %s must be %s (got %r)" % (label, "an integer" if integer else "a finite number", v))
         elif lo is not None and v < lo:
-            errs.append("main.yml: default.%s must be >= %s (got %r)" % (path, lo, v))
+            errs.append("main.yml: %s must be >= %s (got %r)" % (label, lo, v))
 
     def boolean(path):
         v = get(path)
@@ -1141,16 +1215,17 @@ def _validate_settings(s, errs):
         if v is not None and not isinstance(v, str):
             errs.append("main.yml: default.%s must be a string (got %r)" % (path, v))
 
-    def dur(path, positive=False):
-        v = get(path)
+    def dur(path, positive=False, root=None, label=None):
+        v = get(path, root)
+        label = label or "default." + path
         if v is None:
             return
         try:
-            n = parse_duration(v, 0)
+            n = _pdur(v, 0)
             if positive and n <= 0:
-                errs.append("main.yml: default.%s must be greater than 0" % path)
+                errs.append("main.yml: %s must be greater than 0" % label)
         except ValueError as e:
-            errs.append("main.yml: default.%s: %s" % (path, e))
+            errs.append("main.yml: %s: %s" % (label, e))
 
     for sect in ("startup", "flapping", "digest", "msg", "telegram_proxies", "datasource_policy",
                  "healthcheck", "logging", "database", "rule_defaults"):
@@ -1186,6 +1261,26 @@ def _validate_settings(s, errs):
     num("datasource_policy.latency_ratio", 1)
     dur("datasource_policy.latency_for")
     num("datasource_policy.max_series", 1, True)
+    grp = get("datasource_policy.groups")
+    if grp is not None and not isinstance(grp, dict) and grp != []:     # `groups: []` = no overrides (runtime: `or None`)
+        errs.append("main.yml: default.datasource_policy.groups must be a mapping group -> overrides (got %r)" % (grp,))
+    elif grp:
+        for g, ov in grp.items():              # per-group overrides: same validators as the global keys
+            lab = "default.datasource_policy.groups.%s" % g
+            if ov is None or ov == []:         # all keys commented out / empty: runtime treats it as {}
+                continue
+            if not isinstance(ov, dict):
+                errs.append("main.yml: %s must be a mapping (got %r)" % (lab, ov))
+                continue
+            for k in ("timeout_seconds", "latency_ratio"):
+                num(k, 0.1 if k == "timeout_seconds" else 1, False, ov, lab + "." + k)
+            for k in ("promote_after", "unhealthy_after", "nodata_after", "max_series", "max_workers"):
+                num(k, 1, True, ov, lab + "." + k)
+            for k in ("promote_min_seconds", "latency_min_diff_ms", "min_active_seconds", "failover_grace_loops"):
+                num(k, 0, False, ov, lab + "." + k)
+            for k in ("probe_interval",):
+                dur(k, True, ov, lab + "." + k)
+            dur("latency_for", False, ov, lab + ".latency_for")
     string("datasource_notify")
     boolean("healthcheck.enable")
     string("healthcheck.notify")
@@ -1221,6 +1316,7 @@ class Project:
     files: List[str]                       # absolute paths of the rule files that were read
     sig: tuple = ()
     load_warnings: List[str] = field(default_factory=list)
+    ident: str = ""                         # name for the default DB/lock/log files (see paths.project_name)
 
     @property
     def mtime_sig(self):                   # name used in ARCH.md
@@ -1302,19 +1398,56 @@ def _rule_files(project_dir, main, errs, overlay=None):
     return out
 
 
+def _clean_user_default(user_default, errors):
+    """Drop null scalars (the built-in default stays) and reject non-mapping values for mapping sections."""
+    base = default_settings()
+    out = {}
+    for k, v in user_default.items():
+        dv = base.get(k)
+        if isinstance(dv, dict):
+            if not isinstance(v, dict):
+                errors.append("main.yml: default.%s must be a mapping (got %s)"
+                              % (k, "empty/null" if v is None else repr(v)))
+                continue
+            sub = {}
+            for k2, v2 in v.items():
+                if k != "rule_defaults" and isinstance(dv.get(k2), dict) and not isinstance(v2, dict):
+                    errors.append("main.yml: default.%s.%s must be a mapping (got %s)"
+                                  % (k, k2, "empty/null" if v2 is None else repr(v2)))
+                    continue
+                if v2 is None:
+                    continue
+                sub[k2] = v2
+            out[k] = sub
+        elif v is None and k in base:
+            continue
+        else:
+            out[k] = v
+    return out
+
+
 def _load(project_dir, overlay=None) -> Project:
+    proj, errors = _load_core(project_dir, overlay)
+    if errors or proj is None:
+        raise ConfigError(errors)
+    return proj
+
+
+def _load_core(project_dir, overlay=None):
+    """-> (Project or None, errors). The project is built from whatever loaded (partial when errors exist);
+    None only when main.yml itself is unusable."""
     pd = os.path.abspath(project_dir)
     errors: List[str] = []
     warnings: List[str] = []
     name = os.path.basename(pd.rstrip(os.sep))
     main_path = os.path.join(pd, "main.yml")
     if not os.path.isdir(pd):
-        raise ConfigError(["%s: project directory not found" % pd])
+        return None, ["%s: project directory not found" % pd]
     main = _load_yaml(main_path, "main.yml", errors, overlay)
     if main is None:
-        raise ConfigError(errors)
+        return None, errors
     if not isinstance(main, dict):
-        raise ConfigError(errors + ["main.yml: top level must be a mapping with `default:` and `datasources:`"])
+        return None, errors + ["main.yml: top level must be a mapping with `default:` and `datasources:`"]
     for k in main:
         if k not in ("default", "datasources", "rules"):
             warnings.append("main.yml: unknown top-level key %r (known: default, datasources, rules)" % (k,))
@@ -1324,14 +1457,16 @@ def _load(project_dir, overlay=None) -> Project:
     if not isinstance(user_default, dict):
         errors.append("main.yml: `default` must be a mapping")
         user_default = {}
-    settings = _deep_merge(default_settings(), user_default)
-    settings["database"]["path"] = str(settings["database"].get("path", "")).replace("<project>", name)
+    settings = _deep_merge(default_settings(), _clean_user_default(user_default, errors))
     unk = [k for k in user_default if k not in default_settings()]
     for k in unk:
         if k in ("datasources", "rules"):
             continue
         warnings.append("main.yml: unknown setting default.%s (typo? it is ignored)" % k)
     _validate_settings(settings, errors)
+    dbp = settings["database"].get("path")
+    if isinstance(dbp, str):
+        settings["database"]["path"] = dbp.replace("<project>", paths.project_name(pd))
 
     # datasources (top-level; the legacy location default.datasources is still read)
     ds = main.get("datasources")
@@ -1390,11 +1525,10 @@ def _load(project_dir, overlay=None) -> Project:
     notify = NotifyConfig.from_dict(nraw)
     errors.extend(notify.errors)
 
-    if errors:
-        raise ConfigError(errors)
     proj = Project(name=name, dir=pd, settings=settings, rules=rules, datasources=groups, canary=canary,
-                   notify=notify, files=read_files, sig=() if overlay else signature(pd), load_warnings=warnings)
-    return proj
+                   notify=notify, files=read_files, sig=() if overlay or errors else signature(pd),
+                   load_warnings=warnings, ident=paths.project_name(pd))
+    return proj, errors
 
 
 def load_project(project_dir) -> Project:
@@ -1425,6 +1559,24 @@ def _check_levels(levels, hysteresis, what, errs, warns):
         if hysteresis >= gap:
             warns.append("%s: hysteresis %s is >= the smallest gap between levels (%s); a band may never clear "
                          "before the next one starts" % (what, fmt_num(hysteresis), fmt_num(gap)))
+
+
+def _check_level_order(levels, when, what, warns):
+    """Warn when a higher-severity band sits on the 'wrong' side of a lower-severity one."""
+    lv = sorted(levels, key=lambda x: x[0], reverse=when in ("<", "<="))     # least -> most extreme threshold
+    ranks = [SEV_RANK.get(sv, 0) for _t, sv in lv]
+    if any(b < a for a, b in zip(ranks, ranks[1:])):
+        warns.append("%s: severity order contradicts the thresholds (with `when: %s` the more extreme threshold "
+                     "should carry the higher severity): %s" % (what, when, ", ".join(
+                         "%s: %s" % (fmt_num(t), sv) for t, sv in lv)))
+
+
+def _rule_severities(r):
+    sev = {sv for _t, sv in r.levels} if r.kind == "levels" else {sp.sev for sp in r.states if sp.sev}
+    if r.kind == "levels":
+        for o in r.overrides:
+            sev.update(sv for _t, sv in o.levels)
+    return sev
 
 
 def lint(project: Project) -> Tuple[List[str], List[str]]:
@@ -1492,6 +1644,12 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
             _check_levels(r.levels, r.hysteresis, "levels", [], sub)
             for m in sub:
                 W(m)
+            _sub = []
+            _check_level_order(r.levels, r.when, "levels", _sub)
+            for i, o in enumerate(r.overrides):
+                _check_level_order(o.levels, r.when, "overrides[%d].levels" % i, _sub)
+            for m in _sub:
+                W(m)
             if r.unit is None:
                 E("a `levels` rule needs `unit` (e.g. '%', 'ms', or '' for none); it is shown in every message")
             for i, o in enumerate(r.overrides):
@@ -1517,6 +1675,11 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
         for key, name in r.notify.items():
             if not nt.has(name):
                 E("notify %s '%s' is not a receiver or group in notify.yml" % (key, name))
+        if r.enable and r.notify and "default" not in r.notify:
+            missing = sorted(_rule_severities(r) - set(r.notify), key=lambda x: SEV_RANK.get(x, 0))
+            if missing:
+                E("notify has no `default` and no entry for severit%s %s; those alerts would go nowhere"
+                  % ("y" if len(missing) == 1 else "ies", ", ".join(missing)))
         for c in r.contacts:
             if not c.startswith("@") and c not in nt.contacts:
                 W("contact '%s' is not defined in notify.yml contacts (and is not an @handle)" % c)
@@ -1565,6 +1728,38 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
         if r.depends_on and not r.match_on:
             warns.append("rule '%s': depends_on without match_on; one parent series will hold ALL child series of "
                          "the same group%s" % (r.id, loc))
+        if r.depends_on and r.enable:
+            dropped = [m for m in r.match_on if m in r.drop_labels]
+            if dropped:
+                errs.append("rule '%s': match_on label(s) %s are in drop_labels, so they are removed before matching "
+                            "and the parent can never match; remove them from drop_labels or from match_on%s"
+                            % (r.id, ", ".join(dropped), loc))
+            for d in r.depends_on:
+                par = ids.get(d)
+                if par is None or d == r.id or not par.enable:
+                    continue
+                pdrop = [m for m in r.match_on if m in par.drop_labels and m not in r.drop_labels]
+                if pdrop:
+                    errs.append("rule '%s': match_on label(s) %s are in drop_labels of parent '%s', so the parent's "
+                                "series never carry them and can never match; remove them from the parent's "
+                                "drop_labels or from match_on%s" % (r.id, ", ".join(pdrop), d, loc))
+        for d in r.depends_on:
+            par = ids.get(d)
+            if par is None or d == r.id:
+                continue
+            if not par.enable:
+                warns.append("rule '%s': depends_on '%s' which is disabled; the parent never fires, so it "
+                             "suppresses nothing%s" % (r.id, d, loc))
+            if group_names:
+                try:
+                    cg = {g for g in group_names if re.fullmatch(r.groups, g)}
+                    pg = {g for g in group_names if re.fullmatch(par.groups, g)}
+                except re.error:
+                    continue
+                if cg and pg and not (cg & pg):
+                    warns.append("rule '%s': depends_on '%s' but their `groups` regexes match no common datasource "
+                                 "group (child %s, parent %s); the parent can never suppress it%s"
+                                 % (r.id, d, ",".join(sorted(cg)), ",".join(sorted(pg)), loc))
     cyc = _dep_cycle(project.rules)
     if cyc:
         errs.append("depends_on cycle: %s" % " -> ".join(cyc))
@@ -1630,18 +1825,77 @@ def signature(project_dir) -> tuple:
 _RULE_ORDER = list(RULE_KEYS)
 
 
-def _ry():
+def _ry(fmt=None):
+    """ruamel round-trip emitter; `fmt` = (mapping, sequence, offset) sampled from the file being rewritten."""
     from ruamel.yaml import YAML
     y = YAML()
     y.preserve_quotes = True
     y.width = 4096
-    y.indent(mapping=2, sequence=4, offset=2)
+    m, sq, off = fmt or (2, 4, 2)
+    y.indent(mapping=m, sequence=sq, offset=off)
     return y
+
+
+def _eol_of(text):
+    """Line ending of a file: CRLF only when most of its lines end that way (a mixed file is normalised to the majority)."""
+    crlf = text.count("\r\n")
+    return "\r\n" if crlf and crlf * 2 > text.count("\n") else "\n"
+
+
+_PREAMBLE_RE = re.compile(r"^(?:[ \t]*(?:#.*)?\n|%[^\n]*\n)*---(?:[ \t]*|[ \t]+#[^\n]*)\n")
+
+
+def _sample_indent(text):
+    """(mapping, sequence, offset) indents used by `text` (most common wins); (2, 4, 2) when nothing to sample.
+    sequence = column of the item content relative to the parent key, offset = column of the dash."""
+    from collections import Counter as _C
+    maps, seqs = _C(), _C()
+    prev = None                                # (indent, ends_with_colon) of the previous content line
+    in_block = None                            # indent of a block scalar header line
+    for line in text.split("\n"):
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        if in_block is not None:
+            if ind > in_block:
+                continue
+            in_block = None
+        if re.search(r":\s+[|>][-+0-9]*\s*(#.*)?$", st) or re.search(r"^-\s+[|>][-+0-9]*\s*$", st):
+            in_block = ind
+        if prev is not None and prev[1]:
+            if st.startswith("- ") or st == "-":
+                body = line[ind + 1:]
+                content = ind + 1 + (len(body) - len(body.lstrip(" ")))
+                seqs[(content - prev[0], ind - prev[0])] += 1
+            elif ind > prev[0] and not st.startswith("-"):
+                maps[ind - prev[0]] += 1
+        prev = (ind, re.sub(r"\s+#.*$", "", st).endswith(":") and not st.startswith("- "))
+    m = maps.most_common(1)[0][0] if maps else 2
+    if not seqs:                               # bare list (no sequence under a key): dash column = its own indent
+        first = next((l for l in text.lstrip("﻿").split("\n") if l.strip() and not l.lstrip().startswith(("#", "%", "---"))), "")
+        if first.lstrip(" ").startswith("- "):
+            ind = len(first) - len(first.lstrip(" "))
+            body = first[ind + 1:]
+            return (m if 2 <= m <= 8 else 2, ind + 1 + (len(body) - len(body.lstrip(" "))), ind)
+    if seqs:
+        (sq, off), _n = seqs.most_common(1)[0]
+    else:
+        sq, off = m + 2, m
+    if m < 2 or sq < off + 2 or sq < 2 or m > 8 or sq > 12:
+        return (2, 4, 2)
+    return (m, sq, off)
 
 
 def _plain(o):
     if isinstance(o, dict):
-        return {_plain(k): _plain(v) for k, v in o.items()}
+        out = {}
+        for k, v in o.items():
+            pk = _plain(k)
+            if isinstance(pk, (list, dict)):
+                raise ConfigError(["complex (non-scalar) mapping keys are not supported (key %r)" % (pk,)])
+            out[pk] = _plain(v)
+        return out
     if isinstance(o, (list, tuple)):
         return [_plain(x) for x in o]
     if isinstance(o, bool) or o is None:
@@ -1655,55 +1909,175 @@ def _plain(o):
     return o
 
 
-def _clean(o):
-    """Plain, YAML-friendly copy: None dropped from mappings, integral floats -> int, numeric-string keys kept."""
+def _clean(o, keep_none=False):
+    """Plain, YAML-friendly copy: None dropped from mappings (unless keep_none), integral floats -> int,
+    numeric-string keys kept. Raises ConfigError only (never OverflowError for .inf/.nan/huge keys)."""
     if isinstance(o, Rule):
         o = o.to_dict()
     if isinstance(o, dict):
         out = {}
         for k, v in o.items():
-            if v is None:
+            if v is None and not keep_none:
                 continue
             if isinstance(k, float):
                 k = _numkey(k)
-            out[k] = _clean(v)
+            out[k] = _clean(v, keep_none)
         return out
     if isinstance(o, (list, tuple)):
-        return [_clean(x) for x in o]
-    if isinstance(o, float) and o == int(o) and abs(o) < 1e15:
+        return [_clean(x, keep_none) for x in o]
+    if isinstance(o, float) and math.isfinite(o) and o == int(o) and abs(o) < 1e15:
         return int(o)
+    return o                                   # .inf/.nan stay floats (validators reject them where it matters)
+
+
+def _qs(o):
+    """A str the writer CREATES that yaml.safe_load (the engine's loader) would read back as another type
+    (yes, on, 10:30, 0123, ~, '') becomes a double-quoted scalar. Everything else is returned as is."""
+    if type(o) is str and not _safe_str(o):
+        from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+        return DoubleQuotedScalarString(o)
     return o
 
 
 def _to_rt(o):
+    """Plain data -> round-trip nodes; strings (values AND keys) that would not round-trip are quoted here, so
+    only nodes the writer creates or changes are ever quoted (loaded nodes keep their exact text)."""
     from ruamel.yaml.comments import CommentedMap, CommentedSeq
     if isinstance(o, dict):
         m = CommentedMap()
         for k, v in o.items():
-            m[k] = _to_rt(v)
+            m[_qs(k)] = _to_rt(v)
         return m
     if isinstance(o, (list, tuple)):
         s = CommentedSeq()
         for x in o:
             s.append(_to_rt(x))
         return s
-    return o
+    return _qs(o)
+
+
+def _sync_item(old, i, v):
+    """Sync element/value `old[i]` with `v`: same-kind containers are merged in place, scalars replaced when different."""
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+    cur = old[i]
+    if isinstance(cur, CommentedMap) and isinstance(v, dict):
+        _sync(cur, v)
+    elif isinstance(cur, CommentedSeq) and isinstance(v, (list, tuple)) and not v and len(cur):
+        # emptying a list: comments of the old items (even the one above the first item) would dump as invalid
+        # YAML after `key:`, so the value becomes a fresh flow `[]`
+        fresh = CommentedSeq()
+        fresh.fa.set_flow_style()
+        if isinstance(old, CommentedMap):
+            old.ca.items.pop(i, None)            # comment lines attached to the parent key
+        old[i] = fresh
+    elif isinstance(cur, CommentedSeq) and isinstance(v, (list, tuple)):
+        _sync_seq(cur, v)
+    elif _plain(cur) != v:
+        text = _eol_text(old, i, cur)
+        old[i] = _to_rt(v)
+        if text:                                 # scalar <-> {endpoint: ...} keeps the item's own `# comment`
+            _put_eol(old, i, old[i], text)
+
+
+def _eol_text(old, i, cur):
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+    try:
+        if isinstance(old, CommentedSeq) and not isinstance(cur, (CommentedMap, CommentedSeq)):
+            tok = (old.ca.items.get(i) or [None])[0]
+            if tok is not None:
+                old.ca.items.pop(i, None)
+                return str(tok.value).strip().lstrip("#").strip()
+        elif isinstance(cur, CommentedMap) and cur:
+            k = next(iter(cur))
+            tok = (cur.ca.items.get(k) or [None, None, None])[2]
+            if tok is not None:
+                return str(tok.value).split("\n")[0].strip().lstrip("#").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _put_eol(old, i, new, text):
+    from ruamel.yaml.comments import CommentedMap
+    try:
+        if isinstance(new, CommentedMap) and new:
+            new.yaml_add_eol_comment(text, key=next(iter(new)))
+        elif not isinstance(new, CommentedMap) and hasattr(old, "yaml_add_eol_comment"):
+            old.yaml_add_eol_comment(text, i)
+    except Exception:
+        pass
+
+
+def _ident(x):
+    """Identity of a list element: endpoint address / rule id / override match / scalar text; None = unknown."""
+    if isinstance(x, dict):
+        for k in ("endpoint", "id"):
+            if k in x and isinstance(x[k], (str, int, float)) and not isinstance(x[k], bool):
+                return ("v", str(x[k]))
+        if isinstance(x.get("match"), dict):
+            return ("m", tuple(sorted((str(k), str(v)) for k, v in x["match"].items())))
+        return None
+    if isinstance(x, (list, tuple)) or x is None:
+        return None
+    return ("v", str(x))
+
+
+def _sync_seq(old, new):
+    """Make the round-trip list `old` equal `new`. Elements are matched by identity first (endpoint / id /
+    override match / scalar value), by index only for what is left, so comments follow the item they describe
+    when items are removed or reordered; comments of removed items go away with them."""
+    from ruamel.yaml.comments import CommentedMap
+    new = list(new)
+    olds = list(old)
+    used = {}                                   # new index -> old index
+    taken = set()
+    keys_new = [_ident(v) for v in new]
+    for j, kj in enumerate(keys_new):
+        if kj is None:
+            continue
+        for oi, ov in enumerate(olds):
+            if oi not in taken and _ident(_plain(ov)) == kj:
+                used[j] = oi
+                taken.add(oi)
+                break
+    keys_new_set = set(k for k in keys_new if k is not None)
+    for j in range(len(new)):
+        if j in used or j >= len(olds) or j in taken:
+            continue
+        if _ident(_plain(olds[j])) in keys_new_set:     # that old element is wanted elsewhere
+            continue
+        used[j] = j
+        taken.add(j)
+    if all(used.get(j) == j for j in range(len(new))) and len(olds) == len(new):
+        for j, v in enumerate(new):
+            _sync_item(old, j, v)
+        return
+    slots = dict((i, old.ca.items[i]) for i in list(old.ca.items))
+    for i in list(old.ca.items):
+        del old.ca.items[i]
+    list.clear(old)
+    for j, v in enumerate(new):
+        if j not in used:
+            old.append(_to_rt(v))
+            continue
+        oi = used[j]
+        cur = olds[oi]
+        old.append(cur)
+        if oi in slots:
+            old.ca.items[j] = slots[oi]
+        _sync_item(old, j, v)
 
 
 def _sync(old, new):
     """Make the round-trip mapping `old` equal `new`, touching only what differs (keeps comments)."""
-    from ruamel.yaml.comments import CommentedMap
     for k in list(old.keys()):
         if k not in new:
             del old[k]
     for k, v in new.items():
         if k in old:
-            if isinstance(old[k], CommentedMap) and isinstance(v, dict):
-                _sync(old[k], v)
-            elif _plain(old[k]) != v:
-                old[k] = _to_rt(v)
+            _sync_item(old, k, v)
         else:
-            old[k] = _to_rt(v)
+            old[_qs(k)] = _to_rt(v)
 
 
 def _patch(old, patch):
@@ -1715,7 +2089,9 @@ def _patch(old, patch):
                 del old[k]
         elif isinstance(v, dict) and isinstance(old.get(k), CommentedMap):
             _patch(old[k], v)
-        elif k not in old or _plain(old[k]) != v:
+        elif k not in old:
+            old[_qs(k)] = _to_rt(v)
+        elif _plain(old[k]) != v:
             old[k] = _to_rt(v)
 
 
@@ -1756,52 +2132,341 @@ def _locked(project_dir):
             os.close(fd)
 
 
+_PREFIX_LOC_RE = re.compile(r"^\S+:\d+: ")
+
+
+def _problem_key(msg):
+    """Comparable form of a problem: no location (trailing `[loc]` or leading `file:line: `), no parenthesised
+    detail (lists of known names change when an unrelated item is added, e.g.
+    `channel 'x' does not exist (channels: a, b)`)."""
+    return _PREFIX_LOC_RE.sub("", _strip_loc(msg)).split(" (")[0]
+
+
 def _problems(project_dir, overlay=None):
-    """Errors of the project as (comparable key, message) pairs; never raises."""
-    try:
-        proj = _load(project_dir, overlay)
-    except ConfigError as e:
-        return [(_strip_loc(m), m) for m in e.problems]
-    errs, _w = lint(proj)
-    return [(_strip_loc(m), m) for m in errs]
+    """Problems of the project as (comparable key, message) pairs; never raises.
+
+    Load errors plus lint errors; lint also runs on a project that only partly loaded (the rules that parsed)."""
+    proj, errors = _load_core(project_dir, overlay)
+    out = list(errors)
+    if proj is not None:
+        try:
+            lint_errs, _w = lint(proj)
+            out.extend(lint_errs)
+        except Exception:                      # partial project with invalid settings: load errors already say so
+            pass
+    return [(_problem_key(m), m) for m in out]
+
+
+def _new_problems(before, after):
+    """Messages of `after` beyond what `before` already had (multiset difference on location-free text)."""
+    have = Counter(k for k, _ in before)
+    new = []
+    for k, m in after:
+        if have.get(k, 0) > 0:
+            have[k] -= 1
+        else:
+            new.append(m)
+    return new
 
 
 def _rt_load(path, overlay):
     from ruamel.yaml.comments import CommentedMap
-    text = _read_text(path, overlay)
+    from ruamel.yaml.constructor import DuplicateKeyError
+    try:
+        text = _read_text(path, overlay, raw=True)
+    except _Unreadable as e:
+        raise ConfigError(["%s: cannot read for editing: %s" % (os.path.basename(path), e)])
     if text is None:
         return CommentedMap(), False
+    name = os.path.basename(path)
+    bom = text.startswith("\ufeff")
+    eol = _eol_of(text)
+    text = text.replace("\r\n", "\n")
+    if bom:
+        text = text[1:]
+    pre = _PREAMBLE_RE.match(text)             # comments / %YAML directive / `--- # c` above the document body
+    preamble = pre.group(0) if pre else ""
+    if preamble:                               # blanked (not cut) so line numbers of the body stay the same
+        text = "\n" * preamble.count("\n") + text[len(preamble):]
     try:
         doc = _ry().load(text)
+    except DuplicateKeyError as e:
+        m = re.search(r"duplicate key (\S+)", str(getattr(e, "problem", "") or e))
+        mark = getattr(e, "problem_mark", None)
+        raise ConfigError(["%s: duplicate key %s%s; keep a single entry (the file cannot be edited until then)"
+                           % (name, m.group(1) if m else "(unknown)",
+                              " at line %d" % (mark.line + 1) if mark is not None else "")])
     except Exception as e:
-        raise ConfigError(["%s: cannot parse for editing: %s" % (os.path.basename(path), e)])
-    return (CommentedMap() if doc is None else doc), True
+        raise ConfigError(["%s: cannot parse for editing: %s" % (name, e)])
+    if doc is None:
+        doc = CommentedMap()
+        _remember_format(doc, text, eol, bom, preamble)
+        return doc, True
+    try:
+        _plain(doc)                            # rejects complex keys etc. now, with a clear message
+    except ConfigError as e:
+        raise ConfigError(["%s: %s" % (name, p) for p in e.problems])
+    except Exception as e:
+        raise ConfigError(["%s: cannot be edited: %s: %s" % (name, type(e).__name__, e)])
+    _remember_format(doc, text, eol, bom, preamble)
+    return doc, True
+
+
+def _remember_format(doc, text, eol, bom, preamble=""):
+    """Attach what ruamel would otherwise normalise: leading blank lines, EOL style, BOM, indents, final newline."""
+    try:
+        doc._alm_prefix = re.match(r"(?:[ \t]*\n)*", text).group(0)
+        doc._alm_eol = eol
+        doc._alm_bom = bom
+        doc._alm_fmt = _sample_indent(text)
+        doc._alm_end = bool(re.search(r"(?:^|\n)\.\.\.(?:[ \t]+#[^\n]*)?\s*$", text))
+        doc._alm_nonl = bool(text) and not text.endswith("\n")
+        first = next((l for l in text.split("\n") if l.strip() and not l.lstrip().startswith("#")), "")
+        doc._alm_start = first.rstrip() == "---" and not any(l.lstrip().startswith("#") for l in text.split("\n")[:text.split("\n").index(first)])
+        if preamble:                           # kept verbatim instead (it already holds the `---` line)
+            doc._alm_prefix = preamble
+            doc._alm_start = False
+        tail = text.rstrip().split("\n")[-1] if text.strip() else ""
+        doc._alm_endline = tail.strip() if re.match(r"^\.\.\.(\s+#.*)?\s*$", tail) else ""
+    except Exception:
+        pass
+
+
+def _rt_map(path, overlay):
+    """Like _rt_load but the top level must be a mapping."""
+    doc, existed = _rt_load(path, overlay)
+    if not isinstance(doc, dict):
+        raise ConfigError(["%s: top level must be a mapping" % os.path.basename(path)])
+    return doc, existed
+
+
+def _yaml11(v):
+    """What the engine's loader (PyYAML, YAML 1.1) reads for a plain scalar str that ruamel (1.2) kept as str."""
+    if type(v) is str:
+        try:
+            return yaml.safe_load(v)
+        except Exception:
+            return v
+    return v
+
+
+def _safe_str(s: str) -> bool:
+    """True when `s` written as a plain scalar is read back by yaml.safe_load (YAML 1.1: 10:30, 0123, yes, ~ ...) as the same str."""
+    if "\n" in s:
+        return True                            # multi-line text: ruamel picks a block/quoted style itself
+    try:
+        v = yaml.safe_load(s)
+    except Exception:
+        return False
+    return isinstance(v, str) and v == s
 
 
 def _rt_dump(doc) -> str:
     buf = io.StringIO()
-    _ry().dump(doc, buf)
-    return buf.getvalue()
+    y = _ry(getattr(doc, "_alm_fmt", None))
+    if getattr(doc, "_alm_start", False):
+        y.explicit_start = True
+    y.dump(doc, buf)
+    out = buf.getvalue()
+    if getattr(doc, "_alm_end", False) and not out.rstrip().endswith("..."):
+        out = out.rstrip("\n") + "\n...\n"
+    endline = getattr(doc, "_alm_endline", "")
+    if endline and endline != "..." and out.rstrip().endswith("..."):
+        out = out.rstrip()[:-3] + endline + "\n"
+    prefix = getattr(doc, "_alm_prefix", "")
+    if prefix:
+        out = prefix + out.lstrip("\n")
+    if getattr(doc, "_alm_nonl", False) and out.endswith("\n"):
+        out = out[:-1]
+    if getattr(doc, "_alm_eol", "\n") == "\r\n":
+        out = out.replace("\n", "\r\n")
+    if getattr(doc, "_alm_bom", False):
+        out = "\ufeff" + out
+    return out
 
 
-def _transaction(project_dir, mutate):
-    """Run mutate(overlay) under the project lock; validate the result in memory; then write atomically.
+class _Docs(object):
+    """Round-trip documents loaded once per transaction; `flush()` dumps the touched ones into the overlay."""
 
-    Refuses (ConfigError) when the change introduces a NEW problem; pre-existing problems do not block."""
+    def __init__(self, overlay):
+        self.overlay = overlay
+        self.docs: Dict[str, Tuple[Any, bool]] = {}
+        self.dirty: List[str] = []
+        self.created: List[str] = []
+
+    def get(self, path):
+        if path not in self.docs:
+            self.docs[path] = _rt_load(path, self.overlay)
+        return self.docs[path]
+
+    def touch(self, path, created=False):
+        if path not in self.dirty:
+            self.dirty.append(path)
+        if created and path not in self.created:
+            self.created.append(path)
+
+    def flush(self):
+        for p in self.dirty:
+            self.overlay[p] = _rt_dump(self.docs[p][0])
+        self.dirty = []
+
+    def files(self, pd):
+        main, _ = self.get(os.path.join(pd, "main.yml"))
+        base = _rule_files(pd, _plain(main) if isinstance(main, dict) else {}, [], self.overlay)
+        return base + [p for p in self.created if p not in base]
+
+
+# -- backups ---------------------------------------------------------------------------
+
+_BACKUP_KEEP = 20
+
+
+def _backup_name_re(base, h):
+    return re.compile(r"^%s\.\d{8}-\d{6}\.%s(\.\d+)?$" % (re.escape(base), h))
+
+
+def _backup_file(pd, path, keep=_BACKUP_KEEP):
+    """Copy `path` into <project>/.backup as <base>.<stamp>.<hash of its project-relative path>; keep the newest
+    `keep` per distinct source path (rules/common.yml and ../shared/common.yml never share a quota)."""
+    if not os.path.isfile(path):
+        return None
+    bdir = os.path.join(pd, ".backup")
+    os.makedirs(bdir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(bdir, 0o700)                  # backups of notify.yml hold bot tokens
+    except OSError:
+        pass
+    base = os.path.basename(path)
+    h = hashlib.sha1(_rel(pd, path).encode("utf-8")).hexdigest()[:6]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bpath = os.path.join(bdir, "%s.%s.%s" % (base, stamp, h))
+    n = 1
+    while os.path.exists(bpath):
+        bpath = os.path.join(bdir, "%s.%s.%s.%03d" % (base, stamp, h, n))
+        n += 1
+    with open(path, "rb") as src:
+        data = src.read()
+    smode = os.stat(path).st_mode & 0o777
+    secret = base == "notify.yml" or not (smode & 0o077)
+    bmode = 0o600 if secret else smode
+    fd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, bmode)
+    with os.fdopen(fd, "wb") as dst:
+        dst.write(data)
+    try:
+        os.chmod(bpath, bmode)                 # not subject to the umask
+    except OSError:
+        pass
+    rx = _backup_name_re(base, h)
+    olds = sorted(f for f in os.listdir(bdir) if rx.match(f))
+    for f in olds[:-keep]:
+        try:
+            os.remove(os.path.join(bdir, f))
+        except OSError:
+            pass
+    return bpath
+
+
+def backup_project(project_dir) -> str:
+    """Snapshot main.yml and every rule file once (what a bulk rule import may touch). Returns the .backup dir."""
+    pd = os.path.abspath(project_dir)
+    with _locked(pd):
+        main = _load_yaml(os.path.join(pd, "main.yml"), "main.yml", [], required=False)
+        paths = [os.path.join(pd, "main.yml")] + _rule_files(pd, main if isinstance(main, dict) else {}, [])
+        for p in paths:
+            _backup_file(pd, p)
+    return os.path.join(pd, ".backup")
+
+
+# -- commit ----------------------------------------------------------------------------
+
+_replace = os.replace            # indirection so tests can inject a failure
+
+
+def _commit(pd, overlay, backup=True):
+    """Write every overlay file: backups first, then ALL new contents to temp files, then replace in order.
+    When a later replace fails the earlier files are restored; raises ConfigError."""
+    if not overlay:
+        return
+    # a symlinked file is updated THROUGH the link (replacing the link itself would turn it into a regular file)
+    overlay = {(os.path.realpath(p) if os.path.islink(p) else p): t for p, t in overlay.items()}
+    if backup:
+        for path in overlay:
+            _backup_file(pd, path)
+    staged = []                                  # (path, tmp, old bytes or None)
+    done = []
+    try:
+        for path, text in overlay.items():
+            d = os.path.dirname(os.path.abspath(path))
+            os.makedirs(d, exist_ok=True)
+            old = None
+            mode = 0o600 if os.path.basename(path) == "notify.yml" else 0o644
+            owner = None                         # (uid, gid) to give the new file; only applied when running as root
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    old = f.read()
+                st = os.stat(path)
+                mode = st.st_mode & 0o777
+                owner = (st.st_uid, st.st_gid)
+            else:
+                try:
+                    dst = os.stat(d)
+                    owner = (dst.st_uid, dst.st_gid)
+                except OSError:
+                    owner = None
+            fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+            staged.append((path, tmp, old))
+            with os.fdopen(fd, "wb") as f:
+                f.write(text.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, mode)
+            if owner is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    os.chown(tmp, owner[0], owner[1])
+                except OSError:
+                    pass
+        for item in staged:
+            _replace(item[1], item[0])
+            done.append(item)
+    except BaseException as e:               # also Ctrl+C: temp files are removed, partial replaces rolled back
+        for path, tmp, old in reversed(done):
+            try:
+                if old is None:
+                    os.remove(path)
+                else:
+                    atomic_write(path, old)
+            except Exception:
+                pass
+        for path, tmp, old in staged:
+            if (path, tmp, old) not in done:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        if not isinstance(e, Exception):
+            raise
+        err = ConfigError(["write failed (%s: %s); files written earlier in this change were restored"
+                           % (type(e).__name__, e)])
+        err.internal = isinstance(e, OSError)
+        raise err
+
+
+def _transaction(project_dir, mutate, backup=True):
+    """Run mutate(overlay) under the project lock; validate the result in memory; then write.
+
+    Refuses (ConfigError) when the change introduces a NEW load or lint problem; pre-existing problems do not
+    block (so a broken project can still be repaired step by step)."""
     pd = os.path.abspath(project_dir)
     with _locked(pd):
         if not os.path.isfile(os.path.join(pd, "main.yml")):
             raise ConfigError(["%s: main.yml not found" % pd])
-        before = {k for k, _ in _problems(pd)}
+        before = _problems(pd)
         overlay: Dict[str, str] = {}
         result = mutate(overlay)
-        after = _problems(pd, overlay)
-        new = [m for k, m in after if k not in before]
+        new = _new_problems(before, _problems(pd, overlay))
         if new:
             raise ConfigError(["change refused, it would break the project:"] + new)
-        backup = os.path.join(pd, ".backup")
-        for path, text in overlay.items():
-            atomic_write(path, text, backup_dir=backup)
+        _commit(pd, overlay, backup)
         return result
 
 
@@ -1810,18 +2475,29 @@ def _list_files_tolerant(pd, overlay):
     return _rule_files(pd, main if isinstance(main, dict) else {}, [], overlay)
 
 
-def _find_rule(pd, rule_id, overlay):
-    """(path, doc, seq, item) of the rule with this id across main.yml and rule files, else None."""
-    paths = [os.path.join(pd, "main.yml")] + _list_files_tolerant(pd, overlay)
-    for p in paths:
-        doc, existed = _rt_load(p, overlay)
-        if not existed or not isinstance(doc, dict):
+def _find_rule(pd, rule_id, docs, strict=False):
+    """(path, doc, seq, item) of the rule with this id across main.yml and the rule files (dict-with-`rules`
+    and bare-list files alike), else None."""
+    main_path = os.path.join(pd, "main.yml")
+    broken = None
+    for p in [main_path] + [f for f in docs.files(pd) if f != main_path]:
+        try:
+            doc, existed = docs.get(p)
+        except ConfigError as e:               # an unparsable file cannot hold the rule we can edit
+            broken = broken or e
             continue
-        seq = doc if isinstance(doc, list) else doc.get("rules")
+        if not existed:
+            continue
+        if p == main_path:
+            seq = doc.get("rules") if isinstance(doc, dict) else None
+        else:
+            seq = doc if isinstance(doc, list) else (doc.get("rules") if isinstance(doc, dict) else None)
         if isinstance(seq, list):
             for item in seq:
                 if isinstance(item, dict) and str(item.get("id")) == rule_id:
                     return p, doc, seq, item
+    if strict and broken is not None:          # not found AND a file could not be read: say why, not "not found"
+        raise broken
     return None
 
 
@@ -1841,110 +2517,465 @@ def _check_rule_dict(rule_dict):
     return d
 
 
-def write_rule(project_dir, rule_dict, file=None) -> str:
-    """Create or replace (by id) a rule. `file` (relative, e.g. 'rules/common.yml') is used for NEW rules only;
-    default = the first config file. Returns the project-relative file that was written."""
-    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+def _apply_rule(pd, d, file, docs):
+    """Insert or replace rule dict `d` in the cached documents; returns the project-relative file."""
+    from ruamel.yaml.comments import CommentedSeq
+    found = _find_rule(pd, d["id"], docs)
+    if found:
+        path, doc, seq, item = found
+        _sync(item, d)
+        docs.touch(path)
+        return _rel(pd, path)
+    files = docs.files(pd)
+    main_path = os.path.join(pd, "main.yml")
+    main, _ = docs.get(main_path)
+    dflt = main.get("default") if isinstance(main, dict) else None
+    cf = dflt.get("config_files") if isinstance(dflt, dict) else None
+    if file:
+        rel = file if "/" in file else "rules/" + file
+        try:
+            path = safe_config_path(pd, rel)
+        except ValueError as e:
+            raise ConfigError([str(e)])
+        if not FILE_RE.match(os.path.basename(path)):
+            raise ConfigError(["file name %r: letters, digits, '-', '_', '.' and a .yml/.yaml extension" % os.path.basename(path)])
+        rules_dir = os.path.join(pd, "rules")
+        loaded = (path in files or os.path.dirname(path) == rules_dir
+                  or (bool(cf) and _real_inside(rules_dir, path)))
+        if not loaded:
+            raise ConfigError(["file %r is never loaded by this project: use a file under rules/ or one already "
+                               "listed in default.config_files" % file])
+    elif files:
+        path = files[0]
+    else:
+        path = os.path.join(pd, "rules", "rules.yml")
+    doc, existed = docs.get(path)
+    if isinstance(doc, list):
+        seq = doc
+    elif isinstance(doc, dict):
+        seq = doc.get("rules")
+        if seq is None:
+            seq = CommentedSeq()
+            doc["rules"] = seq
+        elif not isinstance(seq, list):
+            raise ConfigError(["%s: `rules` must be a list" % _rel(pd, path)])
+    else:
+        raise ConfigError(["%s: top level must be a mapping with `rules:` or a list" % _rel(pd, path)])
+    seq.append(_to_rt(d))
+    seq.fa.set_block_style()
+    docs.touch(path, created=not existed)
+    # an explicit config_files list must learn about a new file
+    if cf and path not in files and isinstance(cf, list):
+        cf.append(_rel(pd, path))
+        docs.touch(main_path)
+    return _rel(pd, path)
+
+
+def _user_exc(e):
+    """Mark an exception raised by caller-supplied code so `_config_errors` lets it through unchanged."""
+    try:
+        e._alm_user = True
+    except Exception:
+        pass
+    return e
+
+
+def _config_errors(fn):
+    """Public writers raise ConfigError only: anything unexpected from malformed input is converted."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except ConfigError:
+            raise
+        except Exception as e:
+            if getattr(e, "_alm_user", False):
+                raise
+            log.exception("config writer %s failed unexpectedly", fn.__name__)
+            err = ConfigError(["%s failed: %s: %s" % (fn.__name__, type(e).__name__, e)])
+            err.internal = isinstance(e, OSError)      # disk/permission problems: the service maps them to its internal error
+            raise err
+    return wrapper
+
+
+@_config_errors
+def write_rule(project_dir, rule_dict, file=None, backup=True) -> str:
+    """Create or replace (by id) a rule. `file` (relative, e.g. 'rules/common.yml') is used for NEW rules only and
+    must be under rules/ or already listed in config_files (else ConfigError); default = the first config file.
+    `backup=False` skips the .backup copy (bulk callers take one backup_project() snapshot instead).
+    Returns the project-relative file that was written."""
     d = _ordered_rule(_check_rule_dict(rule_dict))
     pd = os.path.abspath(project_dir)
 
     def mutate(overlay):
-        found = _find_rule(pd, d["id"], overlay)
-        if found:
-            path, doc, seq, item = found
-            _sync(item, d)
-            overlay[path] = _rt_dump(doc)
-            return _rel(pd, path)
-        files = _list_files_tolerant(pd, overlay)
-        if file:
-            rel = file if "/" in file else "rules/" + file
+        docs = _Docs(overlay)
+        rel = _apply_rule(pd, d, file, docs)
+        docs.flush()
+        return rel
+
+    return _transaction(pd, mutate, backup=backup)
+
+
+def _blamed(rid, problems):
+    """Problems that belong to rule `rid`: message starting with `rule '<id>'` (after an optional `file: ` prefix),
+    or a `depends_on cycle: a -> b -> a` chain that contains it."""
+    rx = re.compile(r"^(?:\S+: )?rule '%s'" % re.escape(rid))
+    out = []
+    for m in problems:
+        if rx.match(m):
+            out.append(m)
+        elif m.startswith("depends_on cycle: ") and rid in [x.strip() for x in m[len("depends_on cycle: "):].split("->")]:
+            out.append(m)
+    return out
+
+
+def _item_id(it):
+    try:
+        return str(it.get("id")) if isinstance(it, dict) and it.get("id") is not None else None
+    except Exception:
+        return None
+
+
+@_config_errors
+def write_rules(project_dir, items, overwrite=False, backup=True, file=None) -> Dict[str, Any]:
+    """Bulk create/replace rules under ONE lock with ONE backup and one write per touched file.
+
+    Returns {"imported": [ids], "skipped": [ids already present, overwrite=False], "errors": [{"id", "error"}]}.
+    An item that fails parsing or would add a lint/load problem is reported and does not block the others.
+    Nothing is written when no item is accepted. The caller reloads once afterwards."""
+    pd = os.path.abspath(project_dir)
+    res: Dict[str, Any] = {"imported": [], "skipped": [], "errors": []}
+    with _locked(pd):
+        if not os.path.isfile(os.path.join(pd, "main.yml")):
+            raise ConfigError(["%s: main.yml not found" % pd])
+        prepared = []
+        seen = set()
+        for it in (items or []):
             try:
-                path = safe_config_path(pd, rel)
-            except ValueError as e:
-                raise ConfigError([str(e)])
-            if not FILE_RE.match(os.path.basename(path)):
-                raise ConfigError(["file name %r: letters, digits, '-', '_', '.' and a .yml/.yaml extension" % os.path.basename(path)])
-        elif files:
-            path = files[0]
-        else:
-            path = os.path.join(pd, "rules", "rules.yml")
-        doc, existed = _rt_load(path, overlay)
-        if isinstance(doc, list):
-            seq = doc
-        else:
-            seq = doc.get("rules")
-            if seq is None:
-                seq = CommentedSeq()
-                doc["rules"] = seq
-        seq.append(_to_rt(d))
-        seq.fa.set_block_style()
-        overlay[path] = _rt_dump(doc)
-        # an explicit config_files list must learn about a new file
-        main, _ = _rt_load(os.path.join(pd, "main.yml"), overlay)
-        dflt = main.get("default") if isinstance(main, dict) else None
-        cf = dflt.get("config_files") if isinstance(dflt, dict) else None
-        if cf and path not in files:
-            cf.append(_rel(pd, path))
-            overlay[os.path.join(pd, "main.yml")] = _rt_dump(main)
-        return _rel(pd, path)
+                d = _ordered_rule(_check_rule_dict(it))
+            except ConfigError as e:
+                res["errors"].append({"id": _item_id(it), "error": "; ".join(e.problems)})
+                continue
+            if d["id"] in seen and not overwrite:
+                res["skipped"].append(d["id"])
+                continue
+            seen.add(d["id"])
+            prepared.append(d)
+        before = _problems(pd)
 
-    return _transaction(pd, mutate)
+        def build(batch):
+            overlay: Dict[str, str] = {}
+            docs = _Docs(overlay)
+            ok, skipped, errors = [], [], []
+            for d in batch:
+                if not overwrite and _find_rule(pd, d["id"], docs):
+                    skipped.append(d["id"])
+                    continue
+                try:
+                    _apply_rule(pd, d, file, docs)
+                except ConfigError as e:
+                    errors.append({"id": d["id"], "error": "; ".join(e.problems)})
+                    continue
+                ok.append(d)
+            docs.flush()
+            return overlay, ok, skipped, errors
+
+        batch = list(prepared)
+        overlay, ok, skipped, errors = build(batch)
+        new = _new_problems(before, _problems(pd, overlay)) if ok else []
+        rounds = 0
+        while new and rounds < 3:                      # drop the items the new problems point at, retry once per round
+            blame = {d["id"]: _blamed(d["id"], new) for d in ok}
+            bad = {i for i, ms in blame.items() if ms}
+            if not bad:
+                break
+            for d in ok:
+                if d["id"] in bad:
+                    res["errors"].append({"id": d["id"], "error": "; ".join(blame[d["id"]])})
+            batch = [d for d in batch if d["id"] not in bad]
+            overlay, ok, skipped, errors = build(batch)
+            new = _new_problems(before, _problems(pd, overlay)) if ok else []
+            rounds += 1
+        if new:                                        # not attributable: accept item by item
+            overlay, cur = {}, before
+            ok, skipped, errors = [], [], []
+            pending = list(batch)
+            while pending:                             # passes: a child listed before its parent succeeds on a later pass
+                progress, rejected = False, []
+                for d in pending:
+                    trial = dict(overlay)
+                    docs = _Docs(trial)
+                    try:
+                        if not overwrite and _find_rule(pd, d["id"], docs):
+                            skipped.append(d["id"])
+                            continue
+                        _apply_rule(pd, d, file, docs)
+                        docs.flush()
+                    except ConfigError as e:
+                        errors.append({"id": d["id"], "error": "; ".join(e.problems)})
+                        continue
+                    after = _problems(pd, trial)
+                    bad = _new_problems(cur, after)
+                    if bad:
+                        rejected.append((d, bad))
+                        continue
+                    overlay, cur = trial, after
+                    ok.append(d)
+                    progress = True
+                if not progress:
+                    ids = ", ".join(d["id"] for d, _b in rejected)
+                    for d, bad in rejected:
+                        msg = "; ".join(bad)
+                        if any("depends_on" in m for m in bad):
+                            msg = "depends_on cycle or unresolved dependency among the rules rejected together (%s): %s" % (ids, msg)
+                        errors.append({"id": d["id"], "error": msg})
+                    break
+                pending = [d for d, _b in rejected]
+        res["errors"].extend(errors)
+        res["skipped"].extend(skipped)
+        if ok and overlay:
+            _commit(pd, overlay, backup)
+            res["imported"] = [d["id"] for d in ok]
+    return res
 
 
+@_config_errors
 def delete_rule(project_dir, rule_id) -> str:
     """Remove a rule by id. Returns the file it was removed from. Raises ConfigError when it does not exist
     or when another rule still depends on it."""
     pd = os.path.abspath(project_dir)
 
     def mutate(overlay):
-        found = _find_rule(pd, rule_id, overlay)
+        docs = _Docs(overlay)
+        found = _find_rule(pd, rule_id, docs, strict=True)
         if not found:
             raise ConfigError(["rule '%s' not found" % rule_id])
         path, doc, seq, item = found
-        seq.remove(item)
-        overlay[path] = _rt_dump(doc)
+        idx = next(i for i, x in enumerate(seq) if x is item)
+        if not _delete_item_text(docs, path, seq, idx, overlay):
+            # docs.docs[path] was restored by _delete_item_text, so `seq` is still the live object
+            seq.remove(item)                   # flow style / unusual layout: structural removal
+            if not len(seq):                   # comments of the removed items would dump as invalid YAML
+                seq.ca.items.clear()
+                seq.ca.comment = None
+                if isinstance(doc, dict):
+                    doc.ca.items.pop("rules", None)
+            docs.touch(path)
+            docs.flush()
+        if _find_rule(pd, rule_id, _Docs(overlay)) is not None:      # never report success when the rule remains
+            raise ConfigError(["rule '%s' could not be removed from %s; the file was left unchanged"
+                               % (rule_id, _rel(pd, path))])
         return _rel(pd, path)
 
     return _transaction(pd, mutate)
 
 
+def _is_comment(line, max_indent):
+    st = line.lstrip(" ")
+    return st.startswith("#") and len(line) - len(st) <= max_indent
+
+
+def _header_start(lines, dash, dash_col):
+    """First line of the header block of the item whose dash is on line `dash`: the comment lines directly above
+    it plus the blank lines above those. None when that block reaches the top of the file (a file header)."""
+    s = dash
+    while s > 0 and _is_comment(lines[s - 1], dash_col):
+        s -= 1
+    while s > 0 and not lines[s - 1].strip():
+        s -= 1
+    return None if s == 0 else s
+
+
+def _delete_item_text(docs, path, seq, idx, overlay):
+    """Delete list item `idx` of a block sequence textually (its own header comment goes with it, the next item
+    keeps its header). Returns False when the layout is not a plain block list (caller falls back)."""
+    try:
+        if seq.fa.flow_style() or idx >= len(seq.lc.data):
+            return False
+        raw = _read_text(path, overlay, raw=True)
+        bom = raw.startswith("\ufeff")
+        eol = _eol_of(raw)
+        text = raw.replace("\r\n", "\n")
+        if bom:
+            text = text[1:]
+        lines = text.split("\n")
+        dash = seq.lc.data[idx][0]
+        m = re.match(r"^( *)-( +|$)", lines[dash])
+        if not m:
+            return False
+        col = len(m.group(1))
+        if idx + 1 < len(seq):
+            nd = seq.lc.data[idx + 1][0]
+            nm = re.match(r"^( *)-( +|$)", lines[nd])
+            if not nm or len(nm.group(1)) != col:
+                return False
+        start = _header_start(lines, dash, col)
+        if start is None:
+            start = dash if idx == 0 else None
+            if start is None:
+                return False
+        if idx + 1 < len(seq):
+            end = _header_start(lines, nd, col)
+            if end is None:
+                end = nd
+            if idx == 0:
+                while end < len(lines) and not lines[end].strip():
+                    end += 1
+        else:
+            last = dash
+            for ln in range(dash + 1, len(lines)):
+                st = lines[ln]
+                if not st.strip() or _is_comment(st, 10 ** 6):
+                    continue
+                if len(st) - len(st.lstrip(" ")) > col:
+                    last = ln
+                else:
+                    break
+            end = last + 1
+        if end <= start:
+            return False
+        new_text = "\n".join(lines[:start] + lines[end:])
+        if new_text.strip() and not new_text.endswith("\n"):
+            new_text += "\n"                   # never leave the last kept line without EOL (clip chomping of a block scalar)
+        out = new_text.replace("\n", "\r\n") if eol == "\r\n" else new_text
+        out = ("\ufeff" + out) if bom else out
+        prev_doc = docs.docs.get(path)
+        had = path in overlay
+        prev_ov = overlay.get(path)
+        want = _plain(seq)
+        del want[idx]
+
+        def _restore():
+            if had:
+                overlay[path] = prev_ov
+            else:
+                overlay.pop(path, None)
+            if prev_doc is not None:
+                docs.docs[path] = prev_doc
+
+        overlay[path] = out
+        try:
+            nd = _rt_load(path, overlay)
+            nroot = nd[0]
+            nseq = nroot if not isinstance(prev_doc[0], dict) else (
+                nroot.get("rules") if isinstance(nroot, dict) else None)
+            if nseq is None and not want:
+                nseq = []                      # `rules:` left empty (null) is an empty list
+            if not isinstance(nseq, list) or _plain(nseq) != want:
+                raise ConfigError(["textual delete did not remove exactly that rule"])
+            try:                               # the engine's own loader (PyYAML) must see the same untouched rules
+                y_old, y_new = yaml.safe_load(text), yaml.safe_load(new_text)
+            except yaml.YAMLError:
+                y_old = y_new = None
+            if y_old is not None:
+                yo = y_old.get("rules") if isinstance(y_old, dict) else y_old
+                yn = y_new.get("rules") if isinstance(y_new, dict) else y_new
+                if isinstance(yo, list) and idx < len(yo):
+                    yo = yo[:idx] + yo[idx + 1:]
+                    if (yn or []) != yo:
+                        raise ConfigError(["textual delete changed the parsed value of another rule"])
+            docs.docs[path] = nd
+        except ConfigError:
+            _restore()                         # keep the OLD doc: the caller falls back on its live `seq`
+            return False
+        return True
+    except (ValueError, IndexError, AttributeError, TypeError):
+        try:
+            _restore()
+        except Exception:
+            pass
+        return False
+
+
+@_config_errors
 def set_rule_enabled(project_dir, rule_id, enabled) -> str:
     """Enable/disable a rule: disabling writes `enable: false`, enabling removes the key."""
     pd = os.path.abspath(project_dir)
 
     def mutate(overlay):
-        found = _find_rule(pd, rule_id, overlay)
+        docs = _Docs(overlay)
+        found = _find_rule(pd, rule_id, docs, strict=True)
         if not found:
             raise ConfigError(["rule '%s' not found" % rule_id])
         path, doc, seq, item = found
         if enabled:
             if "enable" in item:
                 del item["enable"]
-        else:
-            item["enable"] = False
-        overlay[path] = _rt_dump(doc)
+        elif not ("enable" in item and _yaml11(item["enable"]) is False):
+            item["enable"] = False             # `enable: no` / `off` already read as false by the engine: keep as is
+        docs.touch(path)
+        docs.flush()
         return _rel(pd, path)
 
     return _transaction(pd, mutate)
 
 
+_NOTIFY_KEYS = ("channels", "receivers", "groups", "contacts")
+
+
+def _set_notify(pd, overlay, new):
+    path = os.path.join(pd, "notify.yml")
+    doc, _ = _rt_map(path, overlay)
+    _sync(doc, new)
+    overlay[path] = _rt_dump(doc)
+
+
+@_config_errors
 def write_notify(project_dir, notify_dict) -> None:
     """Replace the content of notify.yml with `notify_dict` (channels/receivers/groups/contacts), keeping
-    comments of untouched parts. The file is written 0600 (it holds bot tokens)."""
+    comments of untouched parts. An existing file keeps its mode; a new one is created 0600 (bot tokens)."""
     pd = os.path.abspath(project_dir)
     if not isinstance(notify_dict, dict):
         raise ConfigError(["notify must be a mapping"])
     new = _clean(notify_dict)
 
     def mutate(overlay):
-        path = os.path.join(pd, "notify.yml")
-        doc, _ = _rt_load(path, overlay)
-        _sync(doc, new)
-        overlay[path] = _rt_dump(doc)
+        _set_notify(pd, overlay, new)
 
     _transaction(pd, mutate)
 
 
+@_config_errors
+def update_notify(project_dir, fn):
+    """Read-modify-write of notify.yml inside the project lock (no lost updates).
+
+    fn(section) receives a plain dict {channels, receivers, groups, contacts} freshly read from disk and returns
+    (new_section_or_None, result): None means `section` was mutated in place. The change is validated like
+    write_notify (refused when it adds a load/lint problem) and written with a backup; returns `result`.
+    Exceptions raised by fn propagate and nothing is written."""
+    pd = os.path.abspath(project_dir)
+    box = {}
+
+    def mutate(overlay):
+        doc, _ = _rt_map(os.path.join(pd, "notify.yml"), overlay)
+        cur = _plain(doc)
+        absent = [k for k in _NOTIFY_KEYS if k not in cur]      # sections the file does not have at all
+        for k in _NOTIFY_KEYS:
+            if cur.get(k) is None:
+                cur[k] = {}
+        try:
+            ret = fn(cur)
+        except Exception as e:
+            raise _user_exc(e)
+        if not (isinstance(ret, tuple) and len(ret) == 2):
+            raise _user_exc(ValueError("update_notify: fn must return (new_section_or_None, result)"))
+        section = cur if ret[0] is None else ret[0]
+        if not isinstance(section, dict):
+            raise ConfigError(["notify must be a mapping"])
+        box["result"] = ret[1]
+        section = dict(section)
+        for k in absent:                       # do not invent `contacts: {}` when only another section changed
+            if section.get(k) in ({}, None):
+                section.pop(k, None)
+        _set_notify(pd, overlay, _clean(section, True))
+
+    _transaction(pd, mutate)
+    return box.get("result")
+
+
+@_config_errors
 def write_settings(project_dir, patch) -> None:
     """Deep-merge `patch` into main.yml `default:` (a None value removes a key)."""
     from ruamel.yaml.comments import CommentedMap
@@ -1955,7 +2986,7 @@ def write_settings(project_dir, patch) -> None:
 
     def mutate(overlay):
         path = os.path.join(pd, "main.yml")
-        doc, _ = _rt_load(path, overlay)
+        doc, _ = _rt_map(path, overlay)
         if not isinstance(doc.get("default"), CommentedMap):
             doc["default"] = CommentedMap()
         _patch(doc["default"], patch)
@@ -1965,11 +2996,44 @@ def write_settings(project_dir, patch) -> None:
 
 
 def _clean_keep_none(o):
-    if isinstance(o, dict):
-        return {k: _clean_keep_none(v) for k, v in o.items()}
-    return _clean(o)
+    return _clean(o, True)
 
 
+def _ds_section(raw):
+    """Plain datasources section -> the compact form {'prometheus': {grp: [addr | {endpoint,...}]}, 'canary': ...}."""
+    groups, canary = _parse_datasources(raw, [])
+    prom = {g: [(sp.addr if (not sp.priority and not sp.note and sp.maintenance_until is None) else sp.to_dict())
+                for sp in specs] for g, specs in groups.items()}
+    known = ("endpoint", "addr", "url", "priority", "note", "maintenance", "maintenance_until")
+    raw_prom = raw.get("prometheus") if isinstance(raw, dict) else None
+    for g, entries in prom.items():            # keep unknown keys of endpoint mappings (e.g. `weight: 5`)
+        src = raw_prom.get(g) if isinstance(raw_prom, dict) else None
+        if not isinstance(src, list) or len(src) != len(entries):
+            continue
+        for i, ep in enumerate(src):
+            extra = {k: v for k, v in ep.items() if k not in known} if isinstance(ep, dict) else {}
+            if extra:
+                cur = entries[i]
+                entries[i] = dict(cur if isinstance(cur, dict) else {"endpoint": cur}, **extra)
+    d: Dict[str, Any] = {"prometheus": prom}
+    raw_can = raw.get("canary") if isinstance(raw, dict) else None
+    can = {g: list(q) for g, q in canary.items() if q or (isinstance(raw_can, dict) and g in raw_can)}
+    if can:
+        d["canary"] = can
+    return d
+
+
+def _set_datasources(pd, overlay, new):
+    path = os.path.join(pd, "main.yml")
+    doc, _ = _rt_map(path, overlay)
+    if isinstance(doc.get("datasources"), dict):
+        _sync(doc["datasources"], new)
+    else:
+        doc["datasources"] = _to_rt(new)
+    overlay[path] = _rt_dump(doc)
+
+
+@_config_errors
 def write_datasources(project_dir, ds_dict) -> None:
     """Replace main.yml `datasources:` ({'prometheus': {grp: [endpoints]}, 'canary': {grp: [queries]}})."""
     pd = os.path.abspath(project_dir)
@@ -1982,12 +3046,46 @@ def write_datasources(project_dir, ds_dict) -> None:
         raise ConfigError(errs)
 
     def mutate(overlay):
-        path = os.path.join(pd, "main.yml")
-        doc, _ = _rt_load(path, overlay)
-        if isinstance(doc.get("datasources"), dict):
-            _sync(doc["datasources"], new)
-        else:
-            doc["datasources"] = _to_rt(new)
-        overlay[path] = _rt_dump(doc)
+        _set_datasources(pd, overlay, new)
 
     _transaction(pd, mutate)
+
+
+@_config_errors
+def update_datasources(project_dir, fn):
+    """Read-modify-write of main.yml `datasources:` inside the project lock (no lost updates).
+
+    fn(section) receives the section freshly read from disk as a plain dict
+    {'prometheus': {grp: [addr or {endpoint, priority, note, maintenance|maintenance_until}]}, 'canary'?: {...}}
+    and returns (new_section_or_None, result); None means `section` was mutated in place. Validated like
+    write_datasources, written with a backup; returns `result`. Exceptions raised by fn propagate, nothing is written."""
+    pd = os.path.abspath(project_dir)
+    box = {}
+
+    def mutate(overlay):
+        doc, _ = _rt_map(os.path.join(pd, "main.yml"), overlay)
+        raw = _plain(doc.get("datasources"))
+        if raw is None:
+            dflt = doc.get("default")
+            legacy = dflt.get("datasources") if isinstance(dflt, dict) else None
+            raw = _plain(legacy) if isinstance(legacy, dict) else None
+        cur = _ds_section(raw)
+        try:
+            ret = fn(cur)
+        except Exception as e:
+            raise _user_exc(e)
+        if not (isinstance(ret, tuple) and len(ret) == 2):
+            raise _user_exc(ValueError("update_datasources: fn must return (new_section_or_None, result)"))
+        section = cur if ret[0] is None else ret[0]
+        if not isinstance(section, dict):
+            raise ConfigError(["datasources must be a mapping"])
+        new = _clean(section)
+        errs: List[str] = []
+        _parse_datasources(new, errs)
+        if errs:
+            raise ConfigError(errs)
+        box["result"] = ret[1]
+        _set_datasources(pd, overlay, new)
+
+    _transaction(pd, mutate)
+    return box.get("result")

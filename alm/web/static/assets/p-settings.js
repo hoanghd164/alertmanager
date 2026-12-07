@@ -125,7 +125,7 @@
     if (!isAdmin()) return;
     $('np').onclick = function () {
       formModal({ title: T('New project'), values: { name: '', from: '' }, banner: T('A project is a folder under config/ with its own rules and settings. Created disabled.'),
-        fields: [{ k: 'name', label: T('Name'), req: true, mono: true, validate: function (v) { return !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(v || '') ? T('lowercase letters, digits, - _') : pj.projects.some(function (p) { return p.name === v; }) ? T('already exists') : ''; } },
+        fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true, mono: true, validate: function (v) { return !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(v || '') ? T('lowercase letters, digits, - _') : pj.projects.some(function (p) { return p.name === v; }) ? T('already exists') : ''; } },
           { k: 'from', label: T('Copy from'), type: 'select', options: [['', T('Blank template')]].concat(pj.projects.map(function (p) { return [p.name, p.name]; })) }],
         onSave: function (v) { return act(API.post('/api/projects', { name: v.name, copy_from: v.from || null }), T('Project created (disabled)'), function () { closeAll(); paint(); }); } });
     };

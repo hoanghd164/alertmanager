@@ -10,6 +10,8 @@
 
 Khoá lạ trong `default:` bị lint cảnh báo "unknown setting ... it is ignored". Sai kiểu/giá trị
 (`interval: 30s`, `notify_band_change: sometimes`...) là **lỗi** và engine không nạp.
+Section dạng mapping để trống/null (`database:`, `msg:`...) là lỗi "default.<section> must be a mapping"; khoá scalar
+để null thì giữ giá trị mặc định. `nan`/`inf` không được chấp nhận ở bất kỳ số nào.
 
 ## 1. Kiểu giá trị
 
@@ -126,7 +128,9 @@ Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `group
 | `on_absent` | `{mode: nodata, expire: 24h}` | rule khai `on_absent: resolve` hay `{expire: 2h}`; `expire` bỏ trống thì lấy từ đây |
 
 `notify` trong `rule_defaults` có thể là một tên hoặc `{default: ..., critical: ...}`. Rule tự khai
-`notify` dạng mapping mà thiếu `default` thì `default` được lấy từ `rule_defaults.notify`.
+`notify` dạng mapping thì toàn bộ mapping của `rule_defaults.notify` được gộp vào, khoá của rule thắng
+(thiếu `default` thì lấy `default` từ defaults). Rule khai `notify` là một tên (chuỗi) thì đó là đích duy nhất của rule,
+**không** gộp map của defaults (critical cũng đi vào tên đó). `every: 0`/`"0"`/`off` là lỗi như nhau (không có "tắt").
 
 ## 3. Ví dụ `main.yml` đầy đủ
 
@@ -214,5 +218,32 @@ lặng** (không resolved).
 | `datasource_notify 'x' is not a receiver or group` | như trên, cho `datasource_notify` / `healthcheck.notify` |
 | `a `levels` rule needs `unit`` | thiếu `unit` (dùng `unit: ''` nếu không có đơn vị) |
 | `unknown setting default.xxx (typo? it is ignored)` | cảnh báo, không chặn |
+
+### Ghi file qua CLI/web (writer)
+
+Writer (`rule set/edit/rm`, `config set`, web editor) dùng ruamel round-trip và **giữ nguyên**: comment, thứ tự key,
+kiểu EOL (CRLF hay LF), BOM, độ thụt của mapping/sequence (lấy mẫu từ chính file: 2 hay 4 space, `- id:` ở offset 0
+hay 2), dòng `---` đầu file, `...` cuối file, có/không có newline cuối. Một thay đổi 1 key chỉ làm khác đúng dòng đó.
+`delete_rule` xoá luôn comment tiêu đề của rule bị xoá, comment tiêu đề của rule kế tiếp ở lại với rule kế tiếp;
+danh sách endpoint/override được ghép theo định danh (`endpoint`/`id`/`match`/giá trị) nên comment đi theo đúng item.
+Merge key (`<<: *base` kèm key tường minh ghi đè) hợp lệ, không bị báo duplicate key; duplicate chỉ tính giữa các key
+tường minh của cùng một mapping.
+
+Giữ thêm (vòng 4): comment/directive `%YAML`/`--- # c` phía trên `---`, `... # c` cuối file, file list trần có dấu `-` ở cột 0,
+EOL theo đa số dòng khi file lẫn LF/CRLF (chuẩn hoá về EOL đa số). File symlink được ghi QUA link (link giữ nguyên, file đích
+được cập nhật, backup/rollback theo đường dẫn thật). Xoá rule luôn kiểm tra lại: nếu rule vẫn còn sau khi xoá thì báo lỗi và
+không ghi gì; xoá bằng text mà kết quả không parse được hoặc không bỏ đúng rule đó thì tự chuyển sang xoá theo cấu trúc.
+Làm rỗng một list (`depends_on: []`, group endpoint) bỏ luôn comment gắn với list cũ để không sinh YAML hỏng.
+`update_datasources` giữ key lạ của endpoint (ví dụ `weight: 5`) và `canary: {G1: []}` tường minh.
+
+Giới hạn còn lại: ghi rule dạng `<<: *base` chỉ sửa/ghi đè key của chính rule; key kế thừa từ base không thể bị "bỏ" bằng cách
+vắng mặt trong dict mới (giá trị kế thừa vẫn hiệu lực, giá trị trùng với base thì không được ghi lại), muốn khác thì ghi
+giá trị tường minh. File thụt lề lẫn lộn (nhiều kiểu trong một file) bị thụt lại theo kiểu phổ biến nhất cho phần bị ghi lại;
+dòng EOL thiểu số bị đổi theo EOL đa số. Anchor không còn được tham chiếu bị mất, khoảng trắng cuối dòng bị xoá ở phần file bị ghi lại,
+file có nhiều document YAML không được hỗ trợ. File backup trong `.backup/` (thư mục 0700) là bản sao nguyên byte;
+backup của `notify.yml` hoặc file không có quyền group/other luôn là 0600.
+
+`datasource_policy.groups.<group>.*` (override theo group) được kiểm tra bằng đúng validator của khoá toàn cục
+(kiểu, khoảng, hữu hạn): giá trị sai bị từ chối khi load/ghi.
 
 Khi hot reload gặp lỗi, engine giữ config cũ và ghi event `config_error` (xem [14](14-van-hanh.md)).

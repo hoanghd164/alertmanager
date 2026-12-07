@@ -57,7 +57,7 @@ class Channel(object):
     def validate(self, cfg: Dict[str, Any]) -> List[str]:
         return []
 
-    def send(self, receiver_cfg: Dict[str, Any], text: str, timeout=(5, 10)) -> SendResult:
+    def send(self, receiver_cfg: Dict[str, Any], text: str, timeout=(5, 10), max_wait: Optional[float] = None) -> SendResult:
         raise NotImplementedError
 
     def rate_key(self, receiver_cfg: Dict[str, Any]) -> str:

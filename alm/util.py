@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import logging
 import re
+import stat
 import tempfile
 import time
 
@@ -73,12 +75,25 @@ def skey(rule_id, grp, labels):
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def atomic_write(path, data, backup_dir=None, keep=20):
-    """Write text/bytes to path atomically (tmp + fsync + replace). Optionally keep timestamped backups of the old file."""
+SECRET_FILES = ("notify.yml", ".web_secret")
+
+
+def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
+    """Write text/bytes to path atomically (tmp + fsync + replace). Optionally keep timestamped backups of the old file.
+
+    An existing file keeps its mode (and owner/group when running as root); a new file gets `mode`, else 0600 for
+    SECRET_FILES (notify.yml ...) and 0644 for the rest."""
+    path = os.path.realpath(path)          # a symlink is updated in place; the tmp file lives next to the target
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     if backup_dir and os.path.exists(path):
-        os.makedirs(backup_dir, exist_ok=True)
+        if not os.path.isdir(backup_dir):
+            os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        try:                                   # also an EXISTING backup dir (it holds copies of secret files): best effort
+            if stat.S_IMODE(os.stat(backup_dir).st_mode) != 0o700:
+                os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = os.path.basename(path)
         bpath = os.path.join(backup_dir, "%s.%s" % (base, stamp))
@@ -86,8 +101,19 @@ def atomic_write(path, data, backup_dir=None, keep=20):
         while os.path.exists(bpath):
             bpath = os.path.join(backup_dir, "%s.%s.%d" % (base, stamp, n))
             n += 1
-        with open(path, "rb") as src, open(bpath, "wb") as dst:
-            dst.write(src.read())
+        try:
+            smode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            smode = 0o600
+        bmode = 0o600 if (os.path.basename(path) in SECRET_FILES or not smode & 0o077) else smode
+        with open(path, "rb") as src:
+            bfd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(bfd, "wb") as dst:
+                dst.write(src.read())
+                try:
+                    os.fchmod(dst.fileno(), bmode)
+                except OSError:
+                    pass
         olds = sorted(f for f in os.listdir(backup_dir) if f.startswith(base + "."))
         for f in olds[:-keep]:
             try:
@@ -99,6 +125,33 @@ def atomic_write(path, data, backup_dir=None, keep=20):
         with os.fdopen(fd, "wb") as f:
             f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
             f.flush()
+            try:
+                st = os.stat(path)
+            except OSError:
+                st = None
+            secret = os.path.basename(path) in SECRET_FILES
+            if st is not None:
+                m = stat.S_IMODE(st.st_mode) if mode is None else mode      # an explicit mode wins over the old one
+                if secret:
+                    m &= 0o600                                              # tighten files an older version created 0644
+                os.fchmod(f.fileno(), m)
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    try:
+                        os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+            else:
+                if mode is None:
+                    mode = 0o600 if secret else 0o644
+                if secret:
+                    mode &= 0o600
+                os.fchmod(f.fileno(), mode)
+                if hasattr(os, "geteuid") and os.geteuid() == 0:            # root creates it: hand it to the directory owner
+                    try:
+                        dst = os.stat(d)
+                        os.fchown(f.fileno(), dst.st_uid, dst.st_gid)
+                    except OSError:
+                        pass
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except Exception:
@@ -115,8 +168,67 @@ def mask_secret(s):
 
 
 _TOKEN_RE = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{10,}")
+_URL_CRED_RE = re.compile(r"(://[^/\s:@]+:)[^@\s/]+@")   # scheme://user:pass@host
+_SECRETS = set()                 # exact secrets seen at runtime (tokens that do not match the regex)
+
+
+def register_secret(value):
+    if value and len(str(value)) >= 8:
+        _SECRETS.add(str(value))
 
 
 def scrub(text):
-    """Remove Telegram bot tokens from any string destined for logs."""
-    return _TOKEN_RE.sub("bot<token>", str(text))
+    """Remove Telegram bot tokens (and registered secrets) from any string destined for logs."""
+    t = str(text)
+    for sct in list(_SECRETS):
+        t = t.replace(sct, "<token>")
+    t = _URL_CRED_RE.sub(r"\1***@", t)
+    return _TOKEN_RE.sub("bot<token>", t)
+
+
+class ScrubFilter(logging.Filter):
+    """Scrub the message and the formatted traceback of every record that passes through a handler."""
+
+    _fmt = logging.Formatter()
+
+    def filter(self, record):
+        try:
+            record.msg = scrub(record.getMessage())
+            record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = self._fmt.formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = scrub(record.exc_text)
+            if record.stack_info:
+                record.stack_info = scrub(record.stack_info)
+        except Exception:
+            pass
+        return True
+
+
+_SCRUB = ScrubFilter()
+
+
+def attach_scrub(handler):
+    if _SCRUB not in handler.filters:
+        handler.addFilter(_SCRUB)
+    return handler
+
+
+def _install_log_scrub():
+    """Every logging handler (existing root handlers and any created later) scrubs tokens, incl. urllib3/requests and tracebacks."""
+    for h in list(logging.getLogger().handlers) + [logging.lastResort]:
+        if h is not None:
+            attach_scrub(h)
+    if getattr(logging.Handler, "_alm_scrub", False):
+        return
+    orig = logging.Handler.__init__
+
+    def init(self, *a, **kw):
+        orig(self, *a, **kw)
+        attach_scrub(self)
+    logging.Handler.__init__ = init
+    logging.Handler._alm_scrub = True
+
+
+_install_log_scrub()

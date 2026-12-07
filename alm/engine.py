@@ -49,6 +49,10 @@ class Engine(object):
         self.baselines = set()
         self.next_due: Dict[str, float] = {}
         self.paused = False
+        try:
+            self.paused = self.db.get_meta("paused") == "1"           # R19: a pause survives an engine restart
+        except Exception:
+            LOG.warning("paused flag unreadable; starting unpaused")
         self.stopping = False
         self.loop_n = 0
         self._last_t0 = 0.0
@@ -58,6 +62,8 @@ class Engine(object):
         self._probe_thread = None
         self.async_probe = type(self.clock) is Clock
         self.rule_errors: Dict[str, int] = {}
+        self.rule_fail_n: Dict[Any, int] = {}        # (rule, group) -> consecutive loops whose query failed (ok is False)
+        self._series_errors: Dict[tuple, int] = {}
         self.rule_capped: Dict[Tuple[str, str], float] = {}
         self.rule_times: Dict[str, float] = {}
         self._targets_at = 0.0
@@ -69,9 +75,23 @@ class Engine(object):
         self._pending_events: List[tuple] = []
         self.last_stats: Dict[str, Any] = {}
         self._apply_project(self.project, first=True)
+        self._prune_after_apply()
 
     # ------------------------------------------------------------------ setup / reload
+    _APPLIED = ("sm_settings", "interval", "silence_existing", "rules", "rules_by_id", "order", "_rx", "drop", "project")
+
     def _apply_project(self, project, first=False):
+        """Apply a loaded project. Transactional for the engine's own attributes: on any failure they are restored
+        (self.project/self.rules only change when everything succeeded) and the exception propagates."""
+        saved = {k: getattr(self, k) for k in self._APPLIED if hasattr(self, k)}
+        try:
+            self._apply_project_inner(project, first)
+        except Exception:
+            for k, v in saved.items():
+                setattr(self, k, v)
+            raise
+
+    def _apply_project_inner(self, project, first):
         s = project.settings
         d = s
         fl = d.get("flapping") or {}
@@ -84,29 +104,49 @@ class Engine(object):
         self.order = self._topo(self.rules)
         self._rx = {r.id: re.compile(r.groups or ".*") for r in self.rules}
         self.drop = {r.id: set(r.drop_labels or []) | {"__name__"} for r in self.rules}
-        if self.ds_factory:
-            if self.ds is None:
-                self.ds = self.ds_factory(project, self.db, self.clock)
-            else:
-                self.ds.update_groups(project.datasources, project.canary)
-        elif self.ds is not None and hasattr(self.ds, "update_groups"):
-            self.ds.update_groups(project.datasources, project.canary)
+        # Everything that can raise happens before shared collaborators are mutated for good: the notifier config is applied
+        # first; if the datasource update then fails, the notifier is rolled back so both never sit on different configs.
+        prev = getattr(self, "project", None)
+        notifier_updated = False
         if self.notifier_factory:
             if self.notifier is None:
                 self.notifier = self.notifier_factory(project, self.db, self.clock)
             elif hasattr(self.notifier, "update_config"):
                 self.notifier.update_config(project.notify, project.settings)
+                notifier_updated = prev is not None
+        try:
+            if self.ds_factory:
+                if self.ds is None:
+                    self.ds = self.ds_factory(project, self.db, self.clock)
+                else:
+                    self.ds.update_groups(project.datasources, project.canary, settings=project.settings)
+            elif self.ds is not None and hasattr(self.ds, "update_groups"):
+                self.ds.update_groups(project.datasources, project.canary, settings=project.settings)
+        except Exception:
+            if notifier_updated:
+                try:
+                    self.notifier.update_config(prev.notify, prev.settings)
+                except Exception:
+                    LOG.exception("rolling back the notifier config failed")
+            raise
         if first:
             self.baselines = self.db.baselines()
             for (rid, grp, sk), e in self.db.load_series().items():
                 self.entries[(rid, grp)][sk] = e
-        self.db.prune_baseline([r.id for r in project.rules])
-        self._prune_stale()
+        self.project = project
         for r in self.rules:
             self.next_due.setdefault(r.id, 0.0)
         for rid in list(self.next_due):
             if rid not in self.rules_by_id:
                 del self.next_due[rid]
+
+    def _prune_after_apply(self):
+        """DB-side pruning after a successful apply; a failure here must not undo the applied config."""
+        try:
+            self.db.prune_baseline([r.id for r in self.project.rules])
+            self._prune_stale()
+        except Exception:
+            LOG.exception("pruning after config apply failed (will be retried on the next reload)")
 
     def _topo(self, rules):
         by = {r.id: r for r in rules}
@@ -144,23 +184,33 @@ class Engine(object):
         sig = cfgmod.signature(self.dir)
         if sig == self.sig and not force:
             return False
-        self.sig = sig
         try:
             project = cfgmod.load_project(self.dir)
             errors, warnings = cfgmod.lint(project)
             if errors:
                 raise cfgmod.ConfigError(errors)
         except Exception as e:
+            self.sig = sig                              # the files themselves are bad: nothing to retry until they change
             msg = "; ".join(getattr(e, "problems", None) or [str(e)])[:500]
             if msg != self.cfg_error:
                 LOG.error("config reload failed, keeping the previous config: %s", msg)
                 self._record("config_error", "", "", "", "", "Config reload failed", msg)
             self.cfg_error = msg
             return False
+        try:
+            self._apply_project(project)
+        except Exception as e:
+            # R14: sig is NOT advanced, so the next tick retries; the old project/rules stay in force
+            msg = ("apply failed: %s" % e)[:500]
+            if msg != self.cfg_error:
+                LOG.exception("config apply failed, keeping the previous config (will retry)")
+                self._record("config_error", "", "", "", "", "Config reload failed", msg)
+            self.cfg_error = msg
+            return False
+        self.sig = sig
         self.cfg_error = None
-        self.project = project
         self._skey_cache.clear()
-        self._apply_project(project)
+        self._prune_after_apply()
         self._record("config", "", "", "", "", "Config reloaded", "%d rules" % len(project.rules))
         LOG.info("config reloaded: %d rules", len(project.rules))
         return True
@@ -179,9 +229,11 @@ class Engine(object):
                     res = {"reloaded": self.reload_if_changed(force=True), "error": self.cfg_error}
                 elif kind == "pause":
                     self.paused = True
+                    self.db.set_meta("paused", "1")
                     res = {"paused": True}
                 elif kind == "resume":
                     self.paused = False
+                    self.db.set_meta("paused", "0")
                     res = {"paused": False}
                 elif kind == "state_prune":
                     res = self._state_prune(float(args.get("older_s", 86400)), bool(args.get("dry")), args.get("state", "nodata"))
@@ -399,14 +451,19 @@ class Engine(object):
                     continue
                 if res.ok is None:
                     stats["failed_q"] += 1
-                    self.rule_errors[r.id] = self.rule_errors.get(r.id, 0) + 1
-                    if self.rule_errors[r.id] in (1, 10, 100):
-                        self._record("rule_error", r.id, g, "", "warning", r.title, "query rejected: %s" % (res.err or "")[:300])
+                    n = self.rule_fail_n[(r.id, g)] = self.rule_fail_n.get((r.id, g), 0) + 1
+                    if n in (1, 10, 100) or (n > 100 and n % 100 == 0):
+                        self._record("rule_error", r.id, g, "", "warning", r.title, "query rejected (%d in a row): %s" % (n, (res.err or "")[:300]))
                     continue
                 if res.ok is False:
                     stats["failed_q"] += 1
+                    n = self.rule_fail_n[(r.id, g)] = self.rule_fail_n.get((r.id, g), 0) + 1
+                    if n in (1, 10, 100) or (n > 100 and n % 100 == 0):
+                        LOG.warning("rule %s on %s: query failed %d time(s) in a row: %s", r.id, g, n, (res.err or "")[:200])
+                        self._record("rule_error", r.id, g, "", "warning", r.title,
+                                     "query failed (%d in a row): %s" % (n, (res.err or "")[:300]))
                     continue
-                self.rule_errors.pop(r.id, None)
+                self.rule_fail_n.pop((r.id, g), None)
                 if getattr(res, "truncated", False):
                     self.rule_capped[(r.id, g)] = now
                 else:
@@ -419,6 +476,7 @@ class Engine(object):
                     LOG.exception("evaluation of rule %s on %s failed", r.id, g)
                     self._record("rule_error", r.id, g, "", "warning", r.title, "internal error (see log)")
                 self.rule_times[r.id] = self.rule_times.get(r.id, 0.0) * 0.7 + (time.perf_counter() - _t) * 0.3
+        self._sync_rule_errors()
         self._ds_events()
         self._refresh_targets(now)
         try:                                            # messages are queued (and written to the outbox) BEFORE the state is saved:
@@ -430,7 +488,10 @@ class Engine(object):
         if ds is not None and hasattr(ds, "end_loop"):
             ds.end_loop()
         self._purge_old(now)
-        self._maybe_healthcheck(now)
+        try:
+            self._maybe_healthcheck(now)
+        except Exception:
+            LOG.exception("healthcheck failed (will retry on the next tick)")
         dur = self.clock.now() - t0
         firing = sum(1 for m in self.entries.values() for e in m.values() if e.state == "firing")
         sent = (self.notifier.stats().get("sent", 0) - sent_before) if self.notifier and hasattr(self.notifier, "stats") else 0
@@ -536,16 +597,39 @@ class Engine(object):
                         continue
             worst[sk] = (lab, value)
         n = 0
+        bad = 0
+        last_exc = ""
         ctx = Ctx(now, loop_s, self.sm_settings, baseline, None, _n_loops(rule, loop_s))
         for sk, (lab, value) in worst.items():
             seen.add(sk)
-            ctx.hold = self._parents_hold(rule, grp, lab) if rule.depends_on else None
-            self._step_one(rule, grp, sk, lab, value, ctx, store)
+            try:
+                ctx.hold = self._parents_hold(rule, grp, lab) if rule.depends_on else None
+                self._step_one(rule, grp, sk, lab, value, ctx, store)
+            except Exception as exc:
+                bad += 1
+                last_exc = type(exc).__name__
+                LOG.exception("series %s of rule %s on %s failed (labels=%s)", sk, rule.id, grp, lab)
             n += 1
         for sk in ([k for k in store if k not in seen] if complete else []):    # absence only counts when the answer is complete
-            e = store[sk]
-            ctx.hold = self._parents_hold(rule, grp, e.labels) if rule.depends_on else None
-            self._step_one(rule, grp, sk, e.labels, None, ctx, store)
+            e = store.get(sk)
+            if e is None:
+                continue
+            try:
+                ctx.hold = self._parents_hold(rule, grp, e.labels) if rule.depends_on else None
+                self._step_one(rule, grp, sk, e.labels, None, ctx, store)
+            except Exception as exc:
+                bad += 1
+                last_exc = type(exc).__name__
+                LOG.exception("absent series %s of rule %s on %s failed", sk, rule.id, grp)
+        if bad:                                         # throttled like query errors: occurrence 1, 10, 100, then every 100
+            ek = (rule.id, grp, last_exc or "Exception")
+            c = self._series_errors[ek] = self._series_errors.get(ek, 0) + 1
+            if c in (1, 10, 100) or (c > 100 and c % 100 == 0):
+                self._record("rule_error", rule.id, grp, "", "warning", rule.title,
+                             "internal error in %d series: %s (occurrence %d, see log)" % (bad, ek[2], c))
+        elif self._series_errors:
+            for ek in [k for k in self._series_errors if k[0] == rule.id and k[1] == grp]:
+                del self._series_errors[ek]
         if baseline:
             self.baselines.add(key)
             try:
@@ -559,6 +643,8 @@ class Engine(object):
         before = entry.sig() if entry is not None else None
         new, events = step(rule, entry, value, ctx, lab, grp, sk)
         k3 = (rule.id, grp, sk)
+        if new is not None and new.extra.get("swallowed"):
+            events = self._unswallow(rule, grp, new, events, ctx, value)
         if new is None or new.state == "gone":
             if entry is not None:
                 del store[sk]
@@ -575,6 +661,27 @@ class Engine(object):
             self._dispatch(rule, grp, new, events, ctx.now)
         elif events:
             self._dispatch(rule, grp, Entry(rule.id, grp, sk, lab), events, ctx.now)
+
+    def _unswallow(self, rule, grp, entry, events, ctx, value=None):
+        """R8: an alert that silence/pause swallowed (entry.extra['swallowed']) is announced once the mute is over.
+        Baseline-quiet entries (entry.quiet) are never marked, so they keep announcing only on escalation."""
+        if entry.announced or entry.state in ("closed", "gone"):
+            entry.extra.pop("swallowed", None)
+            return events
+        if entry.quiet or entry.state != "firing" or events or ctx.hold == "inhibited":
+            return events
+        if entry.rec_n or entry.abs_n or value is None:
+            return events           # recovering/absent/not bad now: keep the marker; if it resolves while swallowed it just disappears
+        now = ctx.now
+        if self.paused or entry.flap_until > now or self._silence_for(rule.id, entry.labels, grp, now):
+            return events
+        entry.extra.pop("swallowed", None)
+        entry.announced = True
+        entry.notified_at = now
+        v = {"title": rule.title, "unit": getattr(rule, "unit", "") or "", "state": entry.extra.get("name", ""), "rule": rule.id, "group": grp,
+             "when": getattr(rule, "when", ">=") or ">="}
+        return list(events) + [Event(kind="alert", rule_id=rule.id, grp=grp, skey=entry.skey, severity=entry.sev, value=entry.value,
+                                     band=entry.band, labels=dict(entry.labels), vars=v, ts=now)]
 
     def _dispatch(self, rule, grp, entry, events, now):
         out = []
@@ -601,6 +708,7 @@ class Engine(object):
                             pass
                     if ev.kind in REARM:
                         entry.announced = False
+                        entry.extra["swallowed"] = 1
                     self._record("silenced", rule.id, grp, ev.skey, ev.severity, rule.title, "%s muted by %s" % (ev.kind, sid or "pause"), ev.labels, ev.value)
             self._record(ev.kind, rule.id, grp, ev.skey, ev.severity, rule.title, self._summary(rule, ev), ev.labels, ev.value, ev.receivers)
             out.append(ev)
@@ -620,6 +728,19 @@ class Engine(object):
         return "%s %s" % (ev.kind, base)
 
     # ------------------------------------------------------------------ datasource events, persistence, upkeep
+    def _sync_rule_errors(self):
+        """Published per-rule error counter = MAX over the rule's groups of the consecutive failed loops; counters of rules/groups
+        that no longer exist (reload) are dropped."""
+        ids = {r.id for r in self.rules}
+        groups = set(self.project.datasources.keys())
+        for k in [k for k in self.rule_fail_n if k[0] not in ids or k[1] not in groups]:
+            del self.rule_fail_n[k]
+        agg: Dict[str, int] = {}
+        for (rid, _g), n in self.rule_fail_n.items():
+            if n > agg.get(rid, 0):
+                agg[rid] = n
+        self.rule_errors = agg
+
     def _ds_events(self):
         if self.ds is None:
             return
@@ -683,14 +804,20 @@ class Engine(object):
                 hh, mm = [int(x) for x in str(at).split(":")]
             except (TypeError, ValueError):
                 continue
+            try:
+                self._healthcheck_one(hc, at, hh, mm, now, lt)
+            except Exception:
+                LOG.exception("healthcheck schedule %s failed", at)
+
+    def _healthcheck_one(self, hc, at, hh, mm, now, lt):
+        if True:
             sched_ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
             if not (0 <= now - sched_ts < 3600):          # due within the hour after its time (an engine tick may skip the exact minute)
-                continue
+                return
             occ = "%s:%s" % (time.strftime("%Y-%m-%d", lt), at)
             mk = "hc:%s" % at
             if self.db.get_meta(mk) == occ:
-                continue
-            self.db.set_meta(mk, occ)
+                return
             firing = sum(1 for m in self.entries.values() for e in m.values() if e.state == "firing")
             nodata = sum(1 for m in self.entries.values() for e in m.values() if e.state == "nodata")
             leaders = self.ds.leaders() if self.ds else {}
@@ -699,8 +826,12 @@ class Engine(object):
                     "Datasources: %d/%d groups with a leader%s\nStatus: RUNNING ✅" % (self.project.name, fmt_ts(now), len(self.rules), firing, nodata,
                                                                                    len(leaders) - len(down), len(leaders), (" · DOWN: " + ", ".join(down)) if down else ""))
             name = hc.get("notify") or self.project.settings.get("datasource_notify")
+            self.db.set_meta(mk, occ)                     # marker first: a lost heartbeat is preferred over a resend on every tick
             if name:
-                self.notifier.submit_text(text, self.notifier_receivers(name), "healthcheck")
+                try:
+                    self.notifier.submit_text(text, self.notifier_receivers(name), "healthcheck")
+                except Exception:
+                    LOG.warning("healthcheck %s not delivered (not retried)", at, exc_info=True)
 
     # ------------------------------------------------------------------ run loop
     def run_forever(self, sleep=None):
@@ -714,6 +845,7 @@ class Engine(object):
         err_streak = 0
         while not self.stopping:
             t0 = self.clock.now()
+            m0 = time.monotonic()
             try:
                 self.tick()
                 err_streak = 0
@@ -721,10 +853,18 @@ class Engine(object):
                 err_streak += 1
                 LOG.exception("loop failed (%dx in a row)", err_streak)
             wait = min(max(self.interval, 1) * (1 + min(err_streak, 9)), 300) if err_streak else self.interval
-            remaining = max(0.2, wait - (self.clock.now() - t0))
-            end = self.clock.now() + remaining
-            while not self.stopping and self.clock.now() < end:
-                self.clock.sleep(min(0.5, end - self.clock.now()))
+            # R20: durations come from the monotonic clock (a wall-clock step backwards must not stall the loop); a fake clock
+            # advances only through sleep(), so the requested sleeps are counted too and tests stay deterministic
+            used = max(0.0, self.clock.now() - t0, time.monotonic() - m0)
+            remaining = max(0.2, wait - used)
+            m1, slept = time.monotonic(), 0.0
+            while not self.stopping:
+                left = remaining - max(slept, time.monotonic() - m1)
+                if left <= 0:
+                    break
+                s = min(0.5, left)
+                self.clock.sleep(s)
+                slept += s
         self.shutdown()
 
     def shutdown(self):

@@ -68,7 +68,7 @@ class FakeDS(object):
         self.leader_of = {g: (a[0] if a else None) for g, a in self.addrs.items()}
         self.grace = set()
 
-    def update_groups(self, groups, canary):
+    def update_groups(self, groups, canary, settings=None):
         self.groups = list(groups)
 
     def probe_all(self, now, force=False):

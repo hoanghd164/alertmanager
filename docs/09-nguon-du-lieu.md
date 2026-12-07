@@ -119,6 +119,18 @@ Quan sát và điều khiển từ CLI/web (đầu ra mẫu: [17 §7](17-cli-alm
 
 Web: trang **Endpoints & targets** (tab Datasources, Targets, History, Stability) làm cùng việc và thêm sửa/xoá group/endpoint ([11](11-giao-dien-web.md)).
 
+Bổ sung hành vi (review 2026-12-07):
+
+- Group không có endpoint nào dùng được ngay lúc khởi động: gửi một tin `group_down`, khi có endpoint đạt điều kiện thì gửi `group_up` và vào grace.
+- Fetch thật lỗi liên tục (đủ `unhealthy_after` lần) làm leader bị coi là down dù probe `query=1` vẫn ổn; probe tốt không xoá bộ đếm này, một fetch thật thành công mới xoá.
+- Một endpoint chỉ bị tính lỗi fetch khi **mọi** query nó được hỏi trong vòng đó đều lỗi; một query nặng lỗi trong khi query khác vẫn thành công không làm đổi leader. Khi mọi replica cùng lỗi như nhau (không có ứng viên tốt hơn) leader được giữ nguyên; endpoint vừa bị hạ vì lỗi fetch không được bầu lại trong `min_active_seconds`.
+- Hot reload xoá đúng endpoint đang là leader khỏi cấu hình: coi là failover bình thường (có tin `switch` và grace), không phải khởi động.
+- Failover theo latency chọn ứng viên NHANH NHẤT trong cùng priority (không phải ứng viên đầu tiên theo thứ tự config).
+- Endpoint standby chập chờn: tin "standby down" tối đa 1 lần / 10 phút / endpoint.
+- Hot reload `datasource_policy` (proxy, timeout, policy theo group) áp dụng ngay, không cần restart engine.
+- `maintenance_until` trong main.yml thắng khi khởi động; bảo trì đặt bằng control/CLI mà main.yml không có giá trị tương ứng sẽ bị bỏ sau restart; mục đã hết hạn bị xoá. Xoá bảo trì bằng control không bị áp lại từ giá trị cũ trong config.
+- Grace `failover_grace_loops` đếm đúng số vòng, kể cả khi failover xảy ra giữa chừng một vòng.
+
 ## 6. Bảng policy
 
 Cấu hình ở `default.datasource_policy` ([04](04-cau-hinh.md)); **cần restart** (trừ `max_series`). Cột "đánh đổi" nói
@@ -162,3 +174,7 @@ truyền và `main.yml` không có khoá tương ứng (xem [14 §7](14-van-hanh
 - HTTP 4xx (trừ 408/429) hoặc `status: error` ⇒ query **bị từ chối** (`ok=None`): tính `rule_error`, không đổi state. Lỗi mạng,
   5xx, 408/429, body hỏng ⇒ `ok=False` (replica có vấn đề): không đổi state, tính lỗi vào leader.
 - Kết nối dùng `requests.Session` keep-alive cho mỗi endpoint; JSON parse bằng `orjson` nếu có.
+
+## Cập nhật vòng 3 (K1, K6, K8)
+
+`update_groups` dựng và kiểm tra policy/spec trước, lỗi thì giữ cấu hình cũ. Probe dùng pool riêng (nhỏ) tách khỏi pool fetch để replica chết (connect timeout 3 s) không làm chậm query; cả hai pool được dựng lại khi reload. `_submit_many` chỉ submit lại các call chưa được submit.

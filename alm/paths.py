@@ -8,7 +8,11 @@
 """
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
+import sqlite3
+import time
 from typing import Any, Dict, Optional
 
 
@@ -31,6 +35,64 @@ def config_dir(base_dir: Optional[str] = None, config: Optional[str] = None) -> 
 
 def projects_file(base_dir: Optional[str] = None, config: Optional[str] = None) -> str:
     return os.path.join(config_dir(base_dir, config), "projects.yml")
+
+
+def project_name(project_dir: str, config: Optional[str] = None) -> str:
+    """Project name used for the default DB/lock/log names.
+
+    STANDARD layout -> just the directory name: the parent directory (abspath; the project dir itself is never resolved, so a
+    symlinked project keeps its name) is named `config`, OR contains a projects.yml, OR is the active config dir (-c / ALM_CONFIG).
+    Any other directory (--project-dir) gets `<basename>-<6 hex of sha1(realpath)>` so two directories with the same basename never
+    share a database, UNLESS `db/<basename>.sqlite` already exists (an existing database keeps its legacy name, so an upgrade never
+    silently switches an install to an empty database)."""
+    ap = os.path.abspath(project_dir)
+    base_name = os.path.basename(ap.rstrip(os.sep))
+    parent = os.path.dirname(ap)
+    cfg = config_dir(None, config)
+    if (os.path.basename(parent) == "config" or os.path.isfile(os.path.join(parent, "projects.yml"))
+            or parent == cfg or os.path.realpath(parent) == os.path.realpath(cfg)):
+        return base_name
+    legacy = db_path(base_name)
+    if os.path.exists(legacy):
+        owner = _db_owner(legacy)
+        if owner is _READ_ERROR:                       # fail open: an existing db is never abandoned for a new empty one
+            _warn_once("db %s cannot be read to find its owner; project %s keeps the legacy database name" % (legacy, ap))
+            return base_name
+        if owner is None or owner == os.path.realpath(ap):
+            return base_name
+    return "%s-%s" % (base_name, hashlib.sha1(os.path.realpath(ap).encode("utf-8")).hexdigest()[:6])
+
+
+_READ_ERROR = object()                                 # _db_owner result: the database could not be read (not "no owner")
+_WARNED: set = set()
+
+
+def _warn_once(msg):
+    if msg not in _WARNED:
+        _WARNED.add(msg)
+        logging.getLogger("alm.paths").warning("%s", msg)
+
+
+def _db_owner(path: str, tries: int = 3):
+    """meta.project_dir of an existing database (read-only plain sqlite3). None = readable but no owner recorded (no meta
+    table / no row: a legacy database); _READ_ERROR = the database could not be read (locked, corrupt ...) after `tries` tries."""
+    for i in range(tries):
+        try:
+            c = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3f"), uri=True, timeout=1.0)
+            try:
+                r = c.execute("SELECT value FROM meta WHERE key='project_dir'").fetchone()
+            finally:
+                c.close()
+            return r[0] if r and r[0] else None
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):
+                return None
+            err = e
+        except Exception as e:
+            err = e
+        if i + 1 < tries:
+            time.sleep(0.1)
+    return _READ_ERROR
 
 
 def db_path(project: str, settings: Optional[Dict[str, Any]] = None, base_dir: Optional[str] = None) -> str:

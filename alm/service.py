@@ -50,9 +50,28 @@ def _err(code, message, details=None):
     return ServiceError(code, message, details)
 
 
+class YamlError(ValueError):
+    """User YAML could not be parsed (message is one short line)."""
+
+
+def load_yaml12(text):
+    """Parse user YAML with the YAML 1.2 rules the config writer (ruamel) uses.
+
+    PyYAML (1.1) would read `on`/`no`/`NO` as booleans and rewrite unrelated keys wrongly on save."""
+    from ruamel.yaml import YAML
+    from ruamel.yaml.error import YAMLError
+    try:
+        return YAML(typ="safe").load(text)
+    except YAMLError as e:
+        raise YamlError(str(e).strip().splitlines()[0] if str(e).strip() else "YAML error")
+    except (ValueError, OverflowError, TypeError, RecursionError) as e:
+        raise YamlError(str(e).splitlines()[0] if str(e) else "YAML error")
+
+
 def _cfg_error(e: "cfgmod.ConfigError") -> ServiceError:
     probs = list(e.problems)
-    return ServiceError("invalid", probs[0] if len(probs) == 1 else "%d problems: %s" % (len(probs), "; ".join(probs[:3])), probs)
+    code = "internal" if getattr(e, "internal", False) else "invalid"      # unexpected internal failure vs a user config problem
+    return ServiceError(code, probs[0] if len(probs) == 1 else "%d problems: %s" % (len(probs), "; ".join(probs[:3])), probs)
 
 
 # ======================================================================================
@@ -95,7 +114,7 @@ class Context(object):
     def name(self) -> str:
         if self._name is None:
             if self._project_dir:
-                self._name = os.path.basename(self._project_dir.rstrip(os.sep))
+                self._name = paths.project_name(self._project_dir, self._config_dir)   # must equal config Project.name (the engine's DB path)
             else:
                 n = self._project_arg or os.environ.get("ALM_PROJECT") or os.environ.get("TGALERT_PROJECT")
                 if not n:
@@ -136,7 +155,12 @@ class Context(object):
 
     def settings(self) -> Dict[str, Any]:
         p = self.project_or_none()
-        return p.settings if p is not None else cfgmod.default_settings()
+        if p is not None:
+            return p.settings
+        try:
+            return settings_raw(self)             # broken project: still honour a custom database.path from main.yml
+        except ServiceError:
+            return cfgmod.default_settings()
 
     @property
     def db_file(self) -> str:
@@ -161,6 +185,7 @@ class Context(object):
 
     def db_rw(self) -> Db:
         if self._rw is None:
+            self.dir                               # unknown project -> not_found BEFORE any database file is created
             try:
                 self._rw = Db(self.db_file)
             except (OSError, sqlite3.Error, RuntimeError) as e:
@@ -243,7 +268,7 @@ def _post_reload(ctx) -> Optional[int]:
 def mask_settings(o):
     """Deep copy with secret-looking values masked."""
     if isinstance(o, dict):
-        return {k: (mask_secret(v) if SECRET_KEY_RE.search(str(k)) and isinstance(v, str) and v else mask_settings(v)) for k, v in o.items()}
+        return {k: (mask_secret(v) if SECRET_KEY_RE.search(str(k)) and isinstance(v, (str, int, float)) and not isinstance(v, bool) and v != "" else mask_settings(v)) for k, v in o.items()}
     if isinstance(o, list):
         return [mask_settings(x) for x in o]
     return o
@@ -261,7 +286,9 @@ def split_alert_id(aid: str) -> Tuple[str, str, str]:
 
 
 def parse_when(v, now: float, what="time") -> float:
-    """Absolute time from: epoch number, ISO string, or a relative duration ('2h', '+30m')."""
+    """Absolute time from: epoch number, ISO string, or a relative duration ('2h', '+30m').
+
+    ISO strings with an explicit offset or a trailing 'Z' are absolute (UTC-aware); naive ISO strings are LOCAL time."""
     if v is None or v == "":
         raise _err("invalid", "%s is required" % what)
     if isinstance(v, bool):
@@ -278,12 +305,25 @@ def parse_when(v, now: float, what="time") -> float:
     except ValueError:
         pass
     try:
-        return _dt.datetime.fromisoformat(s.replace("Z", "")).timestamp()
+        iso = s[:-1] + "+00:00" if s[-1:] in ("Z", "z") else s
+        return _dt.datetime.fromisoformat(iso).timestamp()      # aware -> absolute; naive -> local time
     except ValueError:
         pass
     if re.match(r"^\d+(\.\d+)?$", s):
         return float(s)
     raise _err("invalid", "%s %r: use an ISO time (2026-12-06T06:00:00), a duration (2h) or an epoch" % (what, v))
+
+
+def _absolute_when(v, now: float, what: str) -> float:
+    """Epoch number or absolute ISO date/datetime only (relative durations and 'forever' are rejected)."""
+    if isinstance(v, bool):
+        raise _err("invalid", "%s %r is not a time" % (what, v))
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    if re.match(r"^[+]?\d+(\.\d+)?\s*[smhdw]$", s, re.I) or s.lower() in ("forever", "true", "indefinitely"):
+        raise _err("invalid", "%s must be an absolute date (ISO or epoch), not %r; use `older` for a relative age" % (what, v))
+    return parse_when(s, now, what)
 
 
 def _band_label(rule, band_key):
@@ -661,24 +701,35 @@ def rule_lint(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
     return {"errors": errs, "warnings": warns, "yaml": cfgmod.dump_rule_yaml(d)}
 
 
+def _raw_rule_exists(ctx, rid) -> bool:
+    """Does a rule with this id exist in the YAML files? (works when the project does not load)"""
+    try:
+        return cfgmod._find_rule(ctx.dir, rid, cfgmod._Docs(None)) is not None
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+
+
 def rule_save(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
-    project = ctx.project()
+    project = ctx.project_or_none()           # a broken project must stay repairable: the transaction only refuses NEW problems
     d, new_rule = _rule_from_dict(project, rule_dict)
-    exists_new = project.rule(new_rule.id)
-    if orig_id is None and exists_new is not None:
+    renaming = bool(orig_id and orig_id != new_rule.id)
+    if project is None and renaming:
+        ctx.project()                          # renaming needs the dependency check: report the load error
+    exists_new = (project.rule(new_rule.id) is not None) if project is not None else _raw_rule_exists(ctx, new_rule.id)
+    if orig_id is None and exists_new:
         raise _err("conflict", "rule id '%s' already exists" % new_rule.id)
     file = None
-    if orig_id and orig_id != new_rule.id:
+    if renaming:
         old = project.rule(orig_id)
         if old is None:
             raise _err("not_found", "rule '%s' not found" % orig_id)
-        if exists_new is not None:
+        if exists_new:
             raise _err("conflict", "rule id '%s' already exists" % new_rule.id)
         deps = [r.id for r in project.rules if orig_id in r.depends_on]
         if deps:
             raise _err("conflict", "cannot rename '%s': rules %s depend on it" % (orig_id, ", ".join(deps)), deps)
         file = old.file if old.file and old.file != "main.yml" else None
-    elif orig_id and exists_new is None:
+    elif orig_id and not exists_new:
         raise _err("not_found", "rule '%s' not found" % orig_id)
     try:
         written = cfgmod.write_rule(ctx.dir, d, file=file)
@@ -694,8 +745,17 @@ def rule_save(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
     _post_reload(ctx)
-    lint = rule_lint(ctx, d, orig_id=new_rule.id)
-    return {"id": new_rule.id, "file": written, "warnings": lint["warnings"]}
+    warns = list(rule_lint(ctx, d, orig_id=new_rule.id)["warnings"]) if ctx.project_or_none() is not None else []
+    if orig_id and orig_id != new_rule.id:
+        db = ctx.try_db_ro()
+        for sl in (db.silences() if db is not None else []):
+            try:
+                hit = re.fullmatch(sl["rule"] or ".*", orig_id) and not re.fullmatch(sl["rule"] or ".*", new_rule.id)
+            except re.error:
+                hit = False
+            if hit:
+                warns.append("silence %s matched the old id '%s' and no longer matches '%s'" % (sl["id"], orig_id, new_rule.id))
+    return {"id": new_rule.id, "file": written, "warnings": warns}
 
 
 def rule_delete(ctx, id) -> Dict[str, Any]:
@@ -715,36 +775,46 @@ def rule_delete(ctx, id) -> Dict[str, Any]:
     return {"closed_alerts": closed, "dependents": deps}
 
 
-def rule_import(ctx, text, overwrite=False) -> Dict[str, Any]:
-    """Import rules from YAML text ({rules: [...]} or a bare list). Each rule goes through rule_save (lint, backup, reload)."""
+def _check_yaml_aliases(text: str, max_aliases: int = 20) -> None:
+    """Reject YAML that expands anchors/aliases beyond a small bound (billion-laughs style)."""
     import yaml
+    n = 0
+    try:
+        for ev in yaml.parse(text):
+            if isinstance(ev, yaml.events.AliasEvent):
+                n += 1
+                if n > max_aliases:
+                    raise _err("invalid", "YAML uses too many aliases (max %d)" % max_aliases)
+    except yaml.YAMLError as e:
+        raise _err("invalid", "YAML error: %s" % str(e).splitlines()[0][:200])
+
+
+def rule_import(ctx, text, overwrite=False) -> Dict[str, Any]:
+    """Import rules from YAML text ({rules: [...]} or a bare list) with ONE lock, ONE backup, one write per file and ONE reload."""
     text = str(text or "")
     if not text.strip() or len(text) > 500000:
         raise _err("invalid", "text is empty or too large")
+    _check_yaml_aliases(text)
     try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        raise _err("invalid", "YAML error: %s" % str(e).splitlines()[0][:200])
+        doc = load_yaml12(text)
+    except YamlError as e:
+        raise _err("invalid", "YAML error: %s" % str(e)[:200])
     items = doc.get("rules") if isinstance(doc, dict) else doc
     if not isinstance(items, list) or not items or len(items) > 500 or not all(isinstance(x, dict) for x in items):
         raise _err("invalid", "expected a list of rules (or a `rules:` key)")
-    have = set(r["id"] for r in rules(ctx))
-    out: Dict[str, Any] = {"imported": [], "skipped": [], "errors": []}
-    for it in items:
-        rid = str(it.get("id") or "")
-        try:
-            if rid in have and not overwrite:
-                out["skipped"].append(rid)
-                continue
-            rule_save(ctx, it, orig_id=rid if rid in have else None)
-            out["imported"].append(rid)
-        except ServiceError as e:
-            out["errors"].append({"id": rid, "error": e.message})
-    return out
+    try:
+        out = cfgmod.write_rules(ctx.dir, items, overwrite=bool(overwrite))
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+    if out["imported"]:
+        _post_reload(ctx)
+    errors = [dict(e, code="conflict" if re.search(r"duplicate rule id|already exists", str(e.get("error"))) else "invalid")
+              for e in out["errors"]]
+    return {"imported": list(out["imported"]), "skipped": list(out["skipped"]), "errors": errors}
 
 
 def rule_set_enabled(ctx, id, enabled) -> Dict[str, Any]:
-    if ctx.project().rule(id) is None:
+    if not _raw_rule_exists(ctx, id):          # read from the YAML so a broken project can still be repaired
         raise _err("not_found", "rule '%s' not found" % id)
     try:
         f = cfgmod.set_rule_enabled(ctx.dir, id, bool(enabled))
@@ -848,6 +918,8 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
     from .notify import Notifier
     project = ctx.project()
     r = _rule_or_404(ctx, rule_id)
+    if not isinstance(target, str):
+        raise _err("invalid", "target must be a string")
     if not preview and not target:
         raise _err("invalid", "no target: pick a receiver or group")
     if not preview and not project.notify.has(target):
@@ -864,16 +936,27 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
         value = spec.lo
     else:
         value = float(band)
+        if r.when in (">", "<"):                           # strict operators: the threshold itself is NOT in the band
+            eps = max(abs(value) * 1e-6, 1e-6)
+            value = value + eps if r.when == ">" else value - eps
     if kind not in ("alert", "resolved"):
         raise _err("invalid", "kind must be alert or resolved")
+    sb = classify(r, {}, value)
+    if sb is None or sb.key != band:
+        raise _err("invalid", "cannot build a sample value for band '%s' of rule '%s' (got %s)" % (band, r.id, sb.key if sb else "no band"))
     n_bad = max(1, int(-(-((getattr(r, "for_s", 0) or 0)) // 30))) + 1
     seq = [value] * n_bad
     if kind == "resolved":
         if r.kind == "states":
             ok = next((x for x in r.states if not x.sev), None)
-            if ok is None:
-                raise _err("invalid", "rule '%s' has no OK state to resolve into" % r.id)
-            okv = ok.lo
+            if ok is not None:
+                okv = ok.lo
+            else:                                          # OK is implicit: any value outside every state range
+                top = max(x.hi for x in r.states)
+                bot = min(x.lo for x in r.states)
+                okv = next((c for c in (top + 1, bot - 1, top + 1000.5, bot - 1000.5) if not any(x.matches(c) for x in r.states)), None)
+                if okv is None:
+                    raise _err("invalid", "rule '%s': no sample value outside its states to resolve into" % r.id)
         else:
             thr = [t for t, _s in r.levels]
             h = float(getattr(r, "hysteresis", 0) or 0)
@@ -884,6 +967,8 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
     ev = next((e for row in sim for e in row.events if e.kind in kinds and not e.quiet), None)
     if ev is None:
         raise _err("invalid", "rule '%s' does not %s with value %s" % (r.id, "alert" if kind == "alert" else "resolve", value))
+    if kind == "alert" and ev.band != band:
+        raise _err("invalid", "simulated band %s differs from the requested band %s" % (ev.band, band))
     if kind == "resolved":
         ev.vars["duration_s"] = 3 * 3600 + 25 * 60                   # a sample duration: the simulated loops last only minutes
     ev.grp = next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
@@ -1128,12 +1213,52 @@ def _ds_dict(project) -> Dict[str, Any]:
     return d
 
 
-def _write_ds(ctx, ds) -> None:
+def _update_ds(ctx, fn):
+    """Read-modify-write of main.yml `datasources:` inside the project lock; reloads the engine afterwards."""
     try:
-        cfgmod.write_datasources(ctx.dir, ds)
+        res = cfgmod.update_datasources(ctx.dir, fn)
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
     _post_reload(ctx)
+    return res
+
+
+_CATCH_ALL_GROUPS = (".*", ".+", "(.*)", "(.+)", "^.*$", "^.+$")
+
+
+def group_rule_refs(ctx, group_name, new_name=None, deleting=False) -> List[str]:
+    """Ids of rules whose `groups` regex fully matches `group_name` and is narrower than a catch-all (`.*`, `.+`, empty).
+    A catch-all rule is never counted as "pointing at" a group. The single source for the dry-run list, the real-run
+    refusal and the web/CLI messages.
+
+    new_name (rename): a rule that also matches the NEW name keeps working, so it is not a reference.
+    deleting: a rule that still matches another existing group keeps working, so it is not a reference."""
+    project = ctx.project()
+    others = [g for g in project.datasources if g != group_name] if deleting else []
+    out = []
+    for r in project.rules:
+        pat = (r.groups or ".*").strip()
+        if pat in _CATCH_ALL_GROUPS:
+            continue
+        try:
+            if not re.fullmatch(pat, str(group_name)):
+                continue
+            if new_name is not None and re.fullmatch(pat, str(new_name)):
+                continue
+            if deleting and any(re.fullmatch(pat, str(g)) for g in others):
+                continue
+            out.append(r.id)
+        except re.error:
+            continue
+    return out
+
+
+def _group_refs_check(ctx, name, force, dry, what, new_name=None):
+    refs = group_rule_refs(ctx, name, new_name=new_name, deleting=(what == "delete"))
+    if refs and not force and not dry:
+        raise _err("conflict", "cannot %s group '%s': rules %s reference it via `groups` (use force to override)"
+                   % (what, name, ", ".join(refs[:8])), refs)
+    return refs
 
 
 def _ep_item(ep) -> Any:
@@ -1162,116 +1287,143 @@ def _ep_item(ep) -> Any:
     return d if len(d) > 1 else addr
 
 
-def group_save(ctx, name, endpoints, canary=None, orig_name=None) -> Dict[str, Any]:
-    project = ctx.project()
+def group_save(ctx, name, endpoints, canary=None, orig_name=None, force=False, dry=False) -> Dict[str, Any]:
     name = str(name or "").strip()
     if not name or re.search(r"\s", name):
         raise _err("invalid", "group name must be non-empty without spaces")
-    ds = _ds_dict(project)
-    prom = ds["prometheus"]
-    if orig_name is None and name in prom:
-        raise _err("conflict", "group '%s' already exists" % name)
-    if orig_name and orig_name not in prom:
-        raise _err("not_found", "group '%s' not found" % orig_name)
-    if orig_name and orig_name != name and name in prom:
-        raise _err("conflict", "group '%s' already exists" % name)
     if not isinstance(endpoints, list) or not endpoints:
         raise _err("invalid", "a group needs at least one endpoint")
-    new_prom = {}
-    for g, v in prom.items():                      # keep order; rename in place
-        if g == (orig_name or name):
-            new_prom[name] = [_ep_item(e) for e in endpoints]
+    items = [_ep_item(e) for e in endpoints]
+    refs: List[str] = []
+    if orig_name and orig_name != name:
+        refs = _group_refs_check(ctx, orig_name, force, dry, "rename", new_name=name)
+
+    def fn(ds):
+        prom = ds.setdefault("prometheus", {})
+        if orig_name is None and name in prom:
+            raise _err("conflict", "group '%s' already exists" % name)
+        if orig_name and orig_name not in prom:
+            raise _err("not_found", "group '%s' not found" % orig_name)
+        if orig_name and orig_name != name and name in prom:
+            raise _err("conflict", "group '%s' already exists" % name)
+        new_prom = {}
+        for g, v in prom.items():                      # keep order; rename in place
+            new_prom[name if g == (orig_name or name) else g] = items if g == (orig_name or name) else v
+        if (orig_name or name) not in prom:
+            new_prom[name] = items
+        ds["prometheus"] = new_prom
+        can = ds.get("canary") or {}
+        if orig_name and orig_name != name and orig_name in can:
+            can[name] = can.pop(orig_name)
+        if canary is not None:
+            can[name] = [str(q) for q in canary if str(q).strip()]
+            if not can[name]:
+                can.pop(name)
+        if can:
+            ds["canary"] = can
         else:
-            new_prom[g] = v
-    if (orig_name or name) not in prom:
-        new_prom[name] = [_ep_item(e) for e in endpoints]
-    ds["prometheus"] = new_prom
-    can = ds.get("canary", {})
-    if orig_name and orig_name != name and orig_name in can:
-        can.pop(orig_name)
-    if canary is not None:
-        can[name] = [str(q) for q in canary if str(q).strip()]
-        if not can[name]:
-            can.pop(name)
-    if can:
-        ds["canary"] = can
-    else:
-        ds.pop("canary", None)
-    _write_ds(ctx, ds)
-    return {"name": name}
+            ds.pop("canary", None)
+        return None, None
+
+    if dry:
+        fn(_ds_dict(ctx.project()))                    # same validation on a snapshot, nothing written
+        return {"name": name, "dry": True, "rules": refs}
+    _update_ds(ctx, fn)
+    return {"name": name, "rules": refs} if refs else {"name": name}
 
 
-def group_delete(ctx, name) -> Dict[str, Any]:
-    ds = _ds_dict(ctx.project())
-    if name not in ds["prometheus"]:
-        raise _err("not_found", "group '%s' not found" % name)
-    ds["prometheus"].pop(name)
-    ds.get("canary", {}).pop(name, None)
-    if not ds.get("canary"):
-        ds.pop("canary", None)
-    _write_ds(ctx, ds)
-    return {"deleted": name}
+def group_delete(ctx, name, force=False, dry=False) -> Dict[str, Any]:
+    refs = _group_refs_check(ctx, name, force, dry, "delete")
+
+    def fn(ds):
+        if name not in ds.get("prometheus", {}):
+            raise _err("not_found", "group '%s' not found" % name)
+        ds["prometheus"].pop(name)
+        ds.get("canary", {}).pop(name, None)
+        if not ds.get("canary"):
+            ds.pop("canary", None)
+        return None, None
+
+    if dry:
+        fn(_ds_dict(ctx.project()))
+        return {"deleted": name, "dry": True, "rules": refs}
+    _update_ds(ctx, fn)
+    return {"deleted": name, "rules": refs} if refs else {"deleted": name}
 
 
 def endpoint_save(ctx, group, ep_dict, orig_addr=None) -> Dict[str, Any]:
-    ds = _ds_dict(ctx.project())
-    if group not in ds["prometheus"]:
-        raise _err("not_found", "group '%s' not found" % group)
     item = _ep_item(ep_dict)
     addr = item if isinstance(item, str) else item["endpoint"]
 
     def a_of(x):
         return x if isinstance(x, str) else x["endpoint"]
-    lst = ds["prometheus"][group]
-    addrs = [a_of(x) for x in lst]
-    if orig_addr is None:
-        if addr in addrs:
-            raise _err("conflict", "endpoint %s already exists in %s" % (addr, group))
-        lst.append(item)
-    else:
-        if orig_addr not in addrs:
-            raise _err("not_found", "endpoint %s not found in %s" % (orig_addr, group))
-        if addr != orig_addr and addr in addrs:
-            raise _err("conflict", "endpoint %s already exists in %s" % (addr, group))
-        lst[addrs.index(orig_addr)] = item
-    _write_ds(ctx, ds)
+
+    def fn(ds):
+        if group not in ds.get("prometheus", {}):
+            raise _err("not_found", "group '%s' not found" % group)
+        lst = ds["prometheus"][group]
+        addrs = [a_of(x) for x in lst]
+        if orig_addr is None:
+            if addr in addrs:
+                raise _err("conflict", "endpoint %s already exists in %s" % (addr, group))
+            lst.append(item)
+        else:
+            if orig_addr not in addrs:
+                raise _err("not_found", "endpoint %s not found in %s" % (orig_addr, group))
+            if addr != orig_addr and addr in addrs:
+                raise _err("conflict", "endpoint %s already exists in %s" % (addr, group))
+            lst[addrs.index(orig_addr)] = item
+        return None, None
+
+    _update_ds(ctx, fn)
     return {"group": group, "addr": addr}
 
 
 def endpoint_delete(ctx, group, addr) -> Dict[str, Any]:
-    ds = _ds_dict(ctx.project())
-    if group not in ds["prometheus"]:
-        raise _err("not_found", "group '%s' not found" % group)
-    lst = ds["prometheus"][group]
-    keep = [x for x in lst if (x if isinstance(x, str) else x["endpoint"]) != addr]
-    if len(keep) == len(lst):
-        raise _err("not_found", "endpoint %s not found in %s" % (addr, group))
-    if not keep:
-        raise _err("conflict", "cannot remove the last endpoint of '%s' (delete the group instead)" % group)
-    ds["prometheus"][group] = keep
-    _write_ds(ctx, ds)
+    def fn(ds):
+        if group not in ds.get("prometheus", {}):
+            raise _err("not_found", "group '%s' not found" % group)
+        lst = ds["prometheus"][group]
+        keep = [x for x in lst if (x if isinstance(x, str) else x["endpoint"]) != addr]
+        if len(keep) == len(lst):
+            raise _err("not_found", "endpoint %s not found in %s" % (addr, group))
+        if not keep:
+            raise _err("conflict", "cannot remove the last endpoint of '%s' (delete the group instead)" % group)
+        ds["prometheus"][group] = keep
+        return None, None
+
+    _update_ds(ctx, fn)
     return {"group": group, "deleted": addr}
 
 
 def endpoint_maintenance(ctx, group, addr, until=None) -> Dict[str, Any]:
     """until=None clears maintenance; otherwise epoch | ISO | duration ('2h') | 'forever'. Stored in main.yml (maintenance_until)."""
-    project = ctx.project()
-    specs = project.datasources.get(group)
-    if specs is None:
-        raise _err("not_found", "group '%s' not found" % group)
-    sp = next((s for s in specs if s.addr == addr), None)
-    if sp is None:
-        raise _err("not_found", "endpoint %s not found in %s" % (addr, group))
-    d = sp.to_dict()
-    d.pop("maintenance_until", None)
     ts = None
     if until not in (None, "", False):
         ts = parse_when(until, ctx.now(), "until")
         if ts <= ctx.now():
             raise _err("invalid", "maintenance end time is in the past")
-        d["maintenance_until"] = ts
-    d["addr"] = addr
-    endpoint_save(ctx, group, d, orig_addr=addr)
+    until_iso = None
+    if ts is not None:
+        t2 = _dt.datetime(2099, 12, 31).timestamp() if ts >= FAR_FUTURE else ts
+        until_iso = _dt.datetime.fromtimestamp(t2).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def fn(ds):
+        lst = ds.get("prometheus", {}).get(group)
+        if lst is None:
+            raise _err("not_found", "group '%s' not found" % group)
+        for i, x in enumerate(lst):
+            if (x if isinstance(x, str) else x["endpoint"]) == addr:
+                d = {"endpoint": addr} if isinstance(x, str) else dict(x)
+                d.pop("maintenance_until", None)
+                d.pop("maintenance", None)
+                if until_iso:
+                    d["maintenance_until"] = until_iso
+                lst[i] = d if len(d) > 1 else addr
+                return None, None
+        raise _err("not_found", "endpoint %s not found in %s" % (addr, group))
+
+    _update_ds(ctx, fn)
     return {"group": group, "addr": addr, "until": ts}
 
 
@@ -1314,13 +1466,71 @@ def _targets_source(ctx, group, refresh):
     return data, ts, "cache" if data else "none"
 
 
-def _parent_rules(project, job) -> List[str]:
+_JOB_MATCHER = re.compile(r'\bjob\s*(=~|!~|!=|=)\s*("((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')')
+
+def _job_coverage(query: str, job: str) -> Optional[bool]:
+    """True/False when the query has a `job` matcher that does / does not select `job`; None when it has no job matcher."""
+    ms = _JOB_MATCHER.findall(query or "")
+    if not ms:
+        return None
+    if re.search(r"\b(label_replace|label_join)\s*\(", query or ""):
+        return None                            # job may be rewritten: the structure is not understood
+    hits = []
+    for op, _q, dq, sq in ms:
+        val = dq if _q.startswith('"') else sq
+        if op == "=":
+            hit = val == job
+        elif op == "!=":
+            hit = val != job
+        else:
+            try:
+                m = bool(re.fullmatch(val, job))
+            except re.error:
+                return None
+            hit = m if op == "=~" else not m
+        hits.append(hit)
+    return any(hits)                           # several selectors (`up{job="a"}==0 or up{job="b"}==0`): covered when ANY matches
+
+
+def _rule_applies(r, group) -> bool:
+    """Enabled, and (when a group is given) its `groups` regex fully matches that group."""
+    if not getattr(r, "enable", True):
+        return False
+    if group is None:
+        return True
+    try:
+        return re.fullmatch(getattr(r, "groups", None) or ".*", group) is not None
+    except re.error:
+        return True
+
+
+def _unscoped_rules(project, group=None) -> List[str]:
+    """Ids of enabled rules (applying to `group` when given) whose query has no `job` matcher: they may or may not
+    cover a job (coverage 'unknown')."""
+    return [r.id for r in project.rules if _rule_applies(r, group) and _job_coverage(r.query, "") is None]
+
+
+def _has_unscoped_rule(project) -> bool:
+    return bool(_unscoped_rules(project))
+
+
+def _watched(parents, unscoped):
+    """True (some rule covers the job), None (unknown: unscoped rules may apply) or False (definitely not watched)."""
+    return True if parents else (None if unscoped else False)
+
+
+def _parent_rules(project, job, group=None) -> List[str]:
+    """Rules that cover a scrape job: the query has a matching `job` matcher (exact for =, fullmatch for =~), or it is an
+    `up`-style rule (metric token `up` / `absent(up`) whose job matcher selects the job. A query without a job matcher is
+    NOT counted as covering every job (the caller reports 'unknown')."""
     out = []
-    pat = re.compile(r'job\s*=~?\s*"[^"]*\b%s\b' % re.escape(job)) if job else None
+    if not job:
+        return out
     for r in project.rules:
-        if pat is not None and pat.search(r.query):
-            out.append(r.id)
-        elif job and re.search(r"(^|[^A-Za-z0-9])%s([^A-Za-z0-9]|$)" % re.escape(job), r.id) and ("down" in r.id or "up" in r.id):
+        if not _rule_applies(r, group):                  # disabled, or scoped to other datasource groups
+            continue
+        cov = _job_coverage(r.query, job)
+        if cov:
             out.append(r.id)
     return out
 
@@ -1351,9 +1561,13 @@ def targets(ctx, group=None, down_only=False, host=None, refresh=False, job=None
         else:
             s["down"] += 1
     summary = []
+    unscoped = _unscoped_rules(project)
     for (g, j), s in sorted(summ.items()):
-        parents = _parent_rules(project, j)
+        parents = _parent_rules(project, j, g)
+        g_unscoped = _unscoped_rules(project, g)
         s["watched_by"] = parents
+        s["watched"] = _watched(parents, g_unscoped)
+        s["unscoped_rules"] = g_unscoped if not parents else []
         s["parent_firing"] = sum(1 for x in series if x["rule_id"] in parents and x["grp"] == g and x["state"] == "firing")
         summary.append(s)
     cov: Dict[str, Dict[str, Any]] = {}
@@ -1363,10 +1577,11 @@ def targets(ctx, group=None, down_only=False, host=None, refresh=False, job=None
         c["targets"] += 1
     coverage = []
     for j, c in sorted(cov.items()):
-        parents = _parent_rules(project, j)
+        parents = sorted({p for g in c["groups"] for p in _parent_rules(project, j, g)})
+        c_unscoped = sorted({u for g in c["groups"] for u in _unscoped_rules(project, g)})
         coverage.append({"job": j, "groups": len(c["groups"]), "targets": c["targets"], "parent_rules": parents,
-                         "watched": bool(parents)})
-    return {"summary": summary, "items": items, "coverage": coverage, "source": source, "ts": max(ts.values()) if ts else None,
+                         "watched": _watched(parents, c_unscoped), "unscoped_rules": c_unscoped if not parents else []})
+    return {"summary": summary, "items": items, "coverage": coverage, "unscoped_rules": unscoped, "source": source, "ts": max(ts.values()) if ts else None,
             "total": sum(s["total"] for s in summary), "up": sum(s["up"] for s in summary)}
 
 
@@ -1380,19 +1595,23 @@ def target_show(ctx, host, group=None, refresh=True) -> Dict[str, Any]:
     held = _held_map(project, series)
     names = {i["hostname"] for i in t["items"] if i["hostname"]}
     grp_names = {i["group"] for i in t["items"]}
-    parents = sorted({p for i in t["items"] for p in _parent_rules(project, i["job"])})
+    parents = sorted({p for i in t["items"] for p in _parent_rules(project, i["job"], i["group"])})
     firing = [_alert_item(x, project, held) for x in series if x["rule_id"] in parents and x["grp"] in grp_names and x["state"] in ("firing", "pending")
               and (not names or any(str(v) in names for v in x["labels"].values()))]
     children = [_alert_item(x, project, held) for x in series if (x["rule_id"], x["grp"], x["skey"]) in held
                 and (not names or any(str(v) in names for v in x["labels"].values()))]
-    return {"host": host, "items": t["items"], "parent_rules": parents, "parent_alerts": firing, "held_children": children}
+    unscoped = sorted({u for g in grp_names for u in _unscoped_rules(project, g)})
+    return {"host": host, "items": t["items"], "parent_rules": parents, "watched": _watched(parents, unscoped),
+            "unscoped_rules": unscoped if not parents else [], "parent_alerts": firing, "held_children": children}
 
 
 # ======================================================================================
 # notify
 # ======================================================================================
 
-def _notify_users(project) -> Dict[str, List[str]]:
+def _notify_users(project, ns: Optional[str] = None) -> Dict[str, List[str]]:
+    """name -> who references it. ns='bot' limits to channel references (receiver -> bot), ns='recv' to receiver/group
+    references (rules, settings, group members); None merges both (used by the UI)."""
     used: Dict[str, List[str]] = {}
 
     def add(name, who):
@@ -1400,26 +1619,27 @@ def _notify_users(project) -> Dict[str, List[str]]:
             used.setdefault(str(name), [])
             if who not in used[str(name)]:
                 used[str(name)].append(who)
-    for r in project.rules:
-        for n in (r.notify or {}).values():
-            add(n, "rule:" + r.id)
-    add(project.settings.get("datasource_notify"), "setting:datasource_notify")
-    hc = project.settings.get("healthcheck") or {}
-    if hc.get("enable"):
-        add(hc.get("notify"), "setting:healthcheck")
-    rd = (project.settings.get("rule_defaults") or {}).get("notify")
-    if isinstance(rd, str):
-        add(rd, "setting:rule_defaults")
-    elif isinstance(rd, dict):
-        for v in rd.values():
-            if isinstance(v, str):
-                add(v, "setting:rule_defaults")
-    for g, members in project.notify.groups.items():
-        for m in members or []:
-            add(m, "group:" + g)
-    for rn, rv in project.notify.receivers.items():
-        if isinstance(rv, dict):
-            add(rv.get("channel"), "receiver:" + rn)
+    if ns in (None, "recv"):
+        for r in project.rules:
+            for n in (r.notify or {}).values():
+                add(n, "rule:" + r.id)
+        add(project.settings.get("datasource_notify"), "setting:datasource_notify")
+        hc = project.settings.get("healthcheck") or {}
+        add(hc.get("notify"), "setting:healthcheck")           # counted even when the healthcheck is disabled
+        rd = (project.settings.get("rule_defaults") or {}).get("notify")
+        if isinstance(rd, str):
+            add(rd, "setting:rule_defaults")
+        elif isinstance(rd, dict):
+            for v in rd.values():
+                if isinstance(v, str):
+                    add(v, "setting:rule_defaults")
+        for g, members in project.notify.groups.items():
+            for m in members or []:
+                add(m, "group:" + g)
+    if ns in (None, "bot"):
+        for rn, rv in project.notify.receivers.items():
+            if isinstance(rv, dict):
+                add(rv.get("channel"), "receiver:" + rn)
     return used
 
 
@@ -1460,16 +1680,54 @@ def notify_get(ctx) -> Dict[str, Any]:
 _KINDS = {"bot": "channels", "receiver": "receivers", "group": "groups", "contact": "contacts"}
 
 
-def _write_notify(ctx, d) -> List[str]:
+def _update_notify(ctx, fn):
+    """Read-modify-write of notify.yml inside the project lock; reloads the engine afterwards."""
     try:
-        cfgmod.write_notify(ctx.dir, d)
+        res = cfgmod.update_notify(ctx.dir, fn)
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
     _post_reload(ctx)
+    return res
+
+
+def notify_raw_item(ctx, kind, name):
+    """The stored (unmasked) value of one notify.yml entry, read from the file so a project that does not load can
+    still be repaired. Raises not_found."""
+    if kind not in _KINDS:
+        raise _err("invalid", "kind must be one of bot, receiver, group, contact")
     try:
-        return list(cfgmod.NotifyConfig.from_dict(d).warnings)
+        doc, _ex = cfgmod._rt_map(os.path.join(ctx.dir, "notify.yml"), None)
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+    sect = cfgmod._plain(doc).get(_KINDS[kind]) or {}
+    if not isinstance(sect, dict) or name not in sect:
+        raise _err("not_found", "%s '%s' not found" % (kind, name))
+    return copy.deepcopy(sect[name])
+
+
+def _section_warnings(section) -> List[str]:
+    try:
+        return list(cfgmod.NotifyConfig.from_dict(section).warnings)
     except Exception:
         return []
+
+
+def _members_of(section, g) -> List[str]:
+    m = (section.get("groups") or {}).get(g)
+    return [str(x) for x in m] if isinstance(m, list) else []
+
+
+def _notify_refs(project, section, kind, name) -> List[str]:
+    """Users of `name` for a receiver/group/bot: rules and settings come from the loaded project, group membership and
+    receiver->bot links from the FRESH section."""
+    if kind == "bot":
+        return ["receiver:" + rn for rn, rv in (section.get("receivers") or {}).items()
+                if isinstance(rv, dict) and rv.get("channel") == name]
+    out = [u for u in _notify_users(project, "recv").get(name, []) if not u.startswith("group:")]
+    for g in (section.get("groups") or {}):
+        if name in _members_of(section, g):
+            out.append("group:" + g)
+    return out
 
 
 def notify_save(ctx, kind, item, orig_id=None) -> Dict[str, Any]:
@@ -1477,39 +1735,14 @@ def notify_save(ctx, kind, item, orig_id=None) -> Dict[str, Any]:
         raise _err("invalid", "kind must be one of bot, receiver, group, contact")
     if not isinstance(item, dict):
         raise _err("invalid", "item must be a mapping")
-    project = ctx.project()
-    d = project.notify.to_dict()
-    sect = d[_KINDS[kind]]
+    project = ctx.project_or_none()           # None = broken project: saving stays possible, renames need the reference check
     item = dict(item)
     nid = str(item.pop("id", None) or item.pop("name", None) or "").strip()
     if not nid:
         raise _err("invalid", "%s: missing id/name" % kind)
     if not cfgmod.NAME_RE.match(nid):
         raise _err("invalid", "%s '%s': invalid name (letters, digits, '-', '_', '.')" % (kind, nid))
-    if orig_id is None and nid in sect:
-        raise _err("conflict", "%s '%s' already exists" % (kind, nid))
-    if orig_id and orig_id not in sect:
-        raise _err("not_found", "%s '%s' not found" % (kind, orig_id))
-    if orig_id and orig_id != nid:
-        if nid in sect:
-            raise _err("conflict", "%s '%s' already exists" % (kind, nid))
-        users = _notify_users(project).get(orig_id, []) if kind != "contact" else []
-        if kind == "bot":
-            users = [u for u in users if u.startswith("receiver:")]
-            for rn, rv in d["receivers"].items():
-                if isinstance(rv, dict) and rv.get("channel") == orig_id:
-                    rv["channel"] = nid
-            users = []
-        if users:
-            raise _err("conflict", "cannot rename %s '%s': used by %s" % (kind, orig_id, ", ".join(users)), users)
     if kind == "bot":
-        old = sect.get(orig_id or nid) or {}
-        tok = item.get("bot_token")
-        if not tok or "..." in str(tok) or str(tok) == "***":
-            if old.get("bot_token"):
-                item["bot_token"] = old["bot_token"]
-            else:
-                item.pop("bot_token", None)
         item.pop("has_token", None)
         item.setdefault("type", "telegram")
         if item.get("proxy") in (None, ""):
@@ -1539,46 +1772,109 @@ def notify_save(ctx, kind, item, orig_id=None) -> Dict[str, Any]:
         if not isinstance(v, str) or not v.strip():
             raise _err("invalid", "contact '%s': value must be a non-empty string like @user" % nid)
         val = v.strip()
-    new_sect = {}
-    for k, v in sect.items():
-        if k == (orig_id or nid):
-            new_sect[nid] = val
-        else:
-            new_sect[k] = v
-    if (orig_id or nid) not in sect:
-        new_sect[nid] = val
-    if orig_id and orig_id != nid and kind in ("receiver", "group"):
-        for g, members in d["groups"].items():
-            d["groups"][g] = [nid if m == orig_id else m for m in (members or [])]
-    d[_KINDS[kind]] = new_sect
-    warnings = _write_notify(ctx, d)
+
+    def fn(d):
+        sect = d[_KINDS[kind]]
+        if orig_id is None and nid in sect:
+            raise _err("conflict", "%s '%s' already exists" % (kind, nid))
+        if orig_id and orig_id not in sect:
+            raise _err("not_found", "%s '%s' not found" % (kind, orig_id))
+        renaming = bool(orig_id and orig_id != nid)
+        if renaming:
+            if nid in sect:
+                raise _err("conflict", "%s '%s' already exists" % (kind, nid))
+            if project is None:
+                ctx.project()                                   # raises the load error: references cannot be checked
+            if kind == "contact":
+                users = [r.id for r in project.rules if orig_id in r.contacts]
+            else:
+                users = _notify_refs(project, d, kind, orig_id)
+                if kind in ("receiver", "group"):               # membership in groups is rewritten below
+                    users = [u for u in users if not u.startswith("group:")]
+                else:
+                    users = []                                  # a bot rename rewrites the receivers' channel link
+            if users:
+                raise _err("conflict", "cannot rename %s '%s': used by %s" % (kind, orig_id, ", ".join(users)), users)
+        cur = val
+        if kind == "bot":
+            old = sect.get(orig_id or nid) or {}
+            tok = cur.get("bot_token")
+            cur = dict(cur)
+            if not tok or "..." in str(tok) or str(tok) == "***":
+                if isinstance(old, dict) and old.get("bot_token"):
+                    cur["bot_token"] = old["bot_token"]
+                else:
+                    cur.pop("bot_token", None)
+        new_sect = {}
+        for k, v in sect.items():
+            new_sect[nid if k == (orig_id or nid) else k] = cur if k == (orig_id or nid) else v
+        if (orig_id or nid) not in sect:
+            new_sect[nid] = cur
+        if renaming and kind == "bot":
+            for rv in (d.get("receivers") or {}).values():
+                if isinstance(rv, dict) and rv.get("channel") == orig_id:
+                    rv["channel"] = nid
+        if renaming and kind in ("receiver", "group"):
+            for g, members in (d.get("groups") or {}).items():
+                if isinstance(members, list):
+                    d["groups"][g] = [nid if m == orig_id else m for m in members]
+            if kind == "group":
+                new_sect = {k: ([nid if m == orig_id else m for m in v] if isinstance(v, list) else v) for k, v in new_sect.items()}
+        d[_KINDS[kind]] = new_sect
+        return None, _section_warnings(d)
+
+    warnings = _update_notify(ctx, fn)
     return {"id": nid, "warnings": warnings}
 
 
-def notify_delete(ctx, kind, id) -> Dict[str, Any]:
+def notify_delete(ctx, kind, id, dry=False) -> Dict[str, Any]:
+    """dry=True runs the same checks on the current file and writes nothing: -> {deleted, dry, used_by}."""
     if kind not in _KINDS:
         raise _err("invalid", "kind must be one of bot, receiver, group, contact")
     project = ctx.project()
-    d = project.notify.to_dict()
-    sect = d[_KINDS[kind]]
-    if id not in sect:
-        raise _err("not_found", "%s '%s' not found" % (kind, id))
-    if kind != "contact":
-        users = _notify_users(project).get(id, [])
-        if users:
+
+    def users_of(d):
+        if kind != "contact":
+            return _notify_refs(project, d, kind, id)
+        return [r.id for r in project.rules if id in r.contacts]
+
+    def check(d):
+        sect = d[_KINDS[kind]]
+        if id not in sect:
+            raise _err("not_found", "%s '%s' not found" % (kind, id))
+        users = users_of(d)
+        if users and kind != "contact":
             raise _err("conflict", "%s '%s' is in use by %s" % (kind, id, ", ".join(users[:8])), users)
-    else:
-        users = [r.id for r in project.rules if id in r.contacts]
         if users:
             raise _err("conflict", "contact '%s' is used by rules %s" % (id, ", ".join(users[:8])), users)
-    del sect[id]
-    _write_notify(ctx, d)
+        return sect
+
+    if dry:
+        try:
+            doc, _ex = cfgmod._rt_map(os.path.join(ctx.dir, "notify.yml"), None)
+        except cfgmod.ConfigError as e:
+            raise _cfg_error(e)
+        d = cfgmod._plain(doc)
+        for k in cfgmod._NOTIFY_KEYS:
+            if d.get(k) is None:
+                d[k] = {}
+        if id not in d[_KINDS[kind]]:
+            raise _err("not_found", "%s '%s' not found" % (kind, id))
+        return {"deleted": id, "dry": True, "used_by": users_of(d)}
+
+    def fn(d):
+        del check(d)[id]
+        return None, None
+
+    _update_notify(ctx, fn)
     return {"deleted": id}
 
 
 def notify_test(ctx, name, text=None) -> List[Tuple[str, bool, str]]:
     from .notify import Notifier
     project = ctx.project()
+    if not isinstance(name, str):
+        raise _err("invalid", "name must be a string")
     if not project.notify.has(name):
         raise _err("not_found", "'%s' is not a receiver or group" % name)
     n = Notifier(project.notify, project.settings, ctx.clock)
@@ -1591,7 +1887,7 @@ def receiver_info(ctx, name) -> Dict[str, Any]:
     if info is None:
         raise _err("not_found", "receiver '%s' not found" % name)
     cfg = dict(info.pop("channel_cfg", {}))
-    info["channel_cfg"] = _mask_channel(cfg)
+    info["channel_cfg"] = _mask_secrets(_mask_channel(cfg))
     return info
 
 
@@ -1634,8 +1930,16 @@ def _check_regex(v, what):
         raise _err("invalid", "%s: bad regex %r (%s)" % (what, v, e))
 
 
+def _rule_rx(rule) -> str:
+    if rule is not None and not isinstance(rule, str):
+        raise _err("invalid", "rule must be a string (regex)")
+    return (rule or ".*").strip() or ".*"
+
+
 def silence_save(ctx, id=None, rule=None, match=None, until=None, reason="", by="") -> Dict[str, Any]:
-    rule = (rule or ".*").strip() or ".*"
+    rule = _rule_rx(rule)
+    if match is not None and not isinstance(match, dict):
+        raise _err("invalid", "match must be a mapping")
     _check_regex(rule, "rule")
     match = dict(match or {})
     for k, v in match.items():
@@ -1644,14 +1948,15 @@ def silence_save(ctx, id=None, rule=None, match=None, until=None, reason="", by=
         _check_regex(v, "match %s" % k)
     now = ctx.now()
     ts = parse_when(until, now, "until")
-    if ts <= now:
-        raise _err("invalid", "silence end time is in the past")
     if not str(by or "").strip():
         raise _err("invalid", "`by` (who creates the silence) is required")
     db = ctx.db_rw()
+    stored = next((s for s in db.silences() if s["id"] == id), None) if id else None
+    if id and stored is None:
+        raise _err("not_found", "silence '%s' not found" % id)
+    if ts <= now and not (stored is not None and abs(float(stored.get("until") or 0) - ts) < 1):
+        raise _err("invalid", "silence end time is in the past")      # an unchanged `until` of an expired silence may be edited (reason, match)
     if id:
-        if not any(s["id"] == id for s in db.silences()):
-            raise _err("not_found", "silence '%s' not found" % id)
         sid = id
     else:
         sid = db.next_silence_id()
@@ -1679,7 +1984,9 @@ def silence_expire(ctx, id) -> Dict[str, Any]:
 
 
 def silence_preview(ctx, rule, match) -> Dict[str, Any]:
-    rule = (rule or ".*").strip() or ".*"
+    rule = _rule_rx(rule)
+    if match is not None and not isinstance(match, dict):
+        raise _err("invalid", "match must be a mapping")
     _check_regex(rule, "rule")
     rx = {}
     for k, v in (match or {}).items():
@@ -1763,9 +2070,12 @@ def state_prune(ctx, older_s, dry=True, wait=True) -> Dict[str, Any]:
     return res
 
 
-def state_reset(ctx, rule=None, wait=True) -> Dict[str, Any]:
+def state_reset(ctx, rule=None, wait=True, dry=False) -> Dict[str, Any]:
+    """dry=True validates (unknown rule -> not_found, like the real run) and posts nothing."""
     if rule and ctx.project().rule(rule) is None:
         raise _err("not_found", "rule '%s' not found" % rule)
+    if dry:
+        return {"dry": True, "rule": rule}
     return _control(ctx, "state_reset", {"rule": rule}, wait)
 
 
@@ -1785,6 +2095,16 @@ def settings_get(ctx) -> Dict[str, Any]:
     return {"default": s, "sections": sorted(s.keys()), "defaults_builtin": mask_settings(cfgmod.default_settings())}
 
 
+def settings_raw(ctx) -> Dict[str, Any]:
+    """Built-in defaults overlaid with the `default:` section of main.yml read from the file (no validation)."""
+    try:
+        doc, _ex = cfgmod._rt_map(os.path.join(ctx.dir, "main.yml"), None)
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+    d = cfgmod._plain(doc).get("default")
+    return cfgmod._deep_merge(cfgmod.default_settings(), d if isinstance(d, dict) else {})
+
+
 def settings_save(ctx, patch) -> Dict[str, Any]:
     if not isinstance(patch, dict) or not patch:
         raise _err("invalid", "settings patch must be a non-empty mapping")
@@ -1792,19 +2112,25 @@ def settings_save(ctx, patch) -> Dict[str, Any]:
         if k in patch:
             raise _err("invalid", "`%s` is not a setting (use the dedicated calls)" % k)
 
-    def has_masked(o):
+    def has_masked(o, secret=False):
         if isinstance(o, dict):
-            return any(has_masked(v) for v in o.values())
-        return isinstance(o, str) and bool(re.search(r"^.{0,6}\.\.\..{0,4}$|^\*\*\*$", o))
+            return any(has_masked(v, bool(SECRET_KEY_RE.search(str(k)))) for k, v in o.items())
+        if isinstance(o, list):
+            return any(has_masked(x, secret) for x in o)
+        if isinstance(o, str) and "***:***@" in o:                       # masked URL credentials (any key): never write them back
+            return True
+        return secret and isinstance(o, str) and bool(re.search(r"^.{0,6}\.\.\..{0,4}$|^\*\*\*$", o))
     if has_masked(patch):
-        raise _err("invalid", "the patch contains a masked secret (xxx...yyy); send the real value or leave the key out")
-    before = cfgmod.lint(ctx.project())[1]
+        raise _err("invalid", "the patch contains a masked secret (xxx...yyy or user:***@host); send the real value or leave the key out")
+    p0 = ctx.project_or_none()
+    before = cfgmod.lint(p0)[1] if p0 is not None else []
     try:
         cfgmod.write_settings(ctx.dir, patch)
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
     _post_reload(ctx)
-    after = cfgmod.lint(ctx.project())[1]
+    p1 = ctx.project_or_none()
+    after = cfgmod.lint(p1)[1] if p1 is not None else []
     return {"warnings": [w for w in after if w not in before]}
 
 
@@ -1850,7 +2176,7 @@ def project_set_default(ctx, name):
 
 def project_create(ctx, name, copy_from=None):
     _pcall(projmod.create, name, copy_from, ctx.projects_file)
-    return {"name": name, "enabled": False}
+    return {"name": name, "enabled": False, "notes": [str(n) for n in list(projmod.create_notes)]}
 
 
 def project_delete(ctx, name):
@@ -1936,7 +2262,7 @@ def user_unlock(ctx, name) -> Dict[str, Any]:
     db = ctx.db_rw()
     _user_or_404(db, name)
     db.update_user(name, locked_until=0, fails=0)
-    auth.THROTTLE.ok("user", name)
+    auth.THROTTLE.ok_user(name)
     return _user_view(db.get_user(name))
 
 
@@ -1954,7 +2280,8 @@ def authenticate(ctx, name, password, ip=None):
     th = auth.THROTTLE
     name = str(name or "")
     password = str(password or "")
-    for kind, key in (("user", name), ("ip", ip or "")):
+    pkey = auth.pair_key(name, ip)
+    for kind, key in (("pair", pkey), ("user", name), ("ip", ip or "")):
         if key:
             left = th.locked(kind, key)
             if left > 0:
@@ -1971,17 +2298,16 @@ def authenticate(ctx, name, password, ip=None):
     else:
         ok = auth.verify_password(password, u["pw_hash"])
     if ok and (u["locked_until"] or 0) > time.time():
-        raise _err("forbidden", "account is locked", {"locked": True})
+        ok = False                                     # manually locked: same answer as a wrong password (no oracle)
     if not ok:
+        th.fail("pair", pkey)
         th.fail("user", name)
         if ip:
             th.fail("ip", ip)
         if u is not None:
             db.update_user(name, fails=(u["fails"] or 0) + 1)
         return None
-    th.ok("user", name)
-    if ip:
-        th.ok("ip", ip)
+    th.ok("pair", pkey)                        # the per-ip counter is NOT reset: it must expire by window (else 4 guesses + 1 valid login loops forever)
     db.update_user(name, fails=0, last_login=time.time())
     return {"name": u["name"], "role": u["role"], "must_change": bool(u["must_change"]), "fp": auth.fingerprint(u["pw_hash"])}
 
@@ -2001,11 +2327,12 @@ def change_password(ctx, name, old, new) -> Dict[str, Any]:
     db = ctx.db_rw()
     u = db.get_user(name)
     th = auth.THROTTLE
-    left = th.locked("user", name)
+    pkey = auth.pair_key(str(name), "chpw")
+    left = max(th.locked("pair", pkey), th.locked("user", name))
     if left > 0:
         raise _err("forbidden", "too many failed attempts, try again in %d s" % int(left + 0.999), {"retry_after": int(left + 0.999)})
     if not u or not auth.verify_password(old or "", u["pw_hash"]):
-        th.fail("user", name)
+        th.fail("pair", pkey)
         raise _err("forbidden", "current password is wrong")
     _policy(new, old, name)
     db.put_user(name, auth.hash_password(new), u["role"], 0, now=ctx.now())
@@ -2029,7 +2356,9 @@ def log_file(ctx, source="engine") -> str:
     if source not in ("engine", "supervisor", "web"):
         raise _err("invalid", "source must be engine, supervisor or web")
     d = paths.log_dir(ctx.base, ctx.settings())
-    fn = "%s.log" % ctx.name if source == "engine" else "%s.log" % source
+    proj = ctx.project_or_none() if source == "engine" else None
+    ident = getattr(proj, "ident", None) or ctx.name              # the engine logs under the project ident
+    fn = "%s.log" % ident if source == "engine" else "%s.log" % source
     return os.path.join(d, fn)
 
 
@@ -2060,6 +2389,10 @@ def _parse_log(lines) -> List[Dict[str, Any]]:
             out[-1]["msg"] += "\n" + scrub(ln)
         else:
             out.append({"ts": 0.0, "time": "", "level": "INFO", "logger": "", "msg": scrub(ln)})
+    seen: Dict[float, int] = {}
+    for it in out:                                  # (ts, seq) is a stable key for lines of the same second (live tail de-duplication)
+        it["seq"] = seen.get(it["ts"], 0)
+        seen[it["ts"]] = it["seq"] + 1
     return out
 
 
@@ -2077,9 +2410,16 @@ def logs(ctx, source="engine", level=None, q=None, limit=300, before=None) -> Li
     if q:
         ql = str(q).lower()
         items = [i for i in items if ql in i["msg"].lower() or ql in i["logger"].lower()]
-    if before:
-        items = [i for i in items if i["ts"] and i["ts"] < float(before)]
-    limit = max(1, min(int(limit), 5000))
+    if before not in (None, ""):
+        try:
+            bf = float(before)
+        except (TypeError, ValueError):
+            raise _err("invalid", "before must be an epoch number")
+        items = [i for i in items if i["ts"] and i["ts"] < bf]
+    try:
+        limit = max(1, min(int(limit), 5000))
+    except (TypeError, ValueError):
+        raise _err("invalid", "limit must be an integer")
     return items[-limit:]
 
 
@@ -2177,16 +2517,24 @@ def db_backup(ctx, dest=None) -> Dict[str, Any]:
     db = ctx.db_ro()
     if dest is None:
         d = os.path.join(os.path.dirname(db.path), "backup")
-        os.makedirs(d, exist_ok=True)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)                 # the backup holds password hashes
+        except OSError:
+            pass
         dest = os.path.join(d, "%s-%s.sqlite" % (ctx.name, time.strftime("%Y%m%d-%H%M%S", time.localtime(ctx.now()))))
     dest = os.path.abspath(dest)
     if os.path.exists(dest):
         raise _err("conflict", "%s already exists" % dest)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    old_umask = os.umask(0o077)
     try:
         db.backup(dest)
+        os.chmod(dest, 0o600)
     except (sqlite3.Error, OSError) as e:
         raise _err("internal", "backup failed: %s" % e)
+    finally:
+        os.umask(old_umask)
     return {"path": dest, "size": os.path.getsize(dest)}
 
 
@@ -2195,7 +2543,19 @@ def db_prune_history(ctx, before=None, older=None, dry=True) -> Dict[str, Any]:
     now = ctx.now()
     if (before in (None, "")) == (older in (None, "")):
         raise _err("invalid", "give exactly one of before (date) or older (duration like 90d)")
-    cutoff = parse_when(before, now, "before") if before not in (None, "") else now - parse_duration(older)
+    if before not in (None, ""):
+        cutoff = _absolute_when(before, now, "before")
+    else:
+        try:
+            cutoff = now - parse_duration(older)
+        except (ValueError, TypeError):
+            raise _err("invalid", "older %r is not a duration (use e.g. 90d)" % (older,))
+    if cutoff > now:
+        raise _err("invalid", "cutoff is in the future (a prune must never delete recent history)")
+    if dry:                                           # a dry run must never create a missing database
+        ro = ctx.try_db_ro()
+        n = ro.q1("SELECT COUNT(*) FROM endpoint_events WHERE ts<?", (cutoff,))[0] if ro is not None else 0
+        return {"cutoff": cutoff, "matched": n, "deleted": 0, "dry": True}
     db = ctx.db_rw()
     n = db.q1("SELECT COUNT(*) FROM endpoint_events WHERE ts<?", (cutoff,))[0]
     if not dry and n:
@@ -2407,7 +2767,7 @@ def health(ctx, _prefetched=None) -> Dict[str, Any]:
         down_t = sum(s["down"] for s in tg["summary"])
         if down_t:
             add("TARGETS_DOWN", "INF", "%d scrape target(s) down" % down_t, ["alm target list --down"])
-        unw = [c["job"] for c in tg.get("coverage", []) if not c["watched"]]
+        unw = [c["job"] for c in tg.get("coverage", []) if c["watched"] is False]
         if unw:
             add("TARGET_JOB_UNWATCHED", "WRN", "%d scrape job(s) without a parent rule: %s" % (len(unw), ", ".join(unw)), ["alm target coverage"])
     order = {"ERR": 0, "WRN": 1, "INF": 2}

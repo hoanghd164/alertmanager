@@ -287,7 +287,8 @@ class Reads(Env):
         c = self.ctx()
         i = s.db_info(c)
         self.assertEqual(i["integrity"], "ok")
-        self.assertEqual(i["schema_version"], 2)
+        from alm import db as _dbm
+        self.assertEqual(i["schema_version"], _dbm.SCHEMA_VERSION)
         self.assertGreater(i["tables"]["series"], 0)
         b = s.db_backup(c, os.path.join(self.tmp, "bk", "x.sqlite"))
         self.assertTrue(os.path.exists(b["path"]))
@@ -646,14 +647,18 @@ class LiveCalls(Env):
         self.assertEqual((t["total"], t["up"]), (3, 2))
         by = {x["job"]: x for x in t["summary"]}
         self.assertEqual(by["node"]["down"], 1)
-        self.assertEqual(by["node"]["watched_by"], ["node-down"])          # rule id 'node-down' guesses the 'node' job
+        self.assertEqual(by["node"]["watched_by"], [])                     # node_up has no job matcher: not counted as covering 'node'
         self.assertEqual(by["blackbox"]["watched_by"], [])
-        self.assertEqual([x["job"] for x in t["coverage"] if not x["watched"]], ["blackbox"])
+        self.assertEqual({x["job"]: x["watched"] for x in t["coverage"]}, {"node": None, "blackbox": None})     # unknown, not "covered"
         d = s.targets(c, group="G1", refresh=True, down_only=True)
         self.assertEqual([i["hostname"] for i in d["items"]], ["h2"])
         self.assertEqual(len(s.targets(c, group="G1", refresh=True, host="h1")["items"]), 1)
         sh = s.target_show(c, "h2", group="G1")
-        self.assertEqual(sh["parent_rules"], ["node-down"])
+        self.assertEqual(sh["parent_rules"], [])
+        self.assertIsNone(sh["watched"])
+        self.assertTrue(sh["unscoped_rules"])
+        self.assertEqual(sorted(t["unscoped_rules"]), sorted(sh["unscoped_rules"]))
+        self.assertTrue(all(x["watched"] is None and x["unscoped_rules"] for x in t["summary"]))
         self.assertEqual(code_of(s.target_show, c, "nobody", group="G1"), "not_found")
         self.assertEqual(s.targets(c)["source"], "none")                   # cache is empty
         self.db.put_targets("G1", self.prom.targets)
@@ -661,7 +666,7 @@ class LiveCalls(Env):
         self.assertEqual(code_of(s.targets, c, group="ZZ"), "not_found")
         h = s.health(self.ctx())
         self.assertIn("TARGETS_DOWN", [x["code"] for x in h["checks"]])
-        self.assertIn("TARGET_JOB_UNWATCHED", [x["code"] for x in h["checks"]])
+        self.assertNotIn("TARGET_JOB_UNWATCHED", [x["code"] for x in h["checks"]])   # unknown coverage is not an alarm
 
 
 class HelperTests(unittest.TestCase):

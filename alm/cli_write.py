@@ -9,6 +9,7 @@ import copy
 import getpass
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from typing import Any, Dict, List
 
 import yaml
 
+from . import config as cfgmod
 from . import service
 
 RULE_SUBS = ("add", "edit", "set", "rm", "enable", "disable", "copy", "import", "export", "send-test")
@@ -43,10 +45,14 @@ def add_parsers(P, r, n, e, sl, c):
     x.add_argument("-f", "--file", required=True, help="YAML file, or - for stdin")
     x = P(r, "edit", "edit a rule in $EDITOR (YAML), validated before it is saved")
     x.add_argument("id")
-    x = P(r, "set", "change fields of a rule: KEY=VALUE (VALUE is YAML; dotted keys for nested ones)")
+    x.add_argument("--force", action="store_true", help="save even when the rule changed on disk while the editor was open")
+    x = P(r, "set", "change fields of a rule: KEY=VALUE (VALUE is YAML; dotted keys for nested ones; KEY:=RAW or --str keeps a string)")
     x.add_argument("id")
-    x.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="e.g. for=2m every=30s notify.default=team 'levels={75: warning, 95: critical}'")
+    x.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="e.g. for=2m every=30s notify.default=team 'levels={75: warning, 95: critical}' "
+                   "levels.90=warning (one threshold; levels.95.5=warning or 'levels.\"95.5\"=warning' for a decimal one) "
+                   "'message:=10:30' (raw string, no YAML parsing)")
     x.add_argument("--unset", action="append", default=[], metavar="KEY", help="remove a key (repeatable)")
+    x.add_argument("--str", dest="as_str", action="store_true", help="treat every VALUE as a plain string (no YAML parsing)")
     x = P(r, "send-test", "render a sample alert of the rule and send it to a receiver/group now (sent even when send_msg is false)")
     x.add_argument("id")
     x.add_argument("--to", metavar="NAME", help="receiver or group (default: the rule's own route)")
@@ -99,12 +105,14 @@ def add_parsers(P, r, n, e, sl, c):
     x.add_argument("--canary", action="append", default=[], metavar="QUERY", help="canary PromQL (repeatable)")
     x = P(g, "set", "rename a group or change its canary queries")
     x.add_argument("name")
+    x.add_argument("--force", action="store_true", help="rename even when rules reference the group by `groups:`")
     x.add_argument("--rename", metavar="NEW")
     x.add_argument("--canary", action="append", default=None, metavar="QUERY", help="replace the canary queries (repeatable)")
     x.add_argument("--no-canary", action="store_true")
     x = P(g, "rm", "delete a group (its alerts close silently; dry run unless --yes)")
     x.add_argument("name")
     x.add_argument("--yes", action="store_true")
+    x.add_argument("--force", action="store_true", help="delete even when rules reference the group by `groups:`")
     x = P(e, "add", "add an endpoint to a group")
     x.add_argument("group")
     x.add_argument("addr", metavar="HOST:PORT")
@@ -138,8 +146,9 @@ def add_parsers(P, r, n, e, sl, c):
     # ---- config (settings of the default: block of main.yml)
     x = P(c, "get", "print one setting (dotted key under default:), or all of them")
     x.add_argument("key", nargs="?")
-    x = P(c, "set", "change settings: KEY=VALUE (VALUE is YAML), keys are under default:, e.g. msg.send_msg=true")
+    x = P(c, "set", "change settings: KEY=VALUE (VALUE is YAML; KEY:=RAW or --str keeps a string), keys are under default:, e.g. msg.send_msg=true")
     x.add_argument("pairs", nargs="+", metavar="KEY=VALUE")
+    x.add_argument("--str", dest="as_str", action="store_true", help="treat every VALUE as a plain string (no YAML parsing)")
     x = P(c, "unset", "remove settings (back to the built-in default)")
     x.add_argument("keys", nargs="+", metavar="KEY")
     x = P(c, "console", "web console options (title, language, theme)")
@@ -156,43 +165,137 @@ def _usage(msg):
     return _c().UsageError(msg)
 
 
-def _parse_pairs(items, what) -> List[Any]:
+_SEXAGESIMAL = re.compile(r"^[+-]?\d+(:\d+)+(\.\d+)?$")
+_LEADING_ZERO = re.compile(r"^[+-]?0\d+$")
+_STRINGISH = re.compile(r"^(?:0[xXoO][0-9a-fA-F]+|[+-]?\d[\d_]*_\d+|\d{4}-\d\d-\d\d|\+\d.*|[+-]?\d+\.\d*[1-9]0+)$")
+_NUM_MAPS = ("levels", "states", "bad")          # mappings whose keys are numbers (thresholds / state values)
+_NUMRE = re.compile(r"^[+-]?\d+(\.\d+)?$")
+
+
+def _type_name(v) -> str:
+    if v is None:
+        return "null"
+    return {bool: "bool", int: "int", float: "float", str: "str", list: "list", dict: "map"}.get(type(v), type(v).__name__)
+
+
+def _show_val(v) -> str:
+    return json.dumps(v, ensure_ascii=False, default=str) if isinstance(v, (dict, list)) else str(v)
+
+
+def _describe(k, v) -> str:
+    """`key=630 (int)`: what a KEY=VALUE pair was parsed into, so YAML surprises are visible."""
+    if service.SECRET_KEY_RE.search(str(k).rsplit(".", 1)[-1]) or service.SECRET_KEY_RE.search(str(k)):
+        return "%s=<hidden> (%s)" % (k, _type_name(v))        # never echo a secret value
+    return "%s=%s (%s)" % (k, _show_val(v), _type_name(v))
+
+
+def _parse_pairs(items, what, as_str=False, notes=None) -> List[Any]:
+    """KEY=VALUE (YAML value), KEY:=RAW (raw string) or, with as_str, every VALUE a plain string.
+
+    YAML 1.1 reads 10:30 as 630 and 0123 as 83: such values stay strings (a note is appended to `notes`)."""
     out = []
     for it in items:
         if "=" not in it:
             raise _usage("%s: use KEY=VALUE, got %r" % (what, it))
         k, v = it.split("=", 1)
+        raw = k.endswith(":")
+        if raw:
+            k = k[:-1]
         k = k.strip()
         if not k:
             raise _usage("%s: empty key in %r" % (what, it))
+        if raw or as_str:
+            out.append((k, v))
+            continue
+        sv = v.strip()
         try:
-            val = yaml.safe_load(v)
+            val = yaml.safe_load(v)                   # values keep the engine's YAML 1.1 reading (yes -> true); raw rule files use 1.2
         except yaml.YAMLError as ex:
-            raise _usage("%s %s: the value is not valid YAML (%s)" % (what, k, str(ex).splitlines()[0]))
+            if notes is not None:
+                notes.append("%s: %r is not valid YAML (%s): kept as a string" % (k, sv, str(ex).splitlines()[0][:80]))
+            out.append((k, v))
+            continue
+        if not isinstance(val, (str, bool)) and val is not None and (_SEXAGESIMAL.match(sv) or _LEADING_ZERO.match(sv) or _STRINGISH.match(sv)):
+            if notes is not None:
+                notes.append("%s: %s kept as a string (YAML would read it as %s); use --str or KEY:=RAW to force strings" % (k, sv, _show_val(val)))
+            val = sv
         out.append((k, val))
     return out
 
 
+def _split_key(key: str) -> List[str]:
+    """Dotted path -> parts. `\\.` and a quoted "95.5" segment keep a literal dot; `levels.95.5` is the threshold 95.5."""
+    parts, buf, quote, i = [], [], None, 0
+    while i < len(key):
+        ch = key[i]
+        if ch == "\\" and i + 1 < len(key) and key[i + 1] == ".":
+            buf.append(".")
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in "\"'" and not buf:
+            quote = ch
+        elif ch == ".":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    for j, p in enumerate(parts):
+        rest = parts[j + 1:]
+        if p in _NUM_MAPS and len(rest) >= 2 and all(r.isdigit() for r in rest):
+            return parts[:j + 1] + [".".join(rest)]
+    return parts
+
+
+def _coerce_key(container: Dict[Any, Any], p: str, parent) -> Any:
+    """The key to use in `container` for the path segment `p` (matches existing int/float keys of numeric maps)."""
+    if p in container:
+        return p
+    for k in container:
+        if str(k) == p:
+            return k
+    if parent in _NUM_MAPS and _NUMRE.match(p):
+        n = float(p)
+        for k in container:
+            if isinstance(k, (int, float)) and not isinstance(k, bool) and float(k) == n:
+                return k
+        return int(n) if n == int(n) and "." not in p else n
+    return p
+
+
 def _set_path(d: Dict[str, Any], key: str, val: Any) -> None:
-    parts = key.split(".")
+    parts = _split_key(key)
     cur = d
+    parent = None
     for p in parts[:-1]:
-        nxt = cur.get(p)
-        if not isinstance(nxt, dict):
+        kk = _coerce_key(cur, p, parent)
+        nxt = cur.get(kk)
+        if nxt is None:
             nxt = {}
-            cur[p] = nxt
+            cur[kk] = nxt
+        elif not isinstance(nxt, dict):
+            raise _usage("cannot set %s: %s is %s, not a mapping (set it to a mapping first, or --unset it)" % (key, kk, _describe(kk, nxt).split("=", 1)[1]))
         cur = nxt
-    cur[parts[-1]] = val
+        parent = p
+    cur[_coerce_key(cur, parts[-1], parent)] = val
 
 
 def _unset_path(d: Dict[str, Any], key: str) -> bool:
-    parts = key.split(".")
+    parts = _split_key(key)
     cur = d
+    parent = None
     for p in parts[:-1]:
-        cur = cur.get(p)
+        cur = cur.get(_coerce_key(cur, p, parent)) if isinstance(cur, dict) else None
         if not isinstance(cur, dict):
             return False
-    return cur.pop(parts[-1], _MISSING) is not _MISSING
+        parent = p
+    return cur.pop(_coerce_key(cur, parts[-1], parent), _MISSING) is not _MISSING
 
 
 _MISSING = object()
@@ -200,10 +303,15 @@ _MISSING = object()
 
 def _get_path(d: Dict[str, Any], key: str):
     cur: Any = d
-    for p in key.split("."):
-        if not isinstance(cur, dict) or p not in cur:
+    parent = None
+    for p in _split_key(key):
+        if not isinstance(cur, dict):
             raise service.ServiceError("not_found", "setting '%s' not found" % key)
-        cur = cur[p]
+        kk = _coerce_key(cur, p, parent)
+        if kk not in cur:
+            raise service.ServiceError("not_found", "setting '%s' not found" % key)
+        cur = cur[kk]
+        parent = p
     return cur
 
 
@@ -250,6 +358,78 @@ def _dump_yaml(obj) -> str:
 # rule
 # ======================================================================================
 
+def _find_in_doc(doc, rid):
+    seq = doc if isinstance(doc, list) else (doc.get("rules") if isinstance(doc, dict) else None)
+    for it in seq if isinstance(seq, list) else []:
+        if isinstance(it, dict) and str(it.get("id")) == rid:
+            return it
+    return None
+
+
+def _raw_rule_from_files(ctx, rid):
+    """(relative file, raw rule mapping) read straight from the YAML files, or (None, None). Works for a broken project."""
+    pd = ctx.dir
+    files = [os.path.join(pd, "main.yml")]
+    try:
+        files += [f for f in cfgmod._list_files_tolerant(pd, {}) if f not in files]
+    except Exception:
+        pass
+    for path in files:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = service.load_yaml12(fh.read())
+        except (OSError, service.YamlError):
+            continue
+        if os.path.basename(path) == "main.yml":
+            doc = doc.get("rules") if isinstance(doc, dict) else None
+        hit = _find_in_doc(doc, rid)
+        if hit is not None:
+            return os.path.relpath(path, pd), hit
+    return None, None
+
+
+def _stored_rule(ctx, rid):
+    """(info, raw): service.rule() result and the rule as written in its YAML file (only the keys the user has).
+
+    Rule.to_dict() is fully resolved, so saving it would pin every default into the file. When the file cannot be
+    read back, the resolved dict is used with every key equal to the effective rule default removed.
+    A project that does not load can still be repaired: the raw rule is read from the files."""
+    if ctx.project_or_none() is None:
+        rel, raw = _raw_rule_from_files(ctx, rid)
+        if raw is None:
+            service.rule(ctx, rid)                       # raises the project load error
+        return {"file": rel}, copy.deepcopy(raw)
+    info = service.rule(ctx, rid)
+    raw = None
+    rel = info.get("file")
+    if rel:
+        try:
+            with open(os.path.join(ctx.dir, rel), encoding="utf-8") as fh:
+                raw = _find_in_doc(service.load_yaml12(fh.read()), rid)
+        except (OSError, service.YamlError):
+            raw = None
+    if raw is None:
+        defaults = (ctx.project().settings.get("rule_defaults") or {})
+        raw = {k: v for k, v in info["rule"].items() if k in ("id", "query") or k not in defaults or defaults[k] != v}
+    return info, copy.deepcopy(raw)
+
+
+def _rule_default_enable(ctx) -> bool:
+    p = ctx.project_or_none()
+    settings = p.settings if p is not None else cfgmod.default_settings()
+    return bool((settings.get("rule_defaults") or {}).get("enable", True))
+
+
+def _band_rank_pick(bands):
+    """Most severe band of [key, sev, name] rows: highest severity rank, ties -> the most extreme (last) threshold."""
+    best = None
+    for i, b in enumerate(bands):
+        rk = (cfgmod.SEV_RANK.get(b[1], 0), i)
+        if best is None or rk >= best[0]:
+            best = (rk, b[0])
+    return best[1] if best else None
+
+
 def rule(args, ctx, o):
     K = _c()
     sub = args.sub
@@ -258,13 +438,14 @@ def rule(args, ctx, o):
         items = doc.get("rules") if isinstance(doc, dict) and "rules" in doc else (doc if isinstance(doc, list) else [doc])
         if not items or not all(isinstance(x, dict) for x in items):
             raise _usage("rule add: the file must hold one rule (a mapping), a list of rules, or a `rules:` key")
-        results, bad = [], 0
+        results, bad, codes = [], 0, set()
         for it in items:
             try:
                 res = service.rule_save(ctx, it, orig_id=None)
                 results.append({"id": res["id"], "file": res["file"], "warnings": res["warnings"]})
             except service.ServiceError as ex:
                 bad += 1
+                codes.add(ex.code)
                 results.append({"id": str(it.get("id") or ""), "error": ex.message, "details": ex.details})
         if o.json:
             o.dump(results)
@@ -278,15 +459,21 @@ def rule(args, ctx, o):
                 else:
                     o.p("rule %s created in %s" % (r["id"], r["file"]))
                     _warn_lines(o, r["warnings"])
-        return K.EXIT_ERR if bad else K.EXIT_OK
+        if not bad:
+            return K.EXIT_OK
+        return K.EXIT_USAGE if codes == {"invalid"} else K.EXIT_ERR      # validation = 3, conflicts / not applied = 2
     if sub == "edit":
-        cur = service.rule(ctx, args.id)
-        before = cur["yaml"]
+        _info, raw = _stored_rule(ctx, args.id)
+        before = cfgmod.dump_rule_yaml(raw)
         after = _edit_text(before)
         if after.strip() == before.strip():
             o.dump({"id": args.id, "changed": False}) if o.json else o.p("rule %s: no changes" % args.id)
             return K.EXIT_OK
         d = _one_rule(_load_yaml_text(after, "rule edit"))
+        if not args.force:                       # the editor window is long: did anybody else change the rule meanwhile?
+            _i2, raw2 = _stored_rule(ctx, args.id)
+            if cfgmod.dump_rule_yaml(raw2).strip() != before.strip():
+                raise service.ServiceError("conflict", "rule %s changed while you were editing; re-run `alm rule edit %s` (or use --force to overwrite)" % (args.id, args.id))
         res = service.rule_save(ctx, d, orig_id=args.id)
         if o.json:
             o.dump(res)
@@ -295,10 +482,11 @@ def rule(args, ctx, o):
             _warn_lines(o, res["warnings"])
         return K.EXIT_OK
     if sub == "set":
-        pairs = _parse_pairs(args.pairs, "rule set")
+        notes: List[str] = []
+        pairs = _parse_pairs(args.pairs, "rule set", as_str=args.as_str, notes=notes)
         if not pairs and not args.unset:
             raise _usage("rule set: give at least one KEY=VALUE or --unset KEY")
-        d = copy.deepcopy(service.rule(ctx, args.id)["rule"])
+        _info, d = _stored_rule(ctx, args.id)
         for k, v in pairs:
             _set_path(d, k, v)
         for k in args.unset:
@@ -309,6 +497,10 @@ def rule(args, ctx, o):
             o.dump(res)
         else:
             o.p("rule %s updated (%s)" % (res["id"], ", ".join([k for k, _v in pairs] + ["-" + k for k in args.unset])))
+            for k, v in pairs:
+                o.p("  " + _describe(k, v))
+            for n in notes:
+                o.p("  note: " + n)
             _warn_lines(o, res["warnings"])
         return K.EXIT_OK
     if sub in ("enable", "disable"):
@@ -330,9 +522,12 @@ def rule(args, ctx, o):
         o.dump(res) if o.json else o.p("rule %s deleted; %d open alert(s) closed silently" % (args.id, res["closed_alerts"]))
         return K.EXIT_OK
     if sub == "copy":
-        d = copy.deepcopy(service.rule(ctx, args.id)["rule"])
+        _info, d = _stored_rule(ctx, args.id)
         d["id"] = args.new_id
-        d["enable"] = bool(args.enable)
+        if bool(args.enable) == _rule_default_enable(ctx):
+            d.pop("enable", None)                    # same as the default: keep the copy minimal
+        else:
+            d["enable"] = bool(args.enable)
         res = service.rule_save(ctx, d, orig_id=None)
         if o.json:
             o.dump(dict(res, enable=bool(args.enable)))
@@ -348,11 +543,15 @@ def rule(args, ctx, o):
             o.p("imported %d, skipped %d (already exist: use --overwrite), errors %d" % (len(res["imported"]), len(res["skipped"]), len(res["errors"])))
             for e in res["errors"]:
                 o.p("  %s: %s" % (e["id"] or "?", e["error"]))
-        return K.EXIT_ERR if res["errors"] else K.EXIT_OK
+        codes = {e.get("code") for e in res["errors"]}                   # any invalid rule: 3; only conflicts: 2
+        return K.EXIT_USAGE if "invalid" in codes else (K.EXIT_ERR if codes else K.EXIT_OK)
     if sub == "send-test":
-        pv = service.rule_send_test(ctx, args.id, "", band=args.band, preview=True, kind=args.kind)
+        band = args.band
+        if band is None:                         # most severe band by severity rank, not by list order
+            band = _band_rank_pick(service.rule(ctx, args.id)["bands"])
+        pv = service.rule_send_test(ctx, args.id, "", band=band, preview=True, kind=args.kind)
         target = args.to or pv["default_target"]
-        res = pv if args.preview else service.rule_send_test(ctx, args.id, target, band=args.band, kind=args.kind)
+        res = pv if args.preview else service.rule_send_test(ctx, args.id, target, band=band, kind=args.kind)
         if o.json:
             o.dump(res)
         else:
@@ -362,7 +561,7 @@ def rule(args, ctx, o):
             else:
                 for x in res["results"]:
                     o.p("%s: %s %s" % (x["receiver"], "sent" if x["ok"] else "FAILED", x["detail"]))
-        return K.EXIT_OK if args.preview or res["sent"] else K.EXIT_ERR
+        return K.EXIT_OK if args.preview or (res["results"] and all(x["ok"] for x in res["results"])) else K.EXIT_ERR
     if sub == "export":
         project = ctx.project()
         rules = project.rules
@@ -398,8 +597,8 @@ def _one_rule(doc):
 
 def _load_yaml_text(text, what):
     try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as ex:
+        return service.load_yaml12(text)
+    except service.YamlError as ex:
         raise _usage("%s: YAML error: %s" % (what, str(ex).splitlines()[0]))
 
 
@@ -429,8 +628,8 @@ def notify(args, ctx, o):
         o.p("bot %s: %s %s" % (args.name, o.c("green", "ok") if ok else o.c("red", "FAIL"), res.get("detail") or res.get("bot_username") or ""))
         return K.EXIT_OK if ok else K.EXIT_ERR
     if sub == "rm":
-        users = service.notify_get(ctx)["used_by"].get(args.name, []) if args.kind != "contact" else []
         if not args.yes:
+            users = service.notify_delete(ctx, args.kind, args.name, dry=True)["used_by"]     # same checks as the real run
             msg = "DRY RUN - %s %s would be deleted%s. Re-run with --yes." % (args.kind, args.name, ("; in use by " + ", ".join(users) + " (the delete will be refused)") if users else "")
             o.dump({"dry_run": True, "kind": args.kind, "name": args.name, "used_by": users}) if o.json else o.p(msg)
             return K.EXIT_OK
@@ -442,10 +641,7 @@ def notify(args, ctx, o):
     section = _SECTION[args.kind]
     cur: Dict[str, Any] = {}
     if setting:
-        raw = ctx.project().notify.to_dict()[section]
-        if args.name not in raw:
-            raise service.ServiceError("not_found", "%s '%s' not found" % (args.kind, args.name))
-        v = raw[args.name]
+        v = service.notify_raw_item(ctx, args.kind, args.name)
         cur = {"members": list(v)} if args.kind == "group" else ({"value": v} if args.kind == "contact" else dict(v))
     item = dict(cur)
     if args.kind == "bot":
@@ -553,16 +749,25 @@ def _group(args, ctx, o):
         eps = [s.to_dict() for s in specs]
         if canary is None and args.rename:         # group_save drops the canary of a renamed group unless it is passed again
             canary = list((ctx.project().canary or {}).get(args.name) or [])
-        res = service.group_save(ctx, args.rename or args.name, eps, canary=canary, orig_name=args.name)
-        o.dump(res) if o.json else o.p("group %s updated" % res["name"])
+        res = service.group_save(ctx, args.rename or args.name, eps, canary=canary, orig_name=args.name, force=args.force)
+        if o.json:
+            o.dump(res)
+        else:
+            o.p("group %s updated" % res["name"])
+            if res.get("rules"):
+                o.p("  %s rules reference the old name by `groups:`: %s" % (len(res["rules"]), ", ".join(res["rules"])))
         return K.EXIT_OK
     if g == "rm":
         _specs(ctx, args.name)
         if not args.yes:
-            msg = "DRY RUN - group %s would be deleted; its alerts close silently and rules matching only this group stop evaluating. Re-run with --yes." % args.name
-            o.dump({"dry_run": True, "name": args.name}) if o.json else o.p(msg)
+            refs = list(service.group_delete(ctx, args.name, dry=True).get("rules") or [])
+            msg = "DRY RUN - group %s would be deleted; its alerts close silently and rules matching only this group stop evaluating." % args.name
+            if refs:
+                msg += " %d rule(s) reference it by `groups:` (%s): --force is required." % (len(refs), ", ".join(refs))
+            msg += " Re-run with --yes%s." % (" --force" if refs else "")
+            o.dump({"dry_run": True, "name": args.name, "rules": refs}) if o.json else o.p(msg)
             return K.EXIT_OK
-        res = service.group_delete(ctx, args.name)
+        res = service.group_delete(ctx, args.name, force=args.force)          # refused (exit 2) while rules reference it, unless --force
         o.dump(res) if o.json else o.p("group %s deleted" % args.name)
         return K.EXIT_OK
     raise _usage("endpoint group: choose add, set or rm")
@@ -587,17 +792,29 @@ def config(args, ctx, o):
         return K.EXIT_OK
     if sub == "set":
         patch: Dict[str, Any] = {}
-        for k, v in _parse_pairs(args.pairs, "config set"):
+        notes: List[str] = []
+        pairs = _parse_pairs(args.pairs, "config set", as_str=args.as_str, notes=notes)
+        for k, v in pairs:
             _set_path(patch, k, v)
         res = service.settings_save(ctx, patch)
         if o.json:
             o.dump(res)
         else:
-            o.p("settings updated: %s" % ", ".join(k for k, _v in _parse_pairs(args.pairs, "config set")))
+            o.p("settings updated: %s" % ", ".join(k for k, _v in pairs))
+            for k, v in pairs:
+                o.p("  " + _describe(k, v))
+            for n in notes:
+                o.p("  note: " + n)
             _warn_lines(o, res["warnings"])
         return K.EXIT_OK
     if sub == "unset":
         patch = {}
+        try:
+            cur = service.settings_get(ctx)["default"]
+        except service.ServiceError:             # project does not load: unset must still work to repair it
+            cur = service.settings_raw(ctx)
+        for k in args.keys:                      # validate every key first: nothing is written for an unknown one
+            _get_path(cur, k)
         for k in args.keys:
             _set_path(patch, k, None)
         res = service.settings_save(ctx, patch)

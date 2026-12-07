@@ -36,12 +36,14 @@
       var head = '<div class="card" style="margin-bottom:20px"><div class="card-head"><h3>' + T('Scrape targets') + '</h3><span class="badge b-gray">' + T('{u} / {t} up', { u: num(r.up), t: num(r.total) }) + '</span><span class="sp"></span><span class="muted" style="font-size:12.5px">' +
         (r.ts ? T('cached · {a} ago', { a: esc(fmtAgo(r.ts)) }) : T('no data cached yet')) + '</span>' + (admin() ? '<button class="btn sm" id="trefresh">' + icon('refresh') + ' ' + T('Fetch now') + '</button>' : '') + '</div>';
       var sum = r.summary.length ? '<div class="tablewrap">' + table([T('Group'), T('Job'), [T('Up / total'), 'num'], [T('Down'), 'num'], T('Watched by')], r.summary.map(function (s) {
-        return { c: [esc(s.group), esc(s.job), esc(s.up + ' / ' + s.total), s.down ? '<b style="color:var(--crit)">' + num(s.down) + '</b>' : '0', (s.watched_by || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') + (s.parent_firing ? ' <span class="badge b-crit">' + T('{n} firing', { n: num(s.parent_firing) }) + '</span>' : '') + (!(s.watched_by || []).length ? '<span class="badge b-warn">' + T('no parent rule') + '</span>' : '')] };
+        return { c: [esc(s.group), esc(s.job), esc(s.up + ' / ' + s.total), s.down ? '<b style="color:var(--crit)">' + num(s.down) + '</b>' : '0', (s.watched_by || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') + (s.parent_firing ? ' <span class="badge b-crit">' + T('{n} firing', { n: num(s.parent_firing) }) + '</span>' : '') + (!(s.watched_by || []).length ? (s.watched === null ? '<span class="badge b-gray" title="' + esc(T('unknown: rule(s) without a job matcher may apply: {ids}', { ids: (s.unscoped_rules || []).join(', ') })) + '">' + T('unknown') + '</span>' : '<span class="badge b-warn">' + T('no parent rule') + '</span>') : '')] };
       })) + '</div></div>' : '<div class="empty"><div class="big">📡</div>' + T('No targets cached yet. The engine stores them when it runs.') + '</div></div>';
-      var cov = r.coverage.filter(function (c) { return !c.watched; });
+      var cov = r.coverage.filter(function (c) { return c.watched === false; });
+      var unk = r.coverage.filter(function (c) { return c.watched === null; });
       var grid = '<div class="grid g-2"><div class="card"><div class="card-head"><h3>' + T('Down now') + '</h3></div><div class="feed">' + (down.map(function (d) { return '<div class="it"><time>' + esc(d.group) + '</time><div><b>' + esc(d.hostname || d.instance) + '</b> ' + esc(d.job) + ' · ' + esc(d.last_error || d.health) + '</div></div>'; }).join('') || '<span class="muted">' + T('Nothing is down.') + '</span>') + '</div></div>' +
         '<div class="card"><div class="card-head"><h3>' + T('Coverage') + '</h3></div>' + (cov.map(function (c) { return '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('<b>{j}</b> has no parent rule: its targets can die silently.', { j: esc(c.job) }) + '</div></div>'; }).join('') +
-          r.coverage.filter(function (c) { return c.watched; }).map(function (c) { return '<div class="banner info" style="margin-bottom:10px">' + icon('check') + '<div>' + T('<b>{j}</b> is covered by {r}.', { j: esc(c.job), r: esc(c.parent_rules.join(', ')) }) + '</div></div>'; }).join('') || (cov.length ? '' : '<span class="muted">—</span>')) + '</div></div>';
+          unk.map(function (c) { return '<div class="banner info" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('<b>{j}</b>: unknown, rule(s) without a job matcher may apply: {ids}', { j: esc(c.job), ids: esc((c.unscoped_rules || []).join(', ')) }) + '</div></div>'; }).join('') +
+          r.coverage.filter(function (c) { return c.watched; }).map(function (c) { return '<div class="banner info" style="margin-bottom:10px">' + icon('check') + '<div>' + T('<b>{j}</b> is covered by {r}.', { j: esc(c.job), r: esc(c.parent_rules.join(', ')) }) + '</div></div>'; }).join('') || ((cov.length || unk.length) ? '' : '<span class="muted">—</span>')) + '</div></div>';
       return lookupCard() + head + sum + grid;
     });
   }
@@ -55,6 +57,7 @@
       return { c: [esc(i.group), esc(i.job), '<span class="mono">' + esc(i.instance) + '</span>', i.health === 'up' ? badge('ok', T('up')) : badge('critical', i.health), '<span class="muted">' + esc(i.last_error || '') + '</span>'] };
     });
     var parents = r.parent_rules.length ? r.parent_rules.map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') :
+      r.watched === null ? '<div class="banner info" style="margin:0">' + icon('alert') + '<div>' + T('Unknown: rule(s) without a job matcher may apply: {ids}', { ids: esc((r.unscoped_rules || []).join(', ')) }) + '</div></div>' :
       '<div class="banner" style="margin:0">' + icon('alert') + '<div>' + T('No rule watches this host’s job: its targets can die silently.') + '</div></div>';
     var alerts = r.parent_alerts.length ? '<div class="muted" style="margin:10px 0 4px">' + T('Open alerts on the parent rules') + '</div>' + r.parent_alerts.map(function (a) {
       return '<div><span class="pill">' + esc(a.rule) + '</span> ' + esc(a.state) + ' · ' + esc(a.group) + '</div>'; }).join('') : '';
@@ -98,6 +101,14 @@
     if (addr && eps[0]) { var e = eps[0]; toast(e.ok ? T('{a}: ready · {ms} ms · canary {c}', { a: e.addr, ms: num(Math.round(e.latency_ms || 0)), c: (e.canary_ok == null ? '-' : e.canary_ok + '/' + e.canary_total) }) : e.addr + ': ' + (e.err || e.state), e.ok ? '' : 'err'); return; }
     toast(T('Probed {n} endpoints · {k} not ready', { n: num(eps.length), k: num(bad.length) }), bad.length ? 'err' : '');
   }
+  /* a 409 that lists rule ids (rules whose `groups` regex still points at the group): confirm, then retry with force */
+  function refsConfirm(e, title, btn, retry) {
+    if (!e || e.status !== 409 || !Array.isArray(e.details) || !e.details.length) { if (window.toast && e) toast(e.message, 'err'); return Promise.reject(e); }
+    return new Promise(function (resolve, reject) {
+      confirmBox(title, T('These rules reference the group through <span class="mono">groups</span>:') + '<div style="margin:8px 0">' + e.details.map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') + '</div>' + T('They will stop matching it.'),
+        function () { retry().then(resolve, reject); }, btn);
+    });
+  }
   function grpForm(g) {
     var ed = !!g;
     formModal({ title: ed ? T('Edit group · {n}', { n: g.name }) : T('Add datasource group'), banner: T('A group is a set of <b>replicas of the same Prometheus</b>. Different clusters belong in different groups.'),
@@ -110,7 +121,8 @@
         var can = (v.canary || '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
         var eps = ed ? g.endpoints.map(function (e) { return epPayload(e); }) : v.eps.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).map(function (a) { return { addr: a }; });
         var body = { name: v.name, endpoints: eps, canary: can };
-        return act(ed ? API.put('/api/endpoints/groups/' + API.enc(g.name), body) : API.post('/api/endpoints/groups', body), T('Group saved · hot reloaded'), function () { closeAll(); refreshPanel(); });
+        var save = function (force) { return ed ? API.put('/api/endpoints/groups/' + API.enc(g.name), force ? Object.assign({ force: true }, body) : body, { quiet: true }) : API.post('/api/endpoints/groups', body); };
+        return act(save(false).catch(function (e) { return refsConfirm(e, T('Rename group “{g}”?', { g: g.name }), T('Rename anyway'), function () { return save(true); }); }), T('Group saved · hot reloaded'), function () { closeAll(); refreshPanel(); });
       } });
   }
   function epForm(g, e) {
@@ -156,7 +168,7 @@
         if (k === 'probe') { API.post('/api/endpoints/probe', { group: g.name }).then(function (r) { probeToast(r); }); return; }
         if (k === 'addep') return epForm(g); if (k === 'editg') return grpForm(g);
         if (k === 'delg') return confirmBox(T('Delete group “{g}”?', { g: g.name }), T('Open alerts of this group are closed <b>silently</b> and its state is dropped. History is kept.') + '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Rules whose <span class="mono">groups</span> regex matched it will simply stop matching.') + '</div></div>',
-          function () { act(API.del('/api/endpoints/groups/' + API.enc(g.name)), T('Group deleted'), refreshPanel); });
+          function () { act(API.del('/api/endpoints/groups/' + API.enc(g.name), {}, { quiet: true }).catch(function (e) { return refsConfirm(e, T('Delete group “{g}”?', { g: g.name }), T('Delete anyway'), function () { return API.del('/api/endpoints/groups/' + API.enc(g.name), { force: true }); }); }), T('Group deleted'), refreshPanel); });
       }
       if (tr) {
         var ep = g.endpoints.filter(function (x) { return x.addr === tr.dataset.ep; })[0], what = a ? a.dataset.act : (admin() ? 'edit' : '');

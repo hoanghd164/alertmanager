@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import threading
@@ -20,7 +21,16 @@ MIN_LEN = 12
 MAX_LEN = 256
 MAX_FAILS = 5
 LOCK_SECONDS = 60
+log = logging.getLogger("alm.auth")
 ROLES = ("admin", "viewer")
+
+
+def clean_for_log(v, n: int = 64) -> str:
+    """Printable, bounded repr of a client-supplied string for logs/audit (control characters removed: no log forging)."""
+    t = "".join(c if c.isprintable() else "?" for c in str(v))
+    if re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", t):       # an ordinary user name stays readable
+        return t
+    return repr(t[:n] + ("..." if len(t) > n else ""))
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
 
 
@@ -85,7 +95,8 @@ def ensure_default_admin(db) -> bool:
 
 
 class Throttle(object):
-    """In-memory login throttling: MAX_FAILS consecutive failures lock a key (user or ip) for LOCK_SECONDS.
+    """In-memory login throttling: MAX_FAILS consecutive failures lock a key (pair / user / ip) for LOCK_SECONDS
+    (`kind_limits` can give a kind its own threshold, lock time and window; lock time 0 = counting only, never locks).
 
     Memory is bounded: at most `max_keys` keys PER KIND (user / ip). Expired locks and idle keys are swept at most every `sweep_s`
     seconds (amortised O(1) per failure, never a full scan per request). When a kind is full and nothing could be swept, NEW keys are
@@ -93,13 +104,15 @@ class Throttle(object):
     from the per-user ones). Keys already tracked, including locked ones, are never evicted early."""
 
     def __init__(self, max_fails: int = MAX_FAILS, lock_s: int = LOCK_SECONDS, clock=time.time, window_s: int = 900,
-                 max_keys: int = 50000, sweep_s: float = 30.0):
+                 max_keys: int = 50000, sweep_s: float = 30.0, kind_limits: Optional[Dict[str, Tuple[int, float, float]]] = None):
         self.max_fails, self.lock_s, self.clock, self.window_s = max_fails, lock_s, clock, window_s
+        self.kind_limits = dict(kind_limits or {})      # kind -> (max_fails, lock_s, window_s) overriding the defaults
         self.max_keys, self.sweep_s = max_keys, sweep_s
         self._lock = threading.Lock()
         self._d: Dict[Tuple[str, str], List[float]] = {}      # (kind, key) -> [fails, locked_until, last_fail_ts]
         self._n: Dict[str, int] = {}                          # kind -> number of tracked keys
         self._last_sweep = 0.0
+        self._spray: List[str] = []                           # users whose counter crossed its threshold (counting kinds), not yet reported
 
     def _drop(self, k) -> None:
         if self._d.pop(k, None) is not None:
@@ -109,8 +122,11 @@ class Throttle(object):
         if now - self._last_sweep < self.sweep_s:
             return
         self._last_sweep = now
-        for k in [k for k, v in self._d.items() if (v[1] and v[1] <= now) or (not v[1] and now - v[2] > self.window_s)]:
+        for k in [k for k, v in self._d.items() if (v[1] and v[1] <= now) or (not v[1] and now - v[2] > self._lim(k[0])[2])]:
             self._drop(k)
+
+    def _lim(self, kind: str) -> Tuple[int, float, float]:
+        return self.kind_limits.get(kind) or (self.max_fails, self.lock_s, self.window_s)
 
     def locked(self, kind: str, key: str) -> float:
         """Seconds left on the lock (0 = free)."""
@@ -135,23 +151,50 @@ class Throttle(object):
                     return
                 e = self._d[(kind, key)] = [0, 0.0, now]
                 self._n[kind] = self._n.get(kind, 0) + 1
-            if not e[1] and now - e[2] > self.window_s:   # failures older than the window do not add up
+            mx, lock_s, win = self._lim(kind)
+            if not e[1] and now - e[2] > win:             # failures older than the window do not add up
                 e[0] = 0
             e[2] = now
             e[0] += 1
-            if e[0] >= self.max_fails:
-                e[1] = now + self.lock_s
+            if e[0] >= mx:
                 e[0] = 0
+                if lock_s > 0:
+                    e[1] = now + lock_s
+                else:                                         # counting kind: never locks, only reports
+                    if len(self._spray) < 1000:
+                        self._spray.append(key)
+                    log.warning("possible password spraying on %s (%d failed logins in %ds from many sources)", clean_for_log(key), mx, int(win))
+
+    def pop_spray(self) -> List[str]:
+        """Users that reached the spraying threshold since the last call (the caller records an audit event)."""
+        with self._lock:
+            out, self._spray = self._spray, []
+        return out
 
     def ok(self, kind: str, key: str) -> None:
         with self._lock:
             self._drop((kind, key))
 
+    def ok_user(self, name: str) -> None:
+        """Forget every counter of a user (the global one and all (user, ip) pairs): admin unlock."""
+        with self._lock:
+            for k in [k for k in self._d if (k[0] == "user" and k[1] == name) or (k[0] == "pair" and k[1].split("\0", 1)[0] == name)]:
+                self._drop(k)
+
     def reset(self) -> None:
         with self._lock:
             self._d.clear()
             self._n.clear()
+            self._spray = []
             self._last_sweep = 0.0
 
 
-THROTTLE = Throttle()
+# "pair" = (user, ip): 5 failures lock only that pair, so a remote attacker cannot lock the real admin out from his own address.
+# "user" = per-user failure COUNTER only (lock time 0): crossing 50 failures in 10 minutes logs a warning and queues an audit entry
+# ("possible password spraying"), but never locks, so a remote attacker cannot lock the real admin out from many addresses.
+# "ip" = one address spraying many users.
+THROTTLE = Throttle(kind_limits={"user": (50, 0.0, 600.0)})
+
+
+def pair_key(name: str, ip: Optional[str]) -> str:
+    return "%s\0%s" % (name, ip or "")

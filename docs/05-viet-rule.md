@@ -270,6 +270,8 @@ rules:
     match_on: [hostname]
 ```
 
+- Lint báo **lỗi** khi một label của `match_on` nằm trong `drop_labels` của con hoặc của cha (đang bật): label đó bị
+  bỏ trước khi so khớp nên cha không bao giờ khớp. Rule `enable: false` không bị hai kiểm tra lint này.
 - `match_on` là các label **có mặt ở cả hai rule** (sau `drop_labels`). Thiếu `match_on`: một series cha giữ
   **mọi** series con cùng group (lint cảnh báo).
 - Nếu series con thiếu một label của `match_on` thì không bị hold.
@@ -278,7 +280,10 @@ rules:
 
 ## 9. Notify, contacts, runbook
 
-`notify` là tên **receiver hoặc group** trong `notify.yml` ([10](10-notify.md)). Có hai dạng:
+`notify` là tên **receiver hoặc group** trong `notify.yml` ([10](10-notify.md)). Có hai dạng
+(dạng chuỗi là đích duy nhất của rule, không hợp nhất với `rule_defaults.notify`; export/import và web editor giữ
+đúng dạng chuỗi khi lưu lại. Web editor giữ NGUYÊN các key khác của map gốc như `info`/`warning`/`error`, chỉ áp phần
+`default`/`critical` người dùng chọn; bỏ trống cả hai thì key `notify` bị bỏ khỏi rule để kế thừa `rule_defaults.notify`):
 
 ```yaml
 # example: rule
@@ -352,11 +357,13 @@ Mặc định lấy từ `notify_band_change`. Timeline: [07 §3](07-co-che-canh
 
 Lỗi (chặn nạp config): thiếu `id`/`query`; `id` sai định dạng hoặc trùng; `levels` rỗng/trùng ngưỡng; thiếu `unit`
 ở rule levels; states không có state xấu; `notify` thiếu hoặc trỏ tên không tồn tại; `depends_on` sai/vòng;
-regex `groups`/`overrides.match` sai; `when: !=` hoặc `==` (đã bỏ, dùng `states`).
+regex `groups`/`overrides.match` sai; `when: !=` hoặc `==` (đã bỏ, dùng `states`); `notify` dạng mapping không có
+`default` mà rule có severity chưa được khai; `match_on` nằm trong `drop_labels` (rule có `depends_on`).
 
 Cảnh báo: khoá lạ; query kết thúc bằng filter ngưỡng; `on_absent: resolve`; `for`/`every` không khớp; `every`
 < `interval`; `hysteresis` ≥ khoảng cách ngưỡng; `depends_on` không có `match_on`; placeholder lạ; contact lạ;
-`groups` không khớp group nào.
+`groups` không khớp group nào; cha của `depends_on` bị tắt hoặc `groups` không giao nhau với con; thứ tự severity ngược
+với ngưỡng (vd `when: <` với `20: critical, 10: warning`).
 
 ## 14. Kiểm rule bằng CLI và web
 

@@ -56,7 +56,14 @@ var ICONS = {
   window.fmtAgo = function (ts) { return ts ? window.fmtDur(Date.now() / 1000 - Number(ts)) : '—'; };
   window.fmtVal = function (v) { if (v === null || v === undefined) return '—'; var n = Number(v); return isFinite(n) ? String(Math.round(n * 1000) / 1000) : esc(v); };
   window.toLocalInput = function (ts) { var d = new Date(Number(ts) * 1000); return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
-  window.parseLocalInput = function (s) { var m = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)$/.exec(String(s || '').trim()); return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime() / 1000 : null; };
+  /* Strict: the Date is built, then year/month/day/hour/minute are compared back with the typed components. A rolled-over date
+     (2026-02-31 -> 03-03) or a nonexistent DST time (hour skipped by the clock change) differs and gives null = format error. */
+  window.parseLocalInput = function (s) {
+    var m = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)$/.exec(String(s || '').trim()); if (!m) return null;
+    var d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+    if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3] || d.getHours() !== +m[4] || d.getMinutes() !== +m[5]) return null;
+    return d.getTime() / 1000;
+  };
 
   /* ---------------- theme ---------------- */
   var q = new URLSearchParams(location.search), root = document.documentElement;
@@ -279,7 +286,7 @@ var ICONS = {
     });
     document.addEventListener('keydown', function (e) {
       if (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { e.preventDefault(); document.getElementById('gsearch').focus(); }
-      if (e.key === 'Escape') closeAll();
+      if (e.key === 'Escape' && !document.querySelector('.hx.open')) closeAll();   /* an open help popover takes the first Escape (see closeQ): typed form data survives one press */
     });
     // engine status in the sidebar card + firing count in the nav
     API.get('/api/status', null, { quiet: true }).then(function (s) {
@@ -360,6 +367,7 @@ var ICONS = {
   };
   /* formModal fields keep their EN label in x.label (already translated by T); look the help up by the untranslated key x.hk or by label */
   window.FH_LOOKUP = function (x) {
+    if (x.nohelp) return '';                       /* explicit opt-out: the label only looks like a documented key */
     var h = FH[x.hk || x.label];
     if (!h) { for (var k in FH) { if (T(k) === x.label) { h = FH[k]; break; } } }
     return h ? qlabel(esc(x.label), h[0], h[1], true) : '';

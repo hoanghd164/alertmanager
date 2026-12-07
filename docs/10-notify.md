@@ -58,12 +58,18 @@ khử trùng lặp, giữ thứ tự (`NotifyConfig.resolve`).
 | Topic | `topic_id` ⇒ `message_thread_id`. `chat_id` là của supergroup (có bật Topics), không phải của topic |
 | Parse mode | `msg.form_msg`: `markdown` (tin gói trong khối ```` ``` ````, parse_mode `Markdown`; dấu backtick trong nội dung đổi thành `ˋ`), `html` (gói `<pre>`, escape `< > &`, parse_mode `HTML`), `text` (không parse_mode) |
 | Tin dài | giới hạn 4096 **đơn vị UTF-16** (emoji = 2) **sau khi gói**; tách theo dòng thành nhiều tin liên tiếp, dòng quá dài bị cắt cứng; log `ok (N parts)` |
-| 429 | đọc `retry_after`, chờ (tối đa 60 s), thử lại; tối đa 3 lần/tin; đếm `rate_limited` |
+| 429 | đọc `retry_after`, chờ (tối đa 60 s), thử lại; tối đa 3 lần/tin; đếm `rate_limited`. Nếu vẫn 429, tin được xếp lại với `retry_at = now + max(backoff, retry_after)` (không cắt 60 s) |
+| HTTP 200 body lạ | body không phải JSON `{"ok": true, ...}` (proxy, captive portal, trang HTML) **không** tính là đã gửi: lỗi tạm thời, thử lại |
+| 400 `can't parse entities` | thử lại **một lần** dạng plain text (bỏ parse_mode) rồi mới bỏ |
+| 400 `migrate_to_chat_id` | nhóm đã nâng cấp thành supergroup: log/`last_error` ghi `chat_id` mới cần đặt |
+| 407/408 | thử lại như 5xx |
 | 400/401/403/404 | **không** thử lại; `description` của Telegram được giữ trong `last_error`. Gặp thường: `chat not found` (sai `chat_id`/bot chưa vào nhóm), `message thread not found` (sai `topic_id`), `Unauthorized` (token sai), `Forbidden: bot was kicked` |
-| 5xx / mạng / timeout | kênh thử 3 lần (chờ 1 s rồi 2 s); nếu vẫn lỗi, **tin được xếp lại** và thử tiếp với backoff 5/10/20/40/60 s cho tới khi quá `msg.queue_max_age_seconds` (mặc định 900 s) rồi mới bỏ (`dropped`). Tin còn được ghi vào bảng `outbox` của SQLite trước khi gửi: engine restart/crash thì tin chưa xác nhận được gửi lại (at-least-once: có thể lặp, không mất). `stats().retried` đếm số lần xếp lại |
+| 5xx / mạng / timeout | kênh thử 3 lần (chờ 1 s rồi 2 s); nếu vẫn lỗi, **tin được xếp lại** và thử tiếp với backoff 5/10/20/40/60 s cho tới khi quá `msg.queue_max_age_seconds` (mặc định 900 s) rồi mới bỏ (`dropped`). Tin còn được ghi vào bảng `outbox` của SQLite trước khi gửi: engine restart/crash thì tin chưa xác nhận được gửi lại (at-least-once: có thể lặp, không mất). `stats().retried` đếm số lần xếp lại. Tin nhiều phần: nhớ số phần đã gửi, lần thử lại gửi tiếp từ phần chưa gửi (không lặp; số phần đã gửi chỉ nằm trong RAM, sau restart gửi lại từ đầu). Lỗi không thể thử lại ở phần k: log ERROR ghi rõ các phần bị mất. Khi engine đang tắt mà lỗi tạm thời: tin **giữ nguyên trong outbox** (ghi `kept in outbox`), gửi lại ở lần khởi động sau. Hàng đợi đầy (`queue_max_size`): bỏ tin ưu tiên thấp cũ nhất trước (reminder, improving, flapping, severity info), không có thì bỏ tin cũ nhất; Resolved/critical mới không bị bỏ khi còn tin thấp hơn |
 | Proxy | `channels.<ch>.proxy`: `default` dùng `telegram_proxies` (`enable: true` + `ipaddr` + `port`), `none` tắt, URL dùng URL đó. Session `trust_env=False` (biến `HTTP_PROXY` của môi trường **không** có tác dụng) |
-| Token | không bao giờ vào log, exception, API: chuỗi `bot<digits>:<secret>` được che thành `bot<token>`; log của `urllib3` cũng bị lọc |
-| Pacing | token bucket mỗi (channel, chat_id) theo `msg.per_chat_rate`; xem [08 §5](08-chong-spam.md#5-pacing-theo-chat) |
+| Token | không bao giờ vào log, exception, API: chuỗi `bot<digits>:<secret>` được che thành `bot<token>`; log của `urllib3`/`requests` và traceback của `log.exception` cũng bị lọc (bộ lọc gắn ở mọi handler) |
+| Pacing | token bucket mỗi (channel, chat_id) theo `msg.per_chat_rate` (burst tối đa 10, mỗi phần của tin dài tốn 1 token); xem [08 §5](08-chong-spam.md#5-pacing-theo-chat) |
+
+Tin dài chia nhiều phần: `sent_parts` đi kèm chữ ký của cách chia (form_msg + nội dung các phần). Nếu cấu hình/khởi động lại làm cách chia đổi (hoặc hàng cũ không có chữ ký), tin gửi lại từ phần 1 (chấp nhận trùng hơn là mất). Token pacing của phần chưa gửi được hoàn lại khi lần gửi lỗi. `stop()` chỉ chờ các tin đến hạn; tin hẹn retry vẫn nằm trong outbox.
 
 Body thật mà kênh Telegram gửi (sinh bằng code `TelegramChannel.send` với transport giả, token không nằm trong body):
 
@@ -95,7 +101,7 @@ POST /bot<token>/sendMessage
 ## 4. Tin test
 
 `Notifier.send_test(target, text)` gửi `[TEST] <text>` tới receiver hoặc group, trả về `(receiver, ok, detail)` cho từng
-receiver, **luôn gửi thật** kể cả khi `send_msg: false` (công tắc đó chỉ chặn cảnh báo của engine). Kiểm tra token bằng `getMe` (`channels.telegram.getMe`).
+receiver, **luôn gửi thật** kể cả khi `send_msg: false` (công tắc đó chỉ chặn cảnh báo của engine). Tin test chờ pacing và cùng khoá theo chat với hàng đợi, tối đa 30 s; 429 chỉ chờ tối đa 10 s rồi báo lỗi (không treo request web). Kiểm tra token bằng `getMe` (`channels.telegram.getMe`).
 
 CLI: `alm notify list` (bot — token che —, receiver, group, contact), `alm notify show NAME` (kèm rule đang dùng), `alm notify test NAME [--message TEXT]` (gửi tin `[TEST]` thật
 tới receiver hoặc group; exit 2 nếu có receiver lỗi). Web: trang Notify có nút **Send test** và **Check (getMe)** cho bot; Test lab → *Send a [TEST] message*. Token không bao giờ hiện lại sau khi lưu

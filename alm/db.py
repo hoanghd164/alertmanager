@@ -13,7 +13,15 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .statemachine import Entry
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
+CONTROL_MAX_AGE_S = 600          # a 'new' control row older than this is never executed (it would run after a restart)
+EVENTS_PRUNE_EVERY = 1000        # inserted event rows between two retention checks
+LOOPS_PRUNE_EVERY = 100          # add_loop calls between two retention checks
+EVENTS_SLACK = 20000             # rows above KEEP tolerated before a prune (same semantics as before)
+LOOPS_SLACK = 500
+ENDPOINT_EVENTS_KEEP = 50000     # endpoint_events retention (newest rows kept)
+ENDPOINT_EVENTS_SLACK = 5000
+ENDPOINT_EVENTS_PRUNE_EVERY = 1000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -50,6 +58,39 @@ CREATE TABLE IF NOT EXISTS outbox(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, receiver TEXT, text TEXT, kind TEXT, rule_id TEXT, severity TEXT, tag TEXT);
 """
 
+
+
+def _add_column(conn, table, column, decl):
+    """Idempotent ALTER TABLE ... ADD COLUMN (for use inside migrations)."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+    if column not in cols:
+        try:
+            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" not in str(e).lower():     # another process added it between the check and the ALTER
+                raise
+
+
+def _m3_endpoint_events_ts_index(conn):
+    conn.execute("CREATE INDEX IF NOT EXISTS endpoint_events_ts ON endpoint_events(ts)")
+
+
+def _m4_outbox_sent_parts(conn):
+    _add_column(conn, "outbox", "sent_parts", "INTEGER DEFAULT 0")
+
+
+def _m5_outbox_sent_sig(conn):
+    _add_column(conn, "outbox", "sent_sig", "TEXT")
+
+
+# Ordered (target_version, fn(conn)). Each fn MUST be idempotent. SCHEMA above describes the CURRENT shape for new databases;
+# a migration is how an OLD database reaches it. Never reference a migrated column/index from SCHEMA itself (old DBs run SCHEMA first).
+_MIGRATIONS = [
+    (3, _m3_endpoint_events_ts_index),
+    (4, _m4_outbox_sent_parts),
+    (5, _m5_outbox_sent_sig),
+]
+
 EP_COLS = ("state", "last_ok", "fails", "latency_ms", "ewma_ms", "canary_ok", "canary_total", "disabled_until", "ok_streak",
            "leader_since", "updated")
 EVENTS_KEEP = 200000
@@ -61,6 +102,9 @@ class Db(object):
         self.path = path
         self.readonly = readonly
         self._lock = threading.RLock()
+        self._ev_pending = EVENTS_PRUNE_EVERY      # check retention on the first insert after open
+        self._loop_calls = LOOPS_PRUNE_EVERY - 1
+        self._epev_pending = ENDPOINT_EVENTS_PRUNE_EVERY
         if readonly:
             if not os.path.exists(path):
                 raise IOError("database not found: %s (engine never ran, or wrong --project)" % path)
@@ -84,7 +128,29 @@ class Db(object):
             if ver > SCHEMA_VERSION:
                 raise RuntimeError("database schema %d is newer than this program (%d)" % (ver, SCHEMA_VERSION))
             self.conn.executescript(SCHEMA)
-            self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+            for target, fn in sorted(_MIGRATIONS, key=lambda m: m[0]):
+                if target <= ver:
+                    continue
+                # Engine, web and CLI may start together: every migration runs in its own write transaction and re-reads the
+                # version inside it, so the loser of the race sees the winner's result and skips.
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = self.conn.execute("PRAGMA user_version").fetchone()[0]
+                    if cur < target:
+                        fn(self.conn)
+                        self.conn.execute("PRAGMA user_version=%d" % target)
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self.conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                    self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
 
     def close(self):
         with self._lock:
@@ -201,9 +267,12 @@ class Db(object):
             return
         self._tx(lambda c: c.executemany(
             "INSERT INTO events(ts,kind,rule_id,grp,skey,severity,title,message,labels,value,receivers) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows))
-        n = self.q1("SELECT COUNT(*) FROM events")[0]
-        if n > EVENTS_KEEP + 20000:
-            self.x("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", (EVENTS_KEEP,))
+        self._ev_pending += len(rows)
+        if self._ev_pending >= EVENTS_PRUNE_EVERY:      # cheap bound: MAX(id) is O(1), no COUNT(*) scan
+            self._ev_pending = 0
+            mx = self.q1("SELECT MAX(id) FROM events")[0] or 0
+            if mx > EVENTS_KEEP + EVENTS_SLACK:
+                self.x("DELETE FROM events WHERE id <= ?", (mx - EVENTS_KEEP,))
 
     def recent_events(self, limit=100, kind=None, rule_id=None, grp=None, since=None, before_id=None):
         w, a = [], []
@@ -223,9 +292,12 @@ class Db(object):
     def add_loop(self, ts, dur, rules, queries, series, firing, sent, failed_q, lag):
         self.x("INSERT INTO loops(ts,dur,rules,queries,series,firing,sent,failed_q,lag) VALUES(?,?,?,?,?,?,?,?,?)",
                (ts, dur, rules, queries, series, firing, sent, failed_q, lag))
-        n = self.q1("SELECT COUNT(*) FROM loops")[0]
-        if n > LOOPS_KEEP + 500:
-            self.x("DELETE FROM loops WHERE id <= (SELECT MAX(id) FROM loops) - ?", (LOOPS_KEEP,))
+        self._loop_calls += 1
+        if self._loop_calls >= LOOPS_PRUNE_EVERY:
+            self._loop_calls = 0
+            mx = self.q1("SELECT MAX(id) FROM loops")[0] or 0
+            if mx > LOOPS_KEEP + LOOPS_SLACK:
+                self.x("DELETE FROM loops WHERE id <= ?", (mx - LOOPS_KEEP,))
 
     def recent_loops(self, limit=100):
         return [dict(r) for r in self.q("SELECT * FROM loops ORDER BY id DESC LIMIT ?", (int(limit),))]
@@ -251,7 +323,15 @@ class Db(object):
         with self._lock:
             cur = self.conn.execute("INSERT INTO endpoint_events(ts,grp,from_ep,to_ep,reason,detail,notified) VALUES(?,?,?,?,?,?,?)",
                                     (ts, grp, from_ep, to_ep, reason, detail, int(notified)))
-            return cur.lastrowid
+            rid = cur.lastrowid
+            self._epev_pending += 1
+            if self._epev_pending >= ENDPOINT_EVENTS_PRUNE_EVERY:
+                self._epev_pending = 0
+                n = self.conn.execute("SELECT COUNT(*) FROM endpoint_events").fetchone()[0]
+                if n > ENDPOINT_EVENTS_KEEP + ENDPOINT_EVENTS_SLACK:
+                    self.conn.execute("DELETE FROM endpoint_events WHERE id <= (SELECT id FROM endpoint_events ORDER BY id DESC "
+                                      "LIMIT 1 OFFSET ?)", (ENDPOINT_EVENTS_KEEP,))
+            return rid
 
     def bump_stats(self, grp, ep, day, probes=0, ok=0, leader_secs=0.0, nodata=0, switches=0, lat_sum=0.0, lat_n=0):
         with self._lock:
@@ -317,7 +397,13 @@ class Db(object):
             cur = self.conn.execute("INSERT INTO control(ts,kind,args,status) VALUES(?,?,?, 'new')", (now or time.time(), kind, json.dumps(args or {})))
             return cur.lastrowid
 
-    def control_poll(self):
+    def control_poll(self, now=None):
+        """Pending requests. Rows still 'new' after CONTROL_MAX_AGE_S are marked 'expired' and never returned (an engine that was
+        down must not replay old state_reset/prune requests when it comes back)."""
+        cutoff = (now if now is not None else time.time()) - CONTROL_MAX_AGE_S
+        stale = self.q("SELECT id FROM control WHERE status='new' AND ts<?", (cutoff,))
+        for r in stale:
+            self.control_done(r[0], {"error": "expired: not executed within %ds" % CONTROL_MAX_AGE_S}, status="expired", now=now)
         return [dict(r, args=json.loads(r["args"] or "{}")) for r in self.q("SELECT * FROM control WHERE status='new' ORDER BY id")]
 
     def control_done(self, cid, result, status="done", now=None):
@@ -376,6 +462,11 @@ class Db(object):
 
     def outbox_del(self, oid):
         self.x("DELETE FROM outbox WHERE id=?", (int(oid),))
+
+    def outbox_set_parts(self, oid, parts, sig=None):
+        """Record how many chunks of a multi-chunk message were delivered (so a restart resumes after them) and, optionally, a
+        signature of the chunking they belong to (`sent_sig`; NULL when the caller passes none)."""
+        self.x("UPDATE outbox SET sent_parts=?, sent_sig=? WHERE id=?", (int(parts), sig, int(oid)))
 
     def outbox_load(self, min_ts):
         self.x("DELETE FROM outbox WHERE ts<?", (min_ts,))             # older than the TTL: stale news

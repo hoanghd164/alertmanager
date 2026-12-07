@@ -268,7 +268,8 @@ loop  t       value  band  state        messages
 ## 5. Flapping
 
 Flapping = cùng series Resolved rồi xấu lại trong `flapping.window_seconds`. Khi có Resolved (và
-`window_seconds > 0`), entry chuyển `closed` và được giữ `window_seconds`.
+`window_seconds > 0`), entry chuyển `closed` và được giữ `window_seconds`. Chỉ reopen sau một episode **ngắn**
+(≤ `window_seconds`) mới tính vào `flaps`; nếu episode trước kéo dài hơn window thì đó là sự cố thật và bộ đếm về 0.
 
 ```mermaid
 flowchart TD
@@ -603,8 +604,10 @@ Sau khi state machine ra event, engine áp dụng:
   đếm `hits`. Áp dụng cho `alert, band_up, band_down, improving, nodata, reminder, flapping, flap_muted`.
   **Resolved không bị silence**, nhưng nếu alert đã bị nuốt thì entry `announced = false` ⇒ Resolved không gửi.
 - **Pause** (`control pause`): giống silence cho mọi event (`muted by pause`); engine vẫn đánh giá và ghi state.
-- Hệ quả (đọc từ code, `engine.py`): alert bị silence/pause nuốt **không được gửi lại** khi hết silence nếu
-  band không đổi; chỉ một `band_up` sau đó mới báo (như alert đầu). Resolved của episode đó cũng không gửi.
+- Alert bị silence/pause nuốt được đánh dấu `swallowed`: khi silence hết hiệu lực (hoặc engine `resume`) mà series vẫn
+  firing, engine gửi **đúng một** `alert` bình thường ở vòng đánh giá kế tiếp rồi đánh dấu đã báo (reminder/Resolved
+  hoạt động lại). Chỉ báo khi series đang xấu thật ở vòng đó (không đang recovery/absent); nếu đã hồi phục khi mute kết thúc thì entry tự biến mất, không có alert và không có Resolved. Entry baseline-quiet (`silence_existing`) không thuộc nhóm này: vẫn chỉ báo khi xấu hơn.
+- Trạng thái `pause` được lưu trong DB (`meta.paused`) nên sống sót qua restart engine.
 - `msg.send_msg: false`: tin vẫn được render và đếm, nhưng không gửi.
 
 ## 12. Bảng quy tắc ngữ nghĩa

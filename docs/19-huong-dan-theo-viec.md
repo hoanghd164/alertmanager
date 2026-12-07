@@ -90,7 +90,7 @@ Rule có lỗi lint thì không được ghi (`-v` xem từng lỗi). Cú pháp 
 |---|---|
 | **Rules** → bấm rule (hoặc menu **Edit**) → sửa → **Save changes** | `alm rule set mem-used for=5m`<br>`alm rule set mem-used 'levels={75: warning, 90: critical}'`<br>`alm rule set mem-used notify.default=escalate`<br>`alm rule edit mem-used` (mở trình soạn thảo, cần `$EDITOR`) |
 
-`rule set KEY=VALUE`: VALUE là YAML, khoá lồng nhau dùng dấu chấm; `--unset KEY` để bỏ một khoá. Đổi `id`: `alm rule set mem-used id=mem-pct` (rule đang được rule khác `depends_on` thì không đổi tên được).
+`rule set KEY=VALUE`: VALUE là YAML, khoá lồng nhau dùng dấu chấm; `--unset KEY` để bỏ một khoá; `KEY:=RAW` hoặc `--str` giữ giá trị là chuỗi (`10:30`, `0123`); chỉ các khoá đang có trong file được ghi lại, default không bị ghim. Đổi `id`: `alm rule set mem-used id=mem-pct` (rule đang được rule khác `depends_on` thì không đổi tên được).
 
 `every` là chu kỳ chạy của rule và **không nhanh hơn** `interval` của engine (30 s); `for` được đổi thành số mẫu liên tiếp. Chi tiết: [05 §6](05-viet-rule.md).
 
@@ -173,7 +173,7 @@ Các khoá nằm ở khối `default:` của `main.yml` ([04](04-cau-hinh.md)); 
 
 | Web | CLI |
 |---|---|
-| **Logs**: chọn nguồn Engine / Supervisor / Web, lọc mức, tìm (regex), **Live tail** | `alm logs engine -n 100`<br>`alm logs engine --level warning --grep telegram`<br>`alm logs web -f` (theo dõi) |
+| **Logs**: chọn nguồn Engine / Supervisor / Web, lọc mức, tìm (chuỗi con, không phân biệt hoa/thường), **Live tail** | `alm logs engine -n 100`<br>`alm logs engine --level warning --grep telegram`<br>`alm logs web -f` (theo dõi) |
 
 Nguồn `supervisor` và `web` cũng ra journald: `journalctl -u alm-supervisor -u alm-web`.
 
@@ -197,7 +197,7 @@ alm user lock linh ; alm user unlock linh
 alm user del linh --yes
 ```
 
-Mật khẩu ≥ 12 ký tự, có chữ hoa, chữ thường và chữ số, không phải `admin` hay tên user; không bao giờ nhập trên dòng lệnh. Đăng nhập sai 5 lần thì khoá 60 giây.
+Mật khẩu ≥ 12 ký tự, có chữ hoa, chữ thường và chữ số, không phải `admin` hay tên user; không bao giờ nhập trên dòng lệnh. Đăng nhập sai 5 lần thì khoá 60 giây cho **cặp (user, IP)** đó và cho **IP** đó (không khoá cả tài khoản, để kẻ ngoài không khoá được admin thật); đăng nhập đúng không xoá bộ đếm theo IP, bộ đếm này tự hết hạn theo cửa sổ.
 
 ## 18. Nhiều project
 

@@ -14,7 +14,7 @@
       '<div class="field"><label for="u">' + T('Username') + '</label><input type="text" id="u" autocomplete="username" autofocus></div>' +
       '<div class="field"><label for="p">' + T('Password') + '</label><input type="password" id="p" autocomplete="current-password"></div>' +
       '<button class="btn primary" id="go" style="height:46px;justify-content:center">' + T('Sign in') + '</button>' +
-      '<div class="banner info">' + icon('lock') + '<div><b>' + T('Too many attempts?') + '</b> ' + T('After 5 failed logins the account is locked for 60 s.') + '</div></div>' +
+      '<div class="banner info">' + icon('lock') + '<div><b>' + T('Too many attempts?') + '</b> ' + T('After 5 failed logins that user from that address, and that address itself, are locked for 60 s.') + '</div></div>' +
       '<div class="row" style="justify-content:center;gap:8px;margin-top:4px"><button type="button" class="chip ' + (lang === 'en' ? 'on' : '') + '" data-l="en">EN</button><button type="button" class="chip ' + (lang === 'vi' ? 'on' : '') + '" data-l="vi">VI</button><button type="button" class="chip" id="th">' + T('Theme') + '</button></div></form></section></div>';
     var msg = function (t) { document.getElementById('msg').hidden = !t; document.getElementById('msgt').textContent = t || ''; };
     document.querySelectorAll('[data-l]').forEach(function (b) { b.onclick = function () { I18N.set(b.dataset.l); location.reload(); }; });

@@ -166,3 +166,30 @@ Những điểm lệch giữa spec (ARCH/API) và code, tìm thấy khi viết t
 | 12 | `alm/engine.py:64,264` | `_skey_cache` cache cho **mọi** series được đánh giá; chỉ cắt khi > 3 000 000 mục; chưa đo riêng RAM của cache | RSS tổng đã đo ở bench: 259-284 MB với ~199k series ([18 §3.1](18-kiem-thu-va-benchmark.md#31-số-đo-đã-có-điều-kiện-ghi-rõ-không-ngoại-suy-ra-ngoài-chúng)) |
 | 13 | thiết kế | alert bị silence/pause nuốt không được gửi lại khi hết silence nếu band không đổi (có chủ đích trong code, nhưng có thể gây bất ngờ) | [07 §11](07-co-che-canh-bao.md#11-silence-pause-lớp-engine) |
 | 14 | `alm/engine.py:482` | `N` tính theo `every` của rule, trong khi thực tế đánh giá mỗi `interval`: rule `every: 10s` với `interval: 30` tính `N` theo 10 s nhưng mẫu đến mỗi 30 s ⇒ báo chậm gấp ba (lint chỉ cảnh báo) | |
+
+## Supervisor và khoá engine
+
+- Mỗi project chỉ có một engine: engine giữ `flock` trên `db/<project>.engine.lock`. Engine thứ hai ghi 1 dòng ERROR rồi thoát với mã 75; supervisor coi đó là "đã có engine khác", chỉ thử lại mỗi 30 s (engine mồ côi sau khi supervisor bị kill -9 có thể chết bất cứ lúc nào) và log một lần mỗi chuỗi.
+- `projects.yml` rỗng/hỏng/không đọc được một lần không dừng engine: cần 2 lần đọc liên tiếp cùng kết quả mới dừng. `enabled` phải là `true`/`false` thật (chuỗi `"false"` bị từ chối với lỗi rõ ràng).
+- Kiểm tra treo mỗi 10 s, chỉ tin heartbeat của lần chạy hiện tại; engine không ghi heartbeat nào sau 300 s bị dựng lại.
+- Lỗi cấu hình (vd gõ sai `main.yml`) không làm supervisor giết engine đang chạy ổn: supervisor dùng interval/đường dẫn DB đã cache (hoặc mặc định 30 s) và vẫn đọc heartbeat; lỗi được log một lần ("config cannot be loaded"). Không đọc được heartbeat (lỗi đọc DB) không bao giờ là lý do dựng lại.
+- `projects.yml` bị mất hoặc không parse được: supervisor giữ nguyên các engine đang chạy, log một lần, không tạo lại file. Chỉ một kết quả parse hợp lệ mới có thể dừng engine.
+- Tên project (file DB/lock/log): thư mục cha tên `config`, hoặc có `projects.yml`, hoặc là thư mục `-c`/`ALM_CONFIG` thì tên = tên thư mục; thư mục khác (`--project-dir`) thêm hậu tố hash, trừ khi `db/<tên>.sqlite` đã tồn tại. Supervisor truyền `ALM_CONFIG` cho engine con để mọi tiến trình cùng một tên.
+- `endpoint_events` giữ tối đa 50 000 dòng mới nhất (kiểm tra mỗi ~1000 lần ghi).
+- Yêu cầu control cũ hơn 10 phút (status `new`) bị đánh dấu `expired`, không chạy lại sau restart.
+
+## Cập nhật vòng 3 (K1-K10)
+
+- Hot reload `datasource_policy` lỗi (vd. `groups.<g>.promote_after: "x"`): giữ nguyên cấu hình cũ, engine báo lỗi và thử lại; manager không bị hỏng.
+- Query lỗi liên tục (HTTP 5xx/timeout) trên mọi replica được ghi `rule_error` theo (rule, group): lần 1, 10, 100, rồi mỗi 100 lần; reset khi đánh giá thành công.
+- Tên project cho `--project-dir` ngoài chuẩn: DB cũ `db/<tên>.sqlite` chỉ được dùng tiếp khi chưa có `meta.project_dir` hoặc trùng thư mục hiện tại (engine ghi `meta.project_dir` lúc khởi động); ngược lại dùng `<tên>-<hash>`.
+- Backup `.backup/` của `notify.yml`/`.web_secret` (và file không có quyền group/other) là 0600, thư mục `.backup` 0700.
+- Supervisor: heartbeat đọc lỗi (UNKNOWN: quyền DB/-shm/-wal, khoá kéo dài) KHÔNG BAO GIỜ làm engine bị dựng lại (chỉ kết quả đọc được: không có dòng heartbeat sau 300 s, hoặc heartbeat quá cũ, mới giết); lỗi được log một lần mỗi loại và hiện ở `hb_unknown` trong `db/supervisor.json`; project biến mất khỏi projects.yml phải vắng mặt liên tục >= 10 s mới dừng engine.
+- `alm project create --copy-from`: `database.path` và `logging.dir` tường minh bị gỡ khỏi bản sao (dùng mặc định) để hai engine không chung state.
+- Notify: `start()`/`stop()` có khoá; `stop()` tối đa ~11,5 s; worker cũ còn bận thì `start()` chờ và thử lại nền.
+
+- `alm project create --copy-from`: `default.database.path` / `default.logging.dir` tường minh trong main.yml của bản sao bị bỏ (trừ giá trị chứa `<project>`) để hai engine không dùng chung DB; nếu bước tạo lỗi, thư mục đích bị xoá để thử lại được.
+- Rule có query lỗi trên một group nhưng OK trên group khác: bộ đếm lỗi tính theo (rule, group), `rule_errors` = giá trị lớn nhất theo group, nên `RULE_QUERY_FAILING` vẫn báo; sự kiện `rule_error` giãn theo 1/10/100/mỗi 100 lần.
+- `--project-dir` ngoài layout chuẩn: nếu DB cũ cùng tên không đọc được (khoá/hỏng) sau 3 lần thử, VẪN giữ tên cũ (fail-open, không bao giờ chuyển sang DB mới rỗng) và log cảnh báo một lần; chỉ dùng tên có hash khi DB cũ không tồn tại hoặc đọc được `meta.project_dir` và nó khác thư mục hiện tại.
+- `alm project create --copy-from` in thêm các dòng `note:` (ví dụ đã gỡ `database.path`); JSON/API trả trường `notes`.
+- Thư mục `.backup` đã tồn tại cũng được ép về 0700 (best effort).

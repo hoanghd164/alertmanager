@@ -2,7 +2,10 @@
 
 * hot reload of projects.yml (start newly enabled, stop disabled projects);
 * a dead child is restarted with backoff 5 s .. 60 s (reset after it ran stably for 120 s);
-* a HUNG child (state-db heartbeat older than max(120 s, 5 x interval), after a start grace) is killed and restarted;
+* a HUNG child (state-db heartbeat OF THE CURRENT RUN older than max(120 s, 5 x interval), after a start grace; a child that
+  never writes a heartbeat within START_DEADLINE is hung too) is killed and restarted; checked every HB_CHECK_EVERY seconds;
+* a project is stopped only after it was absent/disabled on continuously for STOP_CONFIRM_SECONDS (a truncated file must not
+  stop every engine); an engine that exits with EXIT_ENGINE_LOCKED (another engine owns the project) is retried only slowly;
 * SIGTERM/SIGINT -> SIGTERM to every child, SIGKILL after 15 s;
 * heartbeat JSON next to the databases (db/supervisor.json) every loop.
 """
@@ -30,6 +33,12 @@ KILL_AFTER = 15.0
 HUNG_MIN = 120.0
 START_GRACE = 90.0
 TICK = 1.0
+HB_CHECK_EVERY = 10.0
+START_DEADLINE = 300.0
+STOP_CONFIRM_SECONDS = 10.0        # a project must be absent/disabled in projects.yml for this long before its engine is stopped
+LOCKED_BACKOFF = 30.0              # short: an orphan engine holding the lock may die any time; re-check often, log once
+UNKNOWN = object()                 # hb_reader result: the heartbeat could not be read at all (no verdict, never a kill reason)
+EXIT_ENGINE_LOCKED = 75            # keep in sync with alm.runtime.EXIT_ENGINE_LOCKED
 
 
 class Child(object):
@@ -42,6 +51,12 @@ class Child(object):
         self.next_start = 0.0
         self.last_exit: Optional[int] = None
         self.killing_since = 0.0
+        self.next_hb_check = 0.0
+        self.absent_reads = 0
+        self.absent_since = 0.0
+        self.hb_unknown: Optional[str] = None   # last heartbeat-read error (None = the reader works)
+        self.last_good_hb = 0.0     # last time the heartbeat reader gave a verdict (not UNKNOWN)
+        self.locked_logged = False
 
 
 def default_spawn(name, base, config_dir):
@@ -50,6 +65,8 @@ def default_spawn(name, base, config_dir):
         cmd[3:3] = ["-c", config_dir]
     env = dict(os.environ)
     env["ALM_HOME"] = base
+    if config_dir:
+        env["ALM_CONFIG"] = os.path.abspath(config_dir)      # the child resolves project_name() exactly like the supervisor
     env["PYTHONPATH"] = os.pathsep.join([paths._pkg_parent()] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL)
 
@@ -67,13 +84,43 @@ class Supervisor(object):
         self.stopping = False
         self.started = clock()
         self.hb_path = os.path.join(paths.run_dir(self.base), "supervisor.json")
+        self._interval_cache: Dict[str, Any] = {}     # name -> (config signature, interval)
+        self._last_want_err = None
+        self._last_cfg_err: Dict[str, str] = {}
+        self._pfile_missing_logged = False
+        self.hb_errors: Dict[str, str] = {}           # name -> last heartbeat-read error
+        self._last_hb_err: Dict[str, str] = {}
 
     # ---- heartbeat of an engine (age in seconds, interval) or None when unknown
     def _read_heartbeat(self, name):
         try:
             pd = projmod.project_dir(name, self.pfile)
-            proj = cfgmod.load_project(pd)
-            dbf = paths.db_path(name, proj.settings, self.base)
+            mf = os.path.join(pd, "main.yml")
+            try:
+                st = os.stat(mf)
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+            c = self._interval_cache.get(name)
+            if c is None or sig is None or c[0] != sig:
+                try:
+                    proj = cfgmod.load_project(pd)
+                    c = (sig, float(proj.settings.get("interval") or 30), paths.db_path(proj.ident or name, proj.settings, self.base))
+                    self._last_cfg_err.pop(name, None)
+                except Exception as e:
+                    # A broken config must not hide a healthy engine (it keeps running on its old config): reuse the cached
+                    # interval / DB path, else the defaults, and still read the heartbeat from the DB.
+                    msg = str(e)
+                    if self._last_cfg_err.get(name) != msg:
+                        self._last_cfg_err[name] = msg
+                        LOG.error("project %s: config cannot be loaded (%s); heartbeat check uses the %s settings", name, msg,
+                                  "last good" if c is not None else "default")
+                    if c is None:
+                        c = (None, 30.0, paths.db_path(paths.project_name(pd), None, self.base))
+                    # not cached: the next read retries the load (a fixed file is picked up at once)
+                else:
+                    self._interval_cache[name] = c
+            dbf = c[2]
             if not os.path.exists(dbf):
                 return None
             db = Db(dbf, readonly=True)
@@ -83,15 +130,26 @@ class Supervisor(object):
                 db.close()
             if not hb:
                 return None
-            return max(0.0, self.clock() - float(hb)), float(proj.settings.get("interval") or 30)
-        except Exception:
-            return None
+            return max(0.0, self.clock() - float(hb)), c[1]
+        except Exception as e:
+            self.hb_errors[name] = "%s: %s" % (type(e).__name__, e)
+            return UNKNOWN
 
     def wanted(self) -> List[str]:
         try:
-            return projmod.enabled(self.pfile)
+            if not os.path.exists(self.pfile):             # never recreate it (that would disable every project): keep what runs
+                if not self._pfile_missing_logged:
+                    self._pfile_missing_logged = True
+                    LOG.error("%s is missing (keeping the current children)", self.pfile)
+                return list(self.children)
+            self._pfile_missing_logged = False
+            self._last_want_err = None
+            return projmod.enabled(self.pfile, create=False)
         except Exception as e:
-            LOG.error("cannot read %s: %s (keeping the current children)", self.pfile, e)
+            msg = str(e)
+            if msg != self._last_want_err:                 # log once per distinct error, not every second
+                LOG.error("cannot read %s: %s (keeping the current children)", self.pfile, e)
+                self._last_want_err = msg
             return list(self.children)
 
     # ---- one supervision step (testable without real time)
@@ -100,8 +158,15 @@ class Supervisor(object):
         want = self.wanted()
         for name in want:
             self.children.setdefault(name, Child(name))
+            self.children[name].absent_reads = 0
+            self.children[name].absent_since = 0.0
         for name, ch in list(self.children.items()):
             if name not in want:
+                ch.absent_reads += 1
+                if not ch.absent_since:
+                    ch.absent_since = now
+                if now - ch.absent_since < STOP_CONFIRM_SECONDS and ch.proc is not None and ch.proc.poll() is None:
+                    continue                               # one odd read (empty/truncated file) never stops an engine
                 self._terminate(ch, now)
                 if ch.proc is not None and ch.proc.poll() is None and ch.killing_since and now - ch.killing_since > KILL_AFTER:
                     self._kill(ch)
@@ -119,20 +184,49 @@ class Supervisor(object):
                         ch.backoff = BACKOFF_MIN
                     wait = ch.backoff
                     ch.backoff = min(ch.backoff * 2, BACKOFF_MAX)
+                    if rc == EXIT_ENGINE_LOCKED:
+                        wait = LOCKED_BACKOFF
+                        if not ch.locked_logged:
+                            ch.locked_logged = True
+                            LOG.error("engine %s: another engine owns this project (lock held); retrying every %ds, not restarting faster",
+                                      name, wait)
+                    else:
+                        ch.locked_logged = False
+                        LOG.warning("engine %s exited with %s after %ds; restart in %ds", name, rc, ran, wait)
                     ch.next_start = now + wait
-                    LOG.warning("engine %s exited with %s after %ds; restart in %ds", name, rc, ran, wait)
                 elif ch.killing_since:
                     if now - ch.killing_since > KILL_AFTER:
                         self._kill(ch)
-                elif now - ch.started > START_GRACE:
+                elif now - ch.started > START_GRACE and now >= ch.next_hb_check:
+                    ch.next_hb_check = now + HB_CHECK_EVERY
                     hb = self.hb_reader(name)
-                    if hb is not None and hb[0] > max(HUNG_MIN, 5 * hb[1]):
-                        LOG.error("engine %s looks hung (heartbeat %ds old); restarting", name, hb[0])
-                        self._terminate(ch, now)
+                    if hb is UNKNOWN:
+                        # The reader itself failed (permissions on DB/-shm/-wal, a persistent lock ...): that says nothing about
+                        # the engine, so it is NEVER a reason to kill it (no restart storm of a healthy engine). Only a positive
+                        # verdict (no heartbeat row / a stale heartbeat read successfully) can terminate. Logged once per error.
+                        msg = self.hb_errors.get(name, "unknown error")
+                        ch.hb_unknown = msg
+                        if self._last_hb_err.get(name) != msg:
+                            self._last_hb_err[name] = msg
+                            LOG.error("engine %s: heartbeat cannot be read (%s); not restarting it for that", name, msg)
+                    else:
+                        ch.hb_unknown = None
+                        self._last_hb_err.pop(name, None)
+                        ch.last_good_hb = now
+                        if hb is not None and now - hb[0] < ch.started:
+                            hb = None                      # heartbeat of a previous run: says nothing about this one
+                        if hb is not None:
+                            if hb[0] > max(HUNG_MIN, 5 * hb[1]):
+                                LOG.error("engine %s looks hung (heartbeat %ds old); restarting", name, hb[0])
+                                self._terminate(ch, now)
+                        elif now - ch.started > START_DEADLINE:
+                            LOG.error("engine %s wrote no heartbeat within %ds of starting; restarting", name, START_DEADLINE)
+                            self._terminate(ch, now)
             if ch.proc is None and not self.stopping and now >= ch.next_start:
                 try:
                     ch.proc = self.spawn(name)
                     ch.started = now
+                    ch.next_hb_check = now
                     ch.restarts += 1
                     ch.killing_since = 0.0
                     LOG.info("engine %s started (pid %s)", name, getattr(ch.proc, "pid", "?"))
@@ -166,7 +260,8 @@ class Supervisor(object):
         now = now or self.clock()
         doc = {"ts": now, "pid": os.getpid(), "started": self.started, "children": {
             n: {"pid": getattr(c.proc, "pid", None) if c.proc is not None and c.proc.poll() is None else None,
-                "restarts": c.restarts, "last_exit": c.last_exit, "started": c.started} for n, c in self.children.items()}}
+                "restarts": c.restarts, "last_exit": c.last_exit, "started": c.started,
+                "hb_unknown": c.hb_unknown} for n, c in self.children.items()}}
         try:
             atomic_write(self.hb_path, json.dumps(doc))
         except OSError as e:

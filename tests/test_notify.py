@@ -302,10 +302,10 @@ class TestDelivery(Base):
 
     def test_400_not_retried_description_kept(self):
         n = self.mk(net=True)
-        self.fake.script = [("400", "Bad Request: can't parse entities")]
+        self.fake.script = [("400", "Bad Request: can't parse entities")] * 2     # retried ONCE as plain text, then dropped
         n.submit_text("hi", ["ops-a"])
         n.drain_once()
-        self.assertEqual(len(self.fake.sends()), 1)
+        self.assertEqual(len(self.fake.sends()), 2)
         st = n.stats()
         self.assertEqual(st["failed"], 1)
         self.assertIn("can't parse entities", st["last_error"])

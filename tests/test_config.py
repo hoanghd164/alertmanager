@@ -83,7 +83,7 @@ class TestLoad(Tmp):
         self.assertEqual(errs, [])
         self.assertTrue(any("slack" in w for w in warns))
         self.assertEqual(p.settings["msg"]["per_chat_rate"], 20)           # default merged
-        self.assertEqual(p.settings["database"]["path"], "db/proj_ok.sqlite")
+        self.assertEqual(p.settings["database"]["path"], "db/%s.sqlite" % p.ident)             # non-standard dir: basename + path hash (R37e)
         self.assertEqual(len(p.files), 2)
         self.assertEqual(p.datasources["CEPH-HCM01"][1].priority, 10)
         self.assertGreater(p.datasources["CEPH-HCM01"][1].maintenance_until, 4e9)
