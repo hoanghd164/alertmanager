@@ -12,12 +12,12 @@ Một máy chạy **một** supervisor (`alm-supervisor`, mỗi project đã b�
 
 ```bash
 cat > /root/env-alm.sh <<'EOF'
-export H=/opt/alm                                   # ALM_HOME: config, db, log, venv (code is the git checkout in $H/app)
-export N=vng                                        # project name: config/$N/, db/$N.sqlite
-export PROM1=10.10.99.251:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
+export H=/etc/alm                                   # ALM_HOME: config, db, log, venv (code is the git checkout in $H/app)
+export N=VNG                                        # project name: config/$N/, db/$N.sqlite
+export PROM1=10.10.16.16:9090                          # Prometheus replicas of ONE cluster: 1 to 3 values
 export PROM2=''                                     # optional (leave empty if the cluster has one replica)
 export PROM3=''                                     # optional
-export CLUSTER=CEPH-HCM01                           # datasource group name
+export CLUSTER=COMMON                           # datasource group name
 export BOT_TOKEN='123456:REPLACE-WITH-YOUR-BOT-TOKEN'   # placeholder: install passes with it, real token is set in step 9
 export CHAT_ID='-4055206284'                        # placeholder is fine, real chat id is set in step 9
 export TOPIC_ID=''                                  # forum topic, empty if none
@@ -212,7 +212,7 @@ User=alm
 Group=alm
 Environment=ALM_HOME=$H
 WorkingDirectory=$H/app
-ExecStart=$H/app/bin/alm web --host 127.0.0.1 --port 8780
+ExecStart=$H/app/bin/alm web --host 10.10.16.17 --port 8780
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
