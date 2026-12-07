@@ -754,6 +754,10 @@ def create_app(base=None, config_dir=None):
     def index():
         return redirect("/overview.html")
 
+    @app.route("/favicon.ico")
+    def favicon():
+        return redirect("/assets/favicon.svg")
+
     @app.route("/<path:filename>")
     def static_files(filename):
         if filename.startswith("api/") or any(part.startswith(".") for part in filename.split("/")):
