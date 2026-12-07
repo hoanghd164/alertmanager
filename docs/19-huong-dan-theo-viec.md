@@ -102,6 +102,8 @@ Rule có lỗi lint thì không được ghi (`-v` xem từng lỗi). Cú pháp 
 
 **Gửi thử một alert mẫu ra Telegram để xem nội dung thật:** Web **Rules** → menu `⋯` của rule → **Send test…** (chọn nơi nhận, chọn loại tin **Alert** hoặc **Resolved** (Resolved có dòng Duration mẫu 3h25m), chọn mức/trạng thái, xem trước, bấm **Send now**); CLI `alm rule send-test mem-used --to ops [--band 80] [--kind resolved] [--preview]`. Tin được gửi **thật** kể cả khi `send_msg: false` (do admin chủ động), dùng host giả `test-host-01`, bắt đầu bằng `[TEST]`, không tạo alert và không đổi state. Chỉ admin dùng được.
 
+**Gửi thử đúng một alert đang có ra Telegram:** Web **Alert** → bấm dòng alert → nút **Send test** → chọn nơi nhận và loại tin (Alert / Resolved) → xem trước → **Send now**. Tin dùng nhãn, giá trị và group THẬT của series, gắn `[TEST]`, gửi dù `send_msg: false`, và KHÔNG ghi gì vào DB (trạng thái, lịch sử, outbox giữ nguyên). Series đang OK thì không có tin để dựng.
+
 Cú pháp giá trị: số, `NxK` lặp K lần, `-` là series vắng, `DOWN` là datasource chết. Mô phỏng chạy đúng state machine của engine, **không gửi tin** và không đụng state thật; cột `MESSAGE` chỉ là bản xem trước tin sẽ gửi. Thử nhiều rule cha–con: **Test lab** → *Scenario* hoặc `alm sim file.yml`.
 
 ## 8. Bật, tắt, nhân bản, xoá rule

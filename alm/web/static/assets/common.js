@@ -28,6 +28,32 @@
     var match = {}; Object.keys(a.labels || {}).forEach(function (k) { if (k !== '__name__') match[k] = reEsc(a.labels[k]); });
     return API.post('/api/alerts/silence', { rule: reEsc(a.rule), match: match, until: Math.round(Date.now() / 1000 + secs), reason: 'silenced from the console' });
   };
+  /* real [TEST] message of one tracked series (its labels, value, group); read only: no state, outbox or history changes */
+  window.alertSendTest = function (a) {
+    var url = '/api/alerts/' + API.enc(a.id) + '/send-test', pseq = 0;
+    Promise.all([API.get('/api/notify', null, { quiet: true }), API.post(url, { preview: true }, { quiet: true })]).then(function (res) {
+      var n = res[0], pv = res[1], tgt = Object.keys(n.groups).concat(Object.keys(n.receivers)).map(function (x) { return [x, x]; });
+      var dflt = tgt.some(function (o) { return o[0] === pv.default_target; }) ? pv.default_target : (tgt[0] || [''])[0];
+      var show = function (m, v) {
+        var o = m.querySelector('#stp'); if (!o) return; var my = ++pseq;
+        API.post(url, { preview: true, kind: v.kind }, { quiet: true }).then(function (r) { if (my === pseq) o.textContent = r.text; }, function (e) { if (my === pseq) o.textContent = e.message || String(e); });
+      };
+      formModal({ title: T('Send a test of this alert') + ' · ' + a.rule, okLabel: T('Send now'),
+        banner: T('Sends the real message of this series (its labels, value and group) to the chosen Telegram target right now, marked [TEST]. Nothing is stored: the alert state, history and outbox stay unchanged. It is delivered even if “Send messages” is off.'),
+        values: { target: dflt, kind: 'alert' },
+        fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }],
+        extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
+        live: function (m, v) { if (v.kind !== show.last) { var first = show.last === undefined; show.last = v.kind; if (!first) show(m, v); } },
+        onSave: function (v) {
+          return API.post(url, { target: v.target, kind: v.kind }, { quiet: true }).then(function (r) {
+            var bad = r.results.filter(function (x) { return !x.ok; });
+            closeAll();
+            if (bad.length) toast(T('Not sent: {d}', { d: bad.map(function (x) { return x.receiver + ' — ' + x.detail; }).join('; ') }), 'err');
+            else toast(T('Test alert sent to {n}', { n: r.results.map(function (x) { return x.receiver; }).join(', ') }));
+          }, function (e) { toast(e.message || String(e), 'err'); });
+        } });
+    }, function (e) { toast(e.message || String(e), 'err'); });
+  };
   window.openAlert = function (id) {
     openDrawer({ title: T('Alert'), details: skeleton(6, 1) });
     API.get('/api/alerts/' + API.enc(id)).then(function (a) {
@@ -35,12 +61,13 @@
         '</dd><dt>' + T('Value') + '</dt><dd><b>' + esc(fmtVal(a.value)) + '</b></dd><dt>' + T('State') + '</dt><dd>' + esc(a.state) + (a.band != null ? ' · ' + esc(a.band) : '') + '</dd><dt>' + T('Since') + '</dt><dd>' + esc(fmtTs(a.since)) +
         '</dd><dt>' + T('Notified') + '</dt><dd>' + esc(fmtTs(a.notified_at)) + '</dd><dt>' + T('Receivers') + '</dt><dd>' + esc((a.receivers || []).join(', ') || '—') + '</dd>' +
         (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') + '</dl>';
-      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
+      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
       d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
         cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h']);
       var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
       var b = document.getElementById('dsil');
       if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
+      var tb = document.getElementById('dtest'); if (tb) tb.onclick = function () { alertSendTest(a); };
     }, function () { closeAll(); });
   };
   /* create / edit silence form; `done` runs after a successful save */

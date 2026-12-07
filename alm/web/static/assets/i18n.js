@@ -605,6 +605,8 @@
 "Unexpected error: {m}": "Lỗi không mong đợi: {m}",
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
+"Send a test of this alert": "Gửi thử alert này",
+"Sends the real message of this series (its labels, value and group) to the chosen Telegram target right now, marked [TEST]. Nothing is stored: the alert state, history and outbox stay unchanged. It is delivered even if “Send messages” is off.": "Gửi ngay tin nhắn thật của series này (nhãn, giá trị, group thật) tới Telegram đã chọn, có gắn [TEST]. Không lưu gì cả: trạng thái alert, lịch sử và outbox giữ nguyên. Vẫn gửi dù “Send messages” đang tắt.",
 "Copy YAML": "Sao chép YAML",
 "Paste YAML": "Dán YAML",
 "Paste one rule here (the same text the YAML tab shows)": "Dán một rule vào đây (đúng nội dung tab YAML hiển thị)",

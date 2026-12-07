@@ -977,12 +977,13 @@ def rule_simulate(ctx, rule_dict_or_id, values, interval=30, hold=None, route=Tr
             "rule": r.id, "interval": interval}
 
 
-def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert") -> Dict[str, Any]:
+def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert", labels=None, value=None, grp=None) -> Dict[str, Any]:
     """Render the real alert message of a rule (sample host, a value inside `band`) and send it to `target` now.
 
     An admin action: it is delivered even when send_msg is false (send_msg only gates alerts). The text starts with [TEST].
     preview=True renders only. band = a key of rule.bands (default: the most severe one).
-    kind = "alert" or "resolved" (the Resolved message carries a sample Duration of 3h25m)."""
+    kind = "alert" or "resolved" (the Resolved message carries a sample Duration of 3h25m).
+    labels/value/grp (all given by alert_send_test) replace the made-up host, value and group with a real series' data."""
     from .events import Event
     from .notify import Notifier
     project = ctx.project()
@@ -997,10 +998,20 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
     if not bands:
         raise _err("invalid", "rule '%s' has no alerting band to test" % r.id)
     keys = [b[0] for b in bands]
-    band = str(band) if band not in (None, "") else keys[-1]
-    if band not in keys:
+    real = value is not None
+    if real:                                               # a real series: its own value decides the band
+        value = float(value)
+        rb = classify(r, labels or {}, value)
+        if rb is None:
+            raise _err("invalid", "this series is OK right now (value %s is in no alerting band), so there is no alert message to render" % ("%g" % value))
+        band = rb.key
+    else:
+        band = str(band) if band not in (None, "") else keys[-1]
+    if band not in keys and not real:
         raise _err("invalid", "band '%s' is not one of: %s" % (band, ", ".join(keys)))
-    if r.kind == "states":
+    if real:
+        pass
+    elif r.kind == "states":
         spec = next(x for x in r.states if x.key == band)
         value = spec.lo
     else:
@@ -1010,7 +1021,7 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
             value = value + eps if r.when == ">" else value - eps
     if kind not in ("alert", "resolved"):
         raise _err("invalid", "kind must be alert or resolved")
-    sb = classify(r, {}, value)
+    sb = classify(r, labels or {}, value)
     if sb is None or sb.key != band:
         raise _err("invalid", "cannot build a sample value for band '%s' of rule '%s' (got %s)" % (band, r.id, sb.key if sb else "no band"))
     n_bad = max(1, int(-(-((getattr(r, "for_s", 0) or 0)) // 30))) + 1
@@ -1040,8 +1051,8 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
         raise _err("invalid", "simulated band %s differs from the requested band %s" % (ev.band, band))
     if kind == "resolved":
         ev.vars["duration_s"] = 3 * 3600 + 25 * 60                   # a sample duration: the simulated loops last only minutes
-    ev.grp = next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
-    ev.labels = {"hostname": "test-host-01"}
+    ev.grp = grp or next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
+    ev.labels = dict(labels) if real else {"hostname": "test-host-01"}
     n = Notifier(project.notify, project.settings, ctx.clock)
     text = n.render(ev, r)
     out = {"rule": r.id, "kind": kind, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
@@ -1050,6 +1061,21 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert")
         out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]
         out["sent"] = any(x["ok"] for x in out["results"])
     return out
+
+
+def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict[str, Any]:
+    """Render the message of a REAL tracked series (its labels, value and group) and send it to `target` as [TEST].
+
+    Read only: the series table and the outbox are never touched, so no state or history changes. An admin action,
+    delivered even when send_msg is false. A series that is OK / has no band cannot be rendered (an error says so)."""
+    rule_id, grp, skey = split_alert_id(alert_id_)
+    row = ctx.db_ro().q1("SELECT labels, value FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    if not row:
+        raise _err("not_found", "alert %s not found" % alert_id_)
+    labels = _jl(row["labels"], {})
+    if row["value"] is None:
+        raise _err("invalid", "this series has no value yet, so there is no alert message to render")
+    return rule_send_test(ctx, rule_id, target, preview=preview, kind=kind, labels=labels, value=row["value"], grp=grp)
 
 
 def _throwaway_manager(ctx, groups: Dict[str, Any], project):

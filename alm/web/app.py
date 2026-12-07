@@ -737,6 +737,17 @@ def create_app(base=None, config_dir=None):
             audit(g.user["name"], "rule-send-test rule=%s target=%s" % (rule_id, target))
         return out
 
+    @api("/api/alerts/<alert_id>/send-test", ("POST",), audited=False)
+    def r_alert_send_test(ctx, alert_id):
+        """Render the message of this real series and (unless preview) send it as [TEST]. Never changes the state database."""
+        d = body()
+        target = sfield(d, "target")
+        preview = bfield(d, "preview")
+        out = service.alert_send_test(ctx, alert_id, target, preview=preview, kind=sfield(d, "kind") or "alert")
+        if not preview and g.user:
+            audit(g.user["name"], "alert-send-test alert=%s target=%s" % (alert_id, target))
+        return out
+
     # ---- endpoints
     @api("/api/endpoints")
     def r_eps(ctx):

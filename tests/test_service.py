@@ -370,6 +370,44 @@ class Reads(Env):
         self.assertTrue([r for r in s.config_check(self.ctx(), network=False) if r["status"] == "FAIL"])
 
 
+class AlertSendTest(Env):
+    """alert_send_test: the real message of a tracked series, delivered as [TEST], without touching the state database."""
+    def test_real_series_message_and_db_untouched(self):
+        from alm.channels.base import SendResult
+        self.make_alerts()
+        c = self.ctx()
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        counts = lambda: tuple(self.db.q1("SELECT COUNT(*) FROM %s" % t)[0] for t in ("series", "events", "outbox"))
+        before = counts()
+        sent = []
+
+        def fake(inst, cfg, text, timeout=(5, 10)):
+            sent.append(text)
+            return SendResult(True, "ok")
+        pv = s.alert_send_test(c, a["id"], "", preview=True)
+        self.assertEqual(sent, [])
+        self.assertIn("95", pv["text"])                                   # the real value, not a made-up one
+        self.assertEqual(pv["severity"], "critical")
+        self.assertIn("host", pv["text"].lower())
+        with mock.patch("alm.channels.telegram.TelegramChannel.send", fake):
+            tgt = next(iter(c.project().notify.receivers))
+            r = s.alert_send_test(c, a["id"], tgt)
+            self.assertTrue(r["sent"])
+            rr = s.alert_send_test(c, a["id"], tgt, kind="resolved")
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[0].startswith("[TEST] "))
+        self.assertIn("Duration: ", sent[1])
+        self.assertEqual(counts(), before)                                 # no series / event / outbox row was written
+
+    def test_errors(self):
+        self.make_alerts()
+        c = self.ctx()
+        self.assertEqual(code_of(s.alert_send_test, c, "disk~nope~G1", "", True), "not_found")
+        self.assertEqual(code_of(s.alert_send_test, c, "garbage", "", True), "invalid")
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        self.assertEqual(code_of(s.alert_send_test, c, a["id"], "nobody"), "not_found")
+
+
 class RuleWrites(Env):
     def rd(self, **kw):
         d = {"id": "mem", "title": "Memory", "query": "mem_free", "when": "<", "levels": {20: "warning", 10: "critical"}, "unit": "%"}
