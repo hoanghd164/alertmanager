@@ -1163,12 +1163,33 @@ def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict
     if not row:
         raise _err("not_found", "alert %s not found" % alert_id_)
     labels = _jl(row["labels"], {})
-    if row["value"] is None:
+    value = row["value"]
+    if value is None:
         raise _err("invalid", "this series has no value yet, so there is no alert message to render")
-    out = rule_send_test(ctx, rule_id, target, preview=preview, kind=kind, labels=labels, value=row["value"], grp=grp)
-    # a No data / closed series is a leftover: its stored labels may predate a rule or label change, so the text can differ from
-    # what a live alert of the rule looks like (the rule's own Send test queries Prometheus right now)
-    out["stale"] = row["state"] in ("nodata", "closed")
+    # Prefer the series as Prometheus returns it NOW (the same labels a live alert carries): the stored row can predate a rule or
+    # label change and then lacks labels such as hostname/instance. The stored labels must all be present in the live series.
+    source = "stored"
+    try:
+        project = ctx.project()
+        r = _rule_or_404(ctx, rule_id)
+        chosen, res, _t = _live_fetch(ctx, project, r, grp if grp in project.datasources else None)
+        drop = set(cfgmod.IDENTITY_DROP)
+        cands = []
+        for lab0, v0 in res.series:
+            lab = {k: x for k, x in lab0.items() if k not in drop}
+            if all(lab.get(k) == x for k, x in labels.items()):
+                cands.append((lab, v0, classify(r, lab, v0)))
+        if cands:
+            cands.sort(key=lambda c: (len(c[0]) != len(labels), -(c[2].rank if c[2] is not None else -1)))     # exact identity first, then the worst
+            lab, v0, b0 = cands[0]
+            labels, grp, source = lab, chosen, "live"
+            if b0 is not None:
+                value = v0                                     # still alerting: its current value; otherwise keep the stored one
+    except ServiceError:
+        pass                                                   # Prometheus unreachable / rule gone: fall back to the stored series
+    out = rule_send_test(ctx, rule_id, target, preview=preview, kind=kind, labels=labels, value=value, grp=grp)
+    out["source"] = source
+    out["stale"] = source == "stored" and row["state"] in ("nodata", "closed")
     return out
 
 

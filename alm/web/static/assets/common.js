@@ -44,7 +44,8 @@
         fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'kind', label: T('Message type'), type: 'select', options: [['alert', T('Alert')], ['resolved', T('Resolved (shows Duration)')]], span: 2 }],
         extra: function () {
           return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>' +
-            (pv.stale ? '<div class="banner" style="margin-top:10px">' + icon('alert') + '<div>' + T('This series is in No data (a leftover). Its stored labels may be outdated, so the text can differ from a live alert. For the current look of this rule use Send test on the Rules page.') + '</div></div>' : '');
+            (pv.source === 'live' ? '<div class="hint" style="margin-top:8px">' + T('Labels and value come from a live query of this series, like a real alert.') + '</div>' :
+              '<div class="banner" style="margin-top:10px">' + icon('alert') + '<div>' + T('This series could not be matched in a live query (Prometheus unreachable, or the series is gone), so the labels and value stored in the database are used. They may be outdated.') + '</div></div>');
         },
         live: function (m, v) { if (v.kind !== show.last) { var first = show.last === undefined; show.last = v.kind; if (!first) show(m, v); } },
         onSave: function (v) {

@@ -787,6 +787,26 @@ class LiveCalls(Env):
         self.prom.set_result("disk_used", vec())
         self.assertEqual(code_of(s.rule_send_test, c, "disk", "", None, True, "alert", None, None, None, True), "invalid")
 
+    def test_alert_send_test_prefers_the_live_series(self):
+        """The stored row may predate a label change; the preview uses the series as Prometheus returns it now (like a real alert)."""
+        self.set("G1", "disk_used", [disk("a", 95)])
+        self.tick(5)
+        c = self.ctx()
+        a = s.alerts(c, rule="disk")["items"][0]
+        # live: same series plus a label the stored row never had, and a newer value
+        self.prom.set_result("disk_used", vec(({"host": "a", "job": "n", "instance": "x", "zone": "z1"}, 97)))
+        pv = s.alert_send_test(c, a["id"], "", preview=True)
+        self.assertEqual(pv["source"], "live")
+        self.assertIs(pv["stale"], False)
+        self.assertIn("97", pv["text"])                                   # the current value, not the stored 95
+        self.assertEqual(pv["value"], 97.0)
+        # nothing in the live result matches the stored labels: fall back to the stored series and say so
+        self.prom.set_result("disk_used", vec(({"host": "other"}, 97)))
+        pv = s.alert_send_test(c, a["id"], "", preview=True)
+        self.assertEqual(pv["source"], "stored")
+        self.assertIn("95", pv["text"])
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 1)             # still read only
+
     def test_rule_test_uses_existing_state(self):
         self.prom.set_result("disk_used", vec(disk("a", 95)))            # same labels as the engine's series: job/instance are part of the identity
         self.set("G1", "disk_used", [disk("a", 95)])
