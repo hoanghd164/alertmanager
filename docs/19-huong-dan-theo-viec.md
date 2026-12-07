@@ -114,6 +114,8 @@ Cú pháp giá trị: số, `NxK` lặp K lần, `-` là series vắng, `DOWN` l
 
 Xoá rule: các alert đang mở của nó đóng **im lặng** (không có tin Resolved). Rule đang là cha của rule khác thì không xoá được.
 
+Mặc định xoá rule **giữ lại lịch sử** (bảng `events`: tab Log, timeline; chỉ bị cắt theo giới hạn 200.000 dòng). Muốn xoá luôn: tick **Also delete its history** trong hộp xác nhận (web) hoặc `alm rule rm ID --yes --purge-history`. Phần này xoá `events`, `baseline` và các silence có `rule` đúng bằng id này (silence dạng regex rộng như `.*` hay `disk.*` **không** bị xoá); tin đang nằm trong outbox không bị đụng. Không thể hoàn tác. Engine thực hiện việc xoá sau lần reload, và chỉ xoá khi rule thật sự không còn trong cấu hình.
+
 ## 9. Thêm bot, chat nhận tin và gửi tin thử
 
 Chuỗi nhận tin: **bot** (token) → **receiver** (chat id + topic) → **group** (nhiều receiver). Rule trỏ vào tên group hoặc receiver; hai loại này **không được trùng tên**.

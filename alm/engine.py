@@ -239,6 +239,8 @@ class Engine(object):
                     res = self._state_prune(float(args.get("older_s", 86400)), bool(args.get("dry")), args.get("state", "nodata"))
                 elif kind == "state_reset":
                     res = self._state_reset(args.get("rule"))
+                elif kind == "rule_purge":
+                    res = self._rule_purge(str(args.get("rule") or ""))
                 elif kind == "silence_changed":
                     self._sil_loaded = 0
                     res = {"ok": True}
@@ -296,6 +298,26 @@ class Engine(object):
         self.baselines = {b for b in self.baselines if rule and b[0] != rule} if rule else set()
         self.db.x("DELETE FROM baseline" + (" WHERE rule_id=?" if rule else ""), (rule,) if rule else ())
         return {"cleared": n}
+
+    def _rule_purge(self, rule):
+        """Delete the history of a rule that no longer exists: its events, baselines and the silences aimed at exactly this rule.
+
+        Refuses while the rule is configured (a re-created rule must keep its history). Pending outbox messages are left alone."""
+        import re as _re
+        if not rule:
+            return {"error": "no rule given"}
+        if rule in self.rules_by_id:
+            return {"skipped": "rule exists", "events": 0, "silences": 0}
+        n_ev = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id=?", (rule,))[0]
+        self.db.x("DELETE FROM events WHERE rule_id=?", (rule,))
+        self.db.x("DELETE FROM baseline WHERE rule_id=?", (rule,))
+        n_sil = 0
+        for s in self.db.silences():
+            if s.get("rule") in (rule, _re.escape(rule)):               # never a broad regex such as `.*` or `disk.*`
+                n_sil += self.db.delete_silence(s["id"])
+        if n_sil:
+            self._sil_loaded = 0
+        return {"events": n_ev, "silences": n_sil}
 
     # ------------------------------------------------------------------ silences
     def _silences(self, now):

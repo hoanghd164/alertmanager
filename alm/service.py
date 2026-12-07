@@ -778,7 +778,10 @@ def rule_save(ctx, rule_dict, orig_id=None) -> Dict[str, Any]:
     return {"id": new_rule.id, "file": written, "warnings": warns}
 
 
-def rule_delete(ctx, id) -> Dict[str, Any]:
+def rule_delete(ctx, id, purge=False) -> Dict[str, Any]:
+    """Delete a rule (open alerts close silently). purge=True also deletes its history: events, baselines and silences aimed at exactly it.
+
+    The purge runs in the engine (the only writer of events), queued right after the reload, so it sees the rule as gone."""
     project = ctx.project()
     if project.rule(id) is None:
         raise _err("not_found", "rule '%s' not found" % id)
@@ -792,7 +795,11 @@ def rule_delete(ctx, id) -> Dict[str, Any]:
     except cfgmod.ConfigError as e:
         raise _cfg_error(e)
     _post_reload(ctx)
-    return {"closed_alerts": closed, "dependents": deps}
+    out = {"closed_alerts": closed, "dependents": deps}
+    if purge:
+        res = _control(ctx, "rule_purge", {"rule": id}, True)
+        out["purge"] = res.get("result") if res.get("status") == "done" else {"status": res.get("status"), "engine_alive": res.get("engine_alive")}
+    return out
 
 
 def _check_yaml_aliases(text: str, max_aliases: int = 20) -> None:

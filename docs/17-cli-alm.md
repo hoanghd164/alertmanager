@@ -389,7 +389,7 @@ Exit 0; 2 nếu một `rule:` trong kịch bản không có trong project; 3 n�
 alm rule add -f FILE|-                       tạo rule từ YAML (một rule, danh sách, hoặc khoá `rules:`)
 alm rule edit ID [--force]                   mở $EDITOR với YAML của rule (đúng như trong file, không điền default), kiểm lint rồi lưu; rule đổi trên đĩa trong lúc sửa ⇒ exit 2, trừ khi --force
 alm rule set ID KEY=VALUE... [--str] [--unset KEY]   đổi từng trường (VALUE là YAML; khoá lồng nhau dùng dấu chấm; KEY:=RAW hoặc --str giữ chuỗi)
-alm rule rm ID [--yes]                       xoá (dry-run mặc định)
+alm rule rm ID [--yes] [--purge-history]     xoá (dry-run mặc định); --purge-history xoá luôn events/baseline/silence của rule (không hoàn tác)
 alm rule enable ID | disable ID              bật / tắt
 alm rule copy ID NEW_ID [--enable]           nhân bản (bản sao TẮT trừ khi có --enable, tránh báo trùng)
 alm rule import FILE|- [--overwrite]         nhập nhiều rule từ YAML (id đã có bị bỏ qua)

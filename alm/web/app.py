@@ -712,7 +712,7 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/rules/<rule_id>", ("DELETE",))
     def r_rule_del(ctx, rule_id):
-        return service.rule_delete(ctx, rule_id)
+        return service.rule_delete(ctx, rule_id, purge=bparam("purge_history"))     # ?purge_history=1 also deletes events/baselines/silences
 
     @api("/api/rules/<rule_id>/enable", ("POST",))
     def r_rule_en(ctx, rule_id):

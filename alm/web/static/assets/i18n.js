@@ -605,6 +605,7 @@
 "Unexpected error: {m}": "Lỗi không mong đợi: {m}",
 "Unhealthy after (probes)": "Coi là lỗi sau (lần probe)",
 "Unit & hysteresis": "Đơn vị & hysteresis",
+"Also delete its history (events, baselines, silences aimed exactly at this rule). <b>This cannot be undone.</b>": "Xóa luôn lịch sử của rule (sự kiện, baseline, silence nhắm đúng rule này). <b>Không thể hoàn tác.</b>",
 "Hide labels (message only)": "Ẩn nhãn (chỉ trong tin nhắn)",
 "Safe: only shortens the message": "An toàn: chỉ làm tin ngắn lại",
 "Drop labels (merge series)": "Bỏ nhãn (gộp series)",

@@ -121,7 +121,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | POST /api/alerts/silence | `{rule, match{label:regex}, until, reason}` (`by` = user phiên) | `{id,until}` |
 | POST /api/rules | rule dict (trần hoặc `{rule:{...}}`); lists qua check_lists | 201 `{id,file,warnings}`; 409 trùng id; 400 lint fail |
 | PUT /api/rules/<id> | như trên; đổi `id` = rename | `{id,file,warnings}`; 404; 409 trùng id hoặc rule khác `depends_on` (details=[ids]) |
-| DELETE /api/rules/<id> | - | `{closed_alerts, dependents}`; 409 nếu còn rule con |
+| DELETE /api/rules/<id>[?purge_history=1] | - | `{closed_alerts, dependents[, purge: {events, silences}]}`; 409 nếu còn rule con. `purge_history` = engine control `rule_purge` (xoá events/baseline/silence khớp ĐÚNG id; từ chối nếu rule vẫn còn trong config) |
 | POST /api/rules/<id>/enable | `{enabled: bool}` BẮT BUỘC | `{id,enable,file}` |
 | POST /api/rules/lint | `{rule:{...}, orig_id?}` | `{errors,warnings,yaml}` (không audit) |
 | POST /api/rules/simulate | `{rule: dict|id (hoặc id), values:str(<=20000), interval: số 1..86400 (def 30, không bool), hold?}` | `{rows,n_loops,n_messages}` |

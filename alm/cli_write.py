@@ -62,6 +62,7 @@ def add_parsers(P, r, n, e, sl, c):
     x = P(r, "rm", "delete a rule (dry run unless --yes)")
     x.add_argument("id")
     x.add_argument("--yes", action="store_true")
+    x.add_argument("--purge-history", action="store_true", help="also delete the rule's events, baselines and silences aimed exactly at it (cannot be undone)")
     P(r, "enable", "enable a rule").add_argument("id")
     P(r, "disable", "disable a rule").add_argument("id")
     x = P(r, "copy", "duplicate a rule under a new id (the copy is disabled unless --enable)")
@@ -518,8 +519,9 @@ def rule(args, ctx, o):
                 args.id, row["file"] or "?", open_alerts, ("; rules depending on it: " + ", ".join(deps)) if deps else "")
             o.dump({"dry_run": True, "id": args.id, "open_alerts": open_alerts, "dependents": deps}) if o.json else o.p(msg)
             return K.EXIT_OK
-        res = service.rule_delete(ctx, args.id)
-        o.dump(res) if o.json else o.p("rule %s deleted; %d open alert(s) closed silently" % (args.id, res["closed_alerts"]))
+        res = service.rule_delete(ctx, args.id, purge=bool(getattr(args, "purge_history", False)))
+        o.dump(res) if o.json else o.p("rule %s deleted; %d open alert(s) closed silently%s" % (
+            args.id, res["closed_alerts"], ("; history purge: %s" % res["purge"]) if res.get("purge") is not None else ""))
         return K.EXIT_OK
     if sub == "copy":
         _info, d = _stored_rule(ctx, args.id)

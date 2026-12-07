@@ -527,6 +527,38 @@ class RuleWrites(Env):
         r = s.rule_delete(self.ctx(), "disk")
         self.assertEqual(r["closed_alerts"], 2)
 
+    def test_delete_with_purge_removes_history_but_not_other_rules(self):
+        self.make_alerts()
+        n_disk = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0]
+        n_other = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id!='disk'")[0]
+        self.assertGreater(n_disk, 0)
+        self.assertGreater(n_other, 0)
+        for i, rule in enumerate(("disk", "disk.*", ".*", "node-down")):
+            self.db.add_silence("s%d" % i, rule, {}, self.clock.now() + 3600, "t", "t", now=self.clock.now())
+        c = self.ctx(control_timeout=0.2)
+        r = s.rule_delete(c, "disk", purge=True)               # the engine is not a thread here: the purge is queued
+        self.assertEqual(r["closed_alerts"], 2)
+        self.tick(1)                                           # reload (rule gone), then the purge
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0], 0)
+        self.assertGreaterEqual(self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id!='disk'")[0], n_other)      # others kept (a reload may add rows)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series WHERE rule_id='disk'")[0], 0)
+        self.assertGreater(self.db.q1("SELECT COUNT(*) FROM series WHERE rule_id='node-down'")[0], 0)
+        self.assertEqual({x["rule"] for x in self.db.silences()}, {"disk.*", ".*", "node-down"})      # only the exact-rule silence went
+
+    def test_delete_without_purge_keeps_history(self):
+        self.make_alerts()
+        n_disk = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0]
+        s.rule_delete(self.ctx(), "disk")
+        self.tick(1)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0], n_disk)
+
+    def test_purge_refuses_while_the_rule_exists(self):
+        self.make_alerts()
+        n = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0]
+        self.db.control_post("rule_purge", {"rule": "disk"})
+        self.tick(1)
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id='disk'")[0], n)
+
     def test_simulate(self):
         c = self.ctx()
         r = s.rule_simulate(c, "disk", "60, 76x4, 74, 91x4, -x4, 60x4")

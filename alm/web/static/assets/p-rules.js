@@ -431,8 +431,11 @@
       if (a && a.dataset.act === 'del') {
         var kids = LIST.filter(function (x) { return x.depends_on.indexOf(id) >= 0; }).map(function (x) { return x.id; });
         confirmBox(T('Delete rule “{id}”?', { id: id }), T('{n} open alert(s) of this rule will be closed <b>silently</b>. The rules file is backed up first.', { n: num(r.firing + r.pending + r.nodata) }) +
-          (kids.length ? '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Used by <b>{k}</b> via depends_on — they will lose their parent.', { k: esc(kids.join(', ')) }) + '</div></div>' : ''),
-          function () { act(API.del('/api/rules/' + API.enc(id)), T('Rule deleted · backup saved'), rerender); });
+          (kids.length ? '<div class="banner crit" style="margin-top:12px">' + icon('alert') + '<div>' + T('Used by <b>{k}</b> via depends_on — they will lose their parent.', { k: esc(kids.join(', ')) }) + '</div></div>' : '') +
+          '<label class="row" style="margin-top:14px;gap:8px;cursor:pointer"><input type="checkbox" id="purgeh"><span>' + T('Also delete its history (events, baselines, silences aimed exactly at this rule). <b>This cannot be undone.</b>') + '</span></label>',
+          function () { act(API.del('/api/rules/' + API.enc(id) + (purge ? '?purge_history=1' : '')), T('Rule deleted · backup saved'), rerender); });
+        var purge = false, ph = document.getElementById('purgeh');
+        if (ph) ph.onchange = function () { purge = ph.checked; };
         return;
       }
       if (a && a.dataset.act === 'dup') { openByIdThen(id, 'dup'); return; }
