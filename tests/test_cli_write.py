@@ -188,6 +188,52 @@ class RuleWrite(CliEnv):
         self.assertTrue(d["dry_run"])
 
 
+STUB = "alm.channels.telegram.TelegramChannel.send"
+
+
+class RuleSendTest(CliEnv):
+    """`rule send-test`: a sample alert of the rule is delivered on request, even with send_msg false."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_cli("rule", "add", "-f", "-", stdin=NEW_RULE)
+        self.sent = []
+
+        def fake(inst, cfg, text, timeout=(5, 10)):
+            self.sent.append(text)
+            return SendResult(True, "ok")
+        p = mock.patch(STUB, fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_preview_sends_nothing(self):
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--preview")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Memory used", out)
+        self.assertIn("preview only", out)
+        self.assertEqual(self.sent, [])
+
+    def test_send_is_delivered_with_test_prefix_even_if_send_msg_false(self):
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "team")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("[TEST] "))
+        self.assertIn("Memory used", self.sent[0])
+        self.assertIn("Critical", self.sent[0])            # default band = most severe
+
+    def test_band_and_errors(self):
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "team", "--band", "80")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Warning", self.sent[0])
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "team", "--band", "50")
+        self.assertEqual(rc, 3)
+        rc, out, err = self.run_cli("rule", "send-test", "mem-used", "--to", "nobody")
+        self.assertNotEqual(rc, 0)
+        rc, out, err = self.run_cli("rule", "send-test", "does-not-exist", "--preview")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(self.sent), 1)
+
+
 class NotifyWrite(CliEnv):
     def notify(self):
         return service.notify_get(self.ctx())

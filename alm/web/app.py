@@ -485,6 +485,12 @@ def create_app(base=None, config_dir=None):
         lim = max(1, min(500, lim)) if isinstance(lim, int) else 50
         return service.rule_test(ctx, rule_id, group=d.get("group"), limit=lim)
 
+    @api("/api/rules/<rule_id>/send-test", ("POST",), audited=False)
+    def r_rule_send_test(ctx, rule_id):
+        """Render a sample alert of the rule and (unless preview) really send it to a receiver/group: always, even with send_msg false."""
+        d = body()
+        return service.rule_send_test(ctx, rule_id, str(d.get("target") or "")[:128], band=d.get("band"), preview=bool(d.get("preview")))
+
     # ---- endpoints
     @api("/api/endpoints")
     def r_eps(ctx):

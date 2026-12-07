@@ -838,6 +838,47 @@ def rule_simulate(ctx, rule_dict_or_id, values, interval=30, hold=None, route=Tr
             "rule": r.id, "interval": interval}
 
 
+def rule_send_test(ctx, rule_id, target, band=None, preview=False) -> Dict[str, Any]:
+    """Render the real alert message of a rule (sample host, a value inside `band`) and send it to `target` now.
+
+    An admin action: it is delivered even when send_msg is false (send_msg only gates alerts). The text starts with [TEST].
+    preview=True renders only. band = a key of rule.bands (default: the most severe one)."""
+    from .events import Event
+    from .notify import Notifier
+    project = ctx.project()
+    r = _rule_or_404(ctx, rule_id)
+    if not preview and not target:
+        raise _err("invalid", "no target: pick a receiver or group")
+    if not preview and not project.notify.has(target):
+        raise _err("not_found", "'%s' is not a receiver or group" % target)
+    bands = r.bands
+    if not bands:
+        raise _err("invalid", "rule '%s' has no alerting band to test" % r.id)
+    keys = [b[0] for b in bands]
+    band = str(band) if band not in (None, "") else keys[-1]
+    if band not in keys:
+        raise _err("invalid", "band '%s' is not one of: %s" % (band, ", ".join(keys)))
+    if r.kind == "states":
+        spec = next(x for x in r.states if x.key == band)
+        value = spec.lo
+    else:
+        value = float(band)
+    sim = sm_simulate(r, [value] * (max(1, int(-(-((getattr(r, "for_s", 0) or 0)) // 30))) + 1), 30, _sm_settings(project))
+    ev = next((e for row in sim for e in row.events if e.kind in ("alert", "band_up") and not e.quiet), None)
+    if ev is None:
+        raise _err("invalid", "rule '%s' does not alert with value %s" % (r.id, value))
+    ev.grp = next((g for g in project.datasources if re.fullmatch(r.groups or ".*", g)), "TEST")
+    ev.labels = {"hostname": "test-host-01"}
+    n = Notifier(project.notify, project.settings, ctx.clock)
+    text = n.render(ev, r)
+    out = {"rule": r.id, "band": band, "severity": ev.severity, "value": value, "text": text, "default_target": r.route_name(ev.severity),
+           "bands": keys, "sent": False, "results": []}
+    if not preview:
+        out["results"] = [{"receiver": a, "ok": bool(b), "detail": scrub(c)} for a, b, c in n.send_test(target, text)]
+        out["sent"] = any(x["ok"] for x in out["results"])
+    return out
+
+
 def _throwaway_manager(ctx, groups: Dict[str, Any], project):
     pol = Policy.from_settings(project.settings.get("datasource_policy") or {})
     can = {g: project.canary.get(g, []) for g in groups}

@@ -19,7 +19,7 @@ import yaml
 
 from . import service
 
-RULE_SUBS = ("add", "edit", "set", "rm", "enable", "disable", "copy", "import", "export")
+RULE_SUBS = ("add", "edit", "set", "rm", "enable", "disable", "copy", "import", "export", "send-test")
 NOTIFY_SUBS = ("add", "set", "rm", "check")
 ENDPOINT_SUBS = ("group", "add", "set", "rm")
 CONFIG_SUBS = ("get", "set", "unset", "console")
@@ -47,6 +47,11 @@ def add_parsers(P, r, n, e, sl, c):
     x.add_argument("id")
     x.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="e.g. for=2m every=30s notify.default=team 'levels={75: warning, 95: critical}'")
     x.add_argument("--unset", action="append", default=[], metavar="KEY", help="remove a key (repeatable)")
+    x = P(r, "send-test", "render a sample alert of the rule and send it to a receiver/group now (sent even when send_msg is false)")
+    x.add_argument("id")
+    x.add_argument("--to", metavar="NAME", help="receiver or group (default: the rule's own route)")
+    x.add_argument("--band", metavar="KEY", help="level threshold or state key to use (default: the most severe)")
+    x.add_argument("--preview", action="store_true", help="only print the message, send nothing")
     x = P(r, "rm", "delete a rule (dry run unless --yes)")
     x.add_argument("id")
     x.add_argument("--yes", action="store_true")
@@ -343,6 +348,20 @@ def rule(args, ctx, o):
             for e in res["errors"]:
                 o.p("  %s: %s" % (e["id"] or "?", e["error"]))
         return K.EXIT_ERR if res["errors"] else K.EXIT_OK
+    if sub == "send-test":
+        pv = service.rule_send_test(ctx, args.id, "", band=args.band, preview=True)
+        target = args.to or pv["default_target"]
+        res = pv if args.preview else service.rule_send_test(ctx, args.id, target, band=args.band)
+        if o.json:
+            o.dump(res)
+        else:
+            o.p(res["text"])
+            if args.preview:
+                o.p("(preview only, nothing sent)")
+            else:
+                for x in res["results"]:
+                    o.p("%s: %s %s" % (x["receiver"], "sent" if x["ok"] else "FAILED", x["detail"]))
+        return K.EXIT_OK if args.preview or res["sent"] else K.EXIT_ERR
     if sub == "export":
         project = ctx.project()
         rules = project.rules

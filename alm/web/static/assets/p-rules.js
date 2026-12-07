@@ -29,7 +29,7 @@
         '<b>' + esc(r.title) + '</b><div class="muted mono" style="font-size:12px">' + esc(r.id) + (r.depends_on.length ? ' · ⛓ ' + esc(r.depends_on.join(',')) : '') + '</div>',
         '<span class="badge b-gray">' + esc(r.kind) + '</span>', '<span class="mono" style="display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(r.query) + '</span>',
         '<span class="mono">' + esc(r.groups) + '</span>', esc(r.every + ' / ' + r['for']), state,
-        rowMenu([[T('Edit'), 'edit', '', 'rule'], [T('Simulate'), 'sim', '', 'zap']].concat(admin ? [[T('Duplicate'), 'dup', '', 'copy'], [T('Delete'), 'del', 'del', 'x']] : []))] };
+        rowMenu([[T('Edit'), 'edit', '', 'rule'], [T('Simulate'), 'sim', '', 'zap']].concat(admin ? [[T('Send test…'), 'stest', '', 'send'], [T('Duplicate'), 'dup', '', 'copy'], [T('Delete'), 'del', 'del', 'x']] : []))] };
     }));
   }
   function load() { return API.get('/api/rules').then(function (r) { LIST = r; document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); }
@@ -213,6 +213,30 @@
     return API.get('/api/rules/' + API.enc(id)).then(function (r) { openEditor(r.rule, mode, tab); });
   }
 
+  function sendTest(id) {
+    var tgt = Object.keys(NOTIFY.groups).concat(Object.keys(NOTIFY.receivers)).map(function (n) { return [n, n]; });
+    API.post('/api/rules/' + API.enc(id) + '/send-test', { preview: true }, { quiet: true }).then(function (pv) {
+      var show = function (m, v) {
+        var o = m.querySelector('#stp'); if (!o) return;
+        API.post('/api/rules/' + API.enc(id) + '/send-test', { preview: true, band: v.band }, { quiet: true }).then(function (r) { o.textContent = r.text; }, function (e) { o.textContent = e.message || String(e); });
+      };
+      formModal({ title: T('Send a test alert') + ' · ' + id, okLabel: T('Send now'),
+        banner: T('Sends a sample alert of this rule (made-up host) to the chosen Telegram target right now. It is delivered even if “Send messages” is off, because an administrator asked for it. The text starts with [TEST].'),
+        values: { target: pv.default_target || (tgt[0] || [''])[0], band: pv.band },
+        fields: [{ k: 'target', label: T('Send to'), type: 'select', options: tgt.length ? tgt : [['', '—']], span: 2 }, { k: 'band', label: T('Level / state'), type: 'select', options: pv.bands.map(function (b) { return [b, b]; }), span: 2 }],
+        extra: function () { return '<div class="sec-title" style="margin-top:14px">' + T('Message preview') + '</div><pre class="code" id="stp" style="white-space:pre-wrap">' + esc(pv.text) + '</pre>'; },
+        live: function (m, v) { if (v.band !== show.last) { show.last = v.band; if (show.last !== undefined && (show.n = (show.n || 0) + 1) > 1) show(m, v); } },
+        onSave: function (v) {
+          return API.post('/api/rules/' + API.enc(id) + '/send-test', { target: v.target, band: v.band }, { quiet: true }).then(function (r) {
+            var bad = r.results.filter(function (x) { return !x.ok; });
+            closeAll();
+            if (bad.length) toast(T('Not sent: {d}', { d: bad.map(function (x) { return x.receiver + ' — ' + x.detail; }).join('; ') }), 'err');
+            else toast(T('Test alert sent to {n}', { n: r.results.map(function (x) { return x.receiver; }).join(', ') }));
+          }, function (e) { toast(e.message || String(e), 'err'); });
+        } });
+    }, function (e) { toast(e.message || String(e), 'err'); });
+  }
+
   ALM.start({ page: 'rules', title: T('Rules'), sub: T('Create, edit, test and delete alert rules · hot reloaded, nothing to restart'), doc: T('doc.rules'), init: function () {
     var admin = isAdmin(), c = document.getElementById('content');
     c.innerHTML = '<div class="page-actions"><div class="chips" id="chips"></div><span class="grow"></span>' +
@@ -252,6 +276,7 @@
       }
       if (a && a.dataset.act === 'dup') { openByIdThen(id, 'dup'); return; }
       if (a && a.dataset.act === 'sim') { openByIdThen(id, 'edit', 'sim'); return; }
+      if (a && a.dataset.act === 'stest') { sendTest(id); return; }
       openByIdThen(id, 'edit');
     };
   } });

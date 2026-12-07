@@ -564,7 +564,7 @@ class Notifier(object):
         with self._cond:
             return list(self._ring)
 
-    def send_test(self, target: str, text: str) -> List[Tuple[str, bool, str]]:
+    def send_test(self, target: str, text: str, prefix: str = "[TEST] ") -> List[Tuple[str, bool, str]]:
         names = self.nc.resolve(target) or []
         if not names:
             return [(target, False, "unknown receiver or group")]
@@ -574,7 +574,7 @@ class Notifier(object):
             if cfg is None:
                 out.append((name, False, "unknown receiver"))
                 continue
-            body = "[TEST] " + text
+            body = prefix + text
             try:                                      # a test message is always really sent: send_msg only gates alerts
                 ch = self._channel(cfg["type"])
                 ok, detail = True, "ok"

@@ -412,6 +412,29 @@ class Routes(Base):
         self.assertEqual(len(self.ok(v.get("/api/targets/host?host=h1&refresh=1"))["items"]), 1)              # a viewer never triggers a live fetch
         self.assertEqual(Client(self.app).get("/api/targets/host?host=h1").status_code, 401)
 
+    def test_rule_send_test(self):
+        sent = []
+
+        def fake(inst, cfg, text, timeout=(5, 10)):
+            sent.append(text)
+            from alm.channels.base import SendResult
+            return SendResult(True, "ok")
+        rid = "disk"
+        pv = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"preview": True}))
+        self.assertTrue(pv["bands"] and pv["text"] and not pv["sent"])
+        self.assertEqual(sent, [])
+        target = pv["default_target"] or "team"
+        with mock.patch("alm.channels.telegram.TelegramChannel.send", fake):
+            r = self.ok(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": pv["bands"][0]}))
+        self.assertTrue(r["sent"])
+        self.assertTrue(sent and sent[0].startswith("[TEST] "))
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": "nobody"}).status_code, 404)
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={"target": target, "band": "zzz"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/%s/send-test" % rid, json={}).status_code, 400)
+        self.assertEqual(self.viewer().post("/api/rules/%s/send-test" % rid, json={"preview": True}).status_code, 403)
+        st = self.ok(self.admin.post("/api/rules/node-down/send-test", json={"preview": True}))      # a states rule works too
+        self.assertTrue(st["text"] and st["bands"])
+
     def test_notify_crud_and_masking(self):
         n = self.ok(self.admin.get("/api/notify"))
         self.assertNotIn(TOKEN, json.dumps(n))
