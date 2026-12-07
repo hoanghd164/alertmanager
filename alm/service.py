@@ -827,7 +827,7 @@ def rule_import(ctx, text, overwrite=False) -> Dict[str, Any]:
     return {"imported": list(out["imported"]), "skipped": list(out["skipped"]), "errors": errors}
 
 
-def rule_check_text(ctx, text) -> Dict[str, Any]:
+def rule_check_text(ctx, text, with_rules=False) -> Dict[str, Any]:
     """Validate pasted rules YAML without saving: {ok, count, rules:[{id, errors, warnings}]} or {ok: false, yaml_error}."""
     if not isinstance(text, str):
         raise _err("invalid", "text must be a string")
@@ -875,7 +875,10 @@ def rule_check_text(ctx, text) -> Dict[str, Any]:
             errs.append("duplicate rule id '%s' in this text" % rid)
         seen.add(rid)
         ok = ok and not errs
-        out.append({"id": rid, "errors": errs, "warnings": warns})
+        item = {"id": rid, "errors": errs, "warnings": warns}
+        if with_rules:
+            item["rule"] = rd                                # the parsed mapping, so the editor can fill its form
+        out.append(item)
     return {"ok": ok, "count": len(out), "rules": out}
 
 

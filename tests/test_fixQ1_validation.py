@@ -244,6 +244,23 @@ class WebCheckYaml(unittest.TestCase):
         self.assertTrue(j["errors"])
 
 
+class WebCheckYamlWithRules(WebCheckYaml):
+    """with_rules=true returns the parsed rule so the editor can fill its form (Paste YAML)."""
+    def test_with_rules_returns_parsed_rule(self):
+        txt = "- id: ssl-x\n  title: T\n  query: up\n  when: '<='\n  levels: {5: critical, 15: warning}\n"
+        j = self.admin.post("/api/rules/check-yaml", json={"text": txt, "with_rules": True}).get_json()
+        self.assertEqual(j["count"], 1)
+        self.assertEqual(j["rules"][0]["rule"]["when"], "<=")
+        self.assertEqual(j["rules"][0]["rule"]["id"], "ssl-x")
+        j = self.admin.post("/api/rules/check-yaml", json={"text": txt}).get_json()
+        self.assertNotIn("rule", j["rules"][0])
+
+    def test_static_paste_buttons(self):
+        js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()
+        for needle in ("data-ycopy", "data-ypaste", "data-yapply", "with_rules: true"):
+            self.assertIn(needle, js)
+
+
 class StaticImportModal(unittest.TestCase):
     def test_p_rules_calls_check_yaml_and_escapes(self):
         with open(os.path.join(STATIC, "p-rules.js"), encoding="utf-8") as f:

@@ -694,7 +694,7 @@ def create_app(base=None, config_dir=None):
         d = body()
         if not isinstance(d.get("text"), str):
             raise ApiError("invalid", "text must be a string", 400)
-        return service.rule_check_text(ctx, d["text"])
+        return service.rule_check_text(ctx, d["text"], with_rules=d.get("with_rules") is True)
 
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):

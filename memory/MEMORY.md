@@ -114,3 +114,4 @@ Server lab: venv sẵn tại `/opt/alm-test/venv` (offline wheels), không có i
 - 2026-12-07 (Q1-Q4): lint lỗi mới cho `query` (cấu trúc PromQL + danh sách nhãn by/on/...) và `{{ }}` không cân (config.py `promql_structure_problem`, `template_brace_problems`); `service.rule_check_text` + `POST /api/rules/check-yaml` (cho cả viewer, không ghi); YamlError có line/column; import modal kiểm live (p-rules.js); tests/test_fixQ1_validation.py.
 
 - 2026-12-07: rule form now has a "Compare (when)" select (>=, >, <=, <) beside Levels (p-rules.js, help entry `when`, VI in i18n.js; engine/lint already supported it). nginx 499 cause: proxy_pass https:// to plain-HTTP waitress (fix: http://). 836 tests OK.
+- 2026-12-07: rule editor YAML tab has Copy YAML + Paste YAML (inline textarea -> /api/rules/check-yaml with_rules:true -> fills form; re-indents a pasted first line; one rule only). 842 tests OK.

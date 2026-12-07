@@ -100,6 +100,7 @@
 
   function openEditor(src, mode, tab0) {                  // mode: new | edit | dup
     var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'yaml', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
+    var pasteOpen = false, pasteTxt = '', pasteMsg = '', pasteBad = false;
     var admin = isAdmin(), ro = !admin;
     if (mode === 'dup') { m.id = m.id + '-copy'; m.title = m.title + ' (copy)'; }
     var others = LIST.filter(function (x) { return x.id !== orig; }).map(function (x) { return [x.id, x.id]; });
@@ -139,8 +140,15 @@
     var chipsOf = function (k, opts) { return '<div class="chips" data-multi="' + k + '">' + (opts.map(function (p) { return '<button type="button" class="chip ' + (m[k].indexOf(p[0]) >= 0 ? 'on' : '') + '" data-v="' + esc(p[0]) + '"' + dis + '>' + esc(p[1]) + '</button>'; }).join('') || '<span class="muted">' + T('none') + '</span>') + '</div>'; };
     var sevOpts = SEVS.map(function (s) { return [s, s]; });
 
+    function yamlTools() {
+      return '<div class="row" style="margin-bottom:10px;gap:8px"><button type="button" class="btn sm" data-ycopy>' + icon('copy') + ' ' + T('Copy YAML') + '</button>' +
+        (ro ? '' : '<button type="button" class="btn sm" data-ypaste>' + icon('dl') + ' ' + T('Paste YAML') + '</button>') + '</div>' +
+        (pasteOpen && !ro ? '<div style="margin-bottom:12px"><textarea id="ypt" rows="9" class="mono" style="width:100%" placeholder="' + esc(T('Paste one rule here (the same text the YAML tab shows)')) + '">' + esc(pasteTxt) + '</textarea>' +
+          '<div class="row" style="margin-top:8px;gap:8px"><button type="button" class="btn primary sm" data-yapply>' + T('Apply to form') + '</button><button type="button" class="btn sm" data-ycancel>' + T('Cancel') + '</button></div>' +
+          '<div class="hint' + (pasteBad ? ' err' : '') + '" id="ypm" style="margin-top:6px" aria-live="polite">' + esc(pasteMsg) + '</div></div>' : '');
+    }
     function right() {
-      if (tab === 'yaml') return (L.errors.length ? '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('The rule has {n} error(s): see the Lint tab.', { n: num(L.errors.length) }) + '</div></div>' : '') + yamlBlock(L.yaml || T('(nothing to show yet)'));
+      if (tab === 'yaml') return yamlTools() + (L.errors.length ? '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('The rule has {n} error(s): see the Lint tab.', { n: num(L.errors.length) }) + '</div></div>' : '') + yamlBlock(L.yaml || T('(nothing to show yet)'));
       if (tab === 'lint') {
         var h = L.errors.map(function (x) { return '<div class="it e">' + icon('alert') + '<div><b>' + T('Error') + '</b> ' + esc(x) + '</div></div>'; }).join('') + L.warnings.map(function (x) { return '<div class="it w">' + icon('alert') + '<div><b>' + T('Warning') + '</b> ' + esc(x) + '</div></div>'; }).join('');
         return '<div class="lint">' + (h || '<div class="it o">' + icon('check') + '<div>' + T('No problems found.') + '</div></div>') + '</div>';
@@ -229,7 +237,53 @@
         }).then(null, function () { sv.disabled = false; });
       };
     }
+    function copyYaml(t) {
+      var ok = function () { toast(T('YAML copied')); }, fb = function () {
+        var a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a); a.select();
+        var good = false; try { good = document.execCommand('copy'); } catch (e) { good = false; } a.remove();
+        if (good) ok(); else toast(T('Copy failed: select the YAML and copy it by hand'), 'err');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, fb); else fb();
+    }
+    /* a copy from the page often loses the indent of the first line ("- id:" at column 0, the rest at 4): re-indent it */
+    function fixIndent(t) {
+      var ls = t.replace(/\r/g, '').split('\n'), i = 0, r = 1e9, j;
+      while (i < ls.length && !ls[i].trim()) i++;
+      if (i >= ls.length || !/^- /.test(ls[i])) return t;
+      for (j = i + 1; j < ls.length; j++) if (ls[j].trim()) r = Math.min(r, ls[j].match(/^ */)[0].length);
+      if (r >= 2 && r < 1e9) ls[i] = new Array(r - 1).join(' ') + ls[i];
+      return ls.join('\n');
+    }
+    function pasteCheck(txt) {
+      return API.post('/api/rules/check-yaml', { text: txt, with_rules: true }, { quiet: true }).then(function (r) {
+        var fx = fixIndent(txt);
+        return (r.yaml_error && fx !== txt) ? API.post('/api/rules/check-yaml', { text: fx, with_rules: true }, { quiet: true }) : r;
+      });
+    }
+    function applyPaste() {
+      var say = function (t, bad) { pasteMsg = t; pasteBad = !!bad; var e = document.getElementById('ypm'); if (e) { e.textContent = t; e.className = 'hint' + (bad ? ' err' : ''); } };
+      if (!pasteTxt.trim()) { say(T('Paste a rule first'), true); return; }
+      say('…', false);
+      pasteCheck(pasteTxt).then(function (r) {
+        if (r.yaml_error) { var ye = r.yaml_error; say(T('YAML error') + ' · ' + (ye.line ? T('line {l}, col {c}', { l: num(ye.line), c: num(ye.column || 1) }) + ': ' : '') + String(ye.message || ''), true); return; }
+        if (r.count !== 1) { say(T('Paste exactly one rule (found {n}); use Import YAML for several', { n: num(r.count || 0) }), true); return; }
+        var it = r.rules[0];
+        if (it.errors.length) { say(T('The rule has {n} error(s)', { n: num(it.errors.length) }) + ': ' + it.errors.slice(0, 3).join(' · '), true); return; }
+        base = clone(it.rule); m = toModel(base);
+        pasteOpen = false; pasteTxt = ''; pasteMsg = ''; pasteBad = false;
+        draw(); lint();
+        toast(T('Form filled from the YAML: review it and press Save'));
+      }, function () { say(T('Could not check the YAML (server error)'), true); });
+    }
     function wireRight() {
+      var yc = document.querySelector('[data-ycopy]');
+      if (yc) yc.onclick = function () { copyYaml(L.yaml || ''); };
+      var yp = document.querySelector('[data-ypaste]');
+      if (yp) yp.onclick = function () { pasteOpen = !pasteOpen; upd(); var t = document.getElementById('ypt'); if (t) t.focus(); };
+      var yt = document.getElementById('ypt');
+      if (yt) yt.oninput = function () { pasteTxt = yt.value; };
+      var ya = document.querySelector('[data-yapply]'); if (ya) ya.onclick = applyPaste;
+      var yx = document.querySelector('[data-ycancel]'); if (yx) yx.onclick = function () { pasteOpen = false; upd(); };
       var g = document.getElementById('simgo'); if (!g) return;
       g.onclick = function () {
         simTxt = document.getElementById('simv').value; g.disabled = true;
