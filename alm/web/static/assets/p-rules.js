@@ -104,7 +104,7 @@
     var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'preview', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
     var pasteOpen = false, pasteTxt = '', pasteMsg = '', pasteBad = false;
     /* detected labels of the query (one live query, nothing stored) and the live message preview */
-    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvSeq = 0;
+    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvSeq = 0, pvBand = null;
     var detKey = function () { return m.query.trim() + '|' + m.groups; };
     var splitList = function (s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
     var admin = isAdmin(), ro = !admin;
@@ -227,12 +227,18 @@
         live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
         detBusy ? T('Looking for a real series…') :
         T('Made-up example: no real series was found, so values like example-cluster stand for the labels of your metric.');
-      var msgs = (PV.messages || []).map(function (x) {
+      /* one level at a time (chips), as its Alert + Resolved pair */
+      var all = PV.messages || [], alerts = all.filter(function (x) { return x.kind === 'alert'; });
+      var cur = alerts.filter(function (x) { return x.band === pvBand; })[0] || alerts[0];
+      var chips = alerts.length > 1 ? '<div class="chips" style="margin:6px 0">' + alerts.map(function (x) {
+        return '<button type="button" class="chip ' + (x === cur ? 'on' : '') + '" data-pvb="' + esc(x.band) + '">' + esc((x.severity || '?') + (m.type === 'levels' ? ' ' + m.when + ' ' : ' · ') + x.band) + '</button>';
+      }).join('') + '</div>' : '';
+      var msgs = all.filter(function (x) { return cur && x.band === cur.band; }).map(function (x) {
         return '<div class="muted" style="font-size:12px;font-weight:600;margin:10px 0 4px">' + esc(x.kind === 'resolved' ? T('Resolved') : T('Alert') + (x.severity ? ' · ' + x.severity : '')) + '</div><pre class="code" style="white-space:pre-wrap">' + esc(x.text) + '</pre>';
       }).join('');
       if (!m.id.trim() || !m.query.trim()) return '<div class="muted" style="padding:6px 2px">' + T('Fill in the rule id and the query: the message preview appears as soon as the rule is valid.') + '</div>';
       return '<div class="muted" style="font-size:12px;margin-bottom:6px">' + T('Updates as you type. Nothing is sent.') + '</div><div class="hint" style="margin-bottom:4px">' + esc(note) + '</div>' +
-        (PV.ok ? '<div style="max-height:65vh;overflow:auto">' + (msgs || '<pre class="code">…</pre>') + '</div>' :
+        (PV.ok ? chips + '<div style="max-height:65vh;overflow:auto">' + (msgs || '<pre class="code">…</pre>') + '</div>' :
           '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('Fix this to see the preview:') + '<ul style="margin:6px 0 0 16px">' + (PV.errors || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>');
     }
     function upd() { var p = document.getElementById('rp'); if (!p) return; p.innerHTML = right(); hydrate(p); wireRight(); var n = L.errors.length + L.warnings.length, b = document.getElementById('lintn'); if (b) { b.textContent = n || ''; b.hidden = !n; } }
@@ -282,7 +288,7 @@
       mm.querySelectorAll('[data-lv]').forEach(function (i) { i.oninput = function () { var p = i.dataset.lv.split(':'); m.levels[+p[0]][p[1]] = i.value; changed(); }; });
       mm.querySelectorAll('[data-lvs]').forEach(function (i) { i.onchange = function () { m.levels[+i.dataset.lvs].s = i.value; changed(); }; });
       mm.querySelectorAll('[data-st]').forEach(function (i) { i.oninput = i.onchange = function () { var p = i.dataset.st.split(':'); m.states[+p[0]][p[1]] = i.value; changed(); }; });
-      mm.querySelectorAll('[data-rm]').forEach(function (b) { b.onclick = function () { var p = b.dataset.rm.split(':'); (p[0] === 'lv' ? m.levels : m.states).splice(+p[1], 1); draw(); lint(); }; });
+      mm.querySelectorAll('[data-rm]').forEach(function (b) { b.onclick = function () { var p = b.dataset.rm.split(':'); (p[0] === 'lv' ? m.levels : m.states).splice(+p[1], 1); draw(); lint(); preview(); }; });
       mm.querySelectorAll('[data-add]').forEach(function (b) { b.onclick = function () { if (b.dataset.add === 'lv') m.levels.push({ t: '', s: 'warning' }); else m.states.push({ v: '', name: '', bad: 'warning' }); draw(); }; });
       mm.querySelectorAll('[data-swf]').forEach(function (b) { b.onclick = function () { m.enable = !m.enable; draw(); lint(); }; });
       mm.querySelectorAll('[data-multi]').forEach(function (w) { w.onclick = function (e) { var c = e.target.closest('[data-v]'); if (!c || ro) return; var a = m[w.dataset.multi], i = a.indexOf(c.dataset.v); if (i < 0) a.push(c.dataset.v); else a.splice(i, 1); c.classList.toggle('on'); changed(); }; });
@@ -347,6 +353,7 @@
       }, function () { say(T('Could not check the YAML (server error)'), true); });
     }
     function wireRight() {
+      document.querySelectorAll('[data-pvb]').forEach(function (b) { b.onclick = function () { pvBand = b.dataset.pvb; upd(); }; });
       var yc = document.querySelector('[data-ycopy]');
       if (yc) yc.onclick = function () { copyYaml(L.yaml || ''); };
       var yp = document.querySelector('[data-ypaste]');

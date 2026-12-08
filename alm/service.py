@@ -1250,7 +1250,7 @@ def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert"
     """The message an alert of this (unsaved) rule would carry: -> {ok, text} or {ok: false, errors}. Nothing is sent or stored.
 
     labels/value/grp = a real series (from rule_detect_labels); without them made-up example labels are used.
-    messages = every alerting level of the rule plus its Resolved, so they can be shown side by side."""
+    messages = the alert of every level of the rule, then the Resolved of every level (the editor shows one level's pair at a time)."""
     project = ctx.project()
     try:
         _d, rule = _rule_from_dict(project, rule_dict)
@@ -1267,9 +1267,9 @@ def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert"
     except ServiceError as e:
         return {"ok": False, "errors": [e.message], "text": ""}
     now_band = classify(rule, labs, float(value)) if value is not None else None
-    keys = [b[0] for b in rule.bands][-6:]
+    keys = [b[0] for b in rule.bands][-12:]
     messages = []
-    for knd, band in [("alert", k) for k in keys] + [("resolved", keys[-1])]:
+    for knd, band in [("alert", k) for k in keys] + [("resolved", k) for k in keys]:
         real = float(value) if knd == "alert" and now_band is not None and now_band.key == band else None
         try:
             one = rule_send_test(ctx, rule.id, "", band=band, preview=True, kind=knd, labels=labs, value=real, grp=grp, rule_obj=rule)
