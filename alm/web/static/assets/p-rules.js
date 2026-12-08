@@ -104,7 +104,7 @@
     var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'preview', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
     var pasteOpen = false, pasteTxt = '', pasteMsg = '', pasteBad = false;
     /* detected labels of the query (one live query, nothing stored) and the live message preview */
-    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvKind = 'alert', pvSeq = 0;
+    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvSeq = 0;
     var detKey = function () { return m.query.trim() + '|' + m.groups; };
     var splitList = function (s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
     var admin = isAdmin(), ro = !admin;
@@ -212,8 +212,8 @@
       if (ro) return Promise.resolve();                                   // read-only viewers cannot call the preview API
       if (m.query.trim() && detTried !== detKey()) detectSoon();
       if (!m.id.trim() || !m.query.trim()) { ++pvSeq; PV = { ok: true, text: '', errors: [], source: '' }; if (tab === 'preview') upd(); return Promise.resolve(); }   // a blank new rule: nothing to render yet
-      var my = ++pvSeq, body = { rule: toDict(m, base), kind: pvKind };
-      if (DET && DET.sample && DET.key === detKey()) { body.labels = DET.sample.labels; body.value = DET.sample.value; body.group = DET.group; }
+      var my = ++pvSeq, body = { rule: toDict(m, base) };
+      if (DET && DET.sample && DET.key === detKey()) { body.labels = DET.sample.labels; body.group = DET.group; if (DET.sample.value != null) body.value = DET.sample.value; }
       return API.post('/api/rules/preview', body, { quiet: true }).then(function (r) { if (my === pvSeq) { PV = r; if (tab === 'preview') upd(); } },
         function (e) { if (my === pvSeq) { PV = { ok: false, errors: [(e && e.message) || String(e)], text: '' }; if (tab === 'preview') upd(); } });
     }
@@ -221,17 +221,19 @@
     function previewPane() {
       if (ro) return '<div class="muted">' + T('The message preview is available to administrators.') + '</div>';
       var live = DET && DET.sample && DET.key === detKey();
-      var note = live && PV.source === 'live-labels' ? T('Real labels from your query (group {g}). That series is healthy right now (value {v}), so the value shown is a sample of the highest level.', { g: DET.group, v: fmtVal(DET.sample.value) }) :
+      var note = live && DET.example === 'history' ? T('The query returns nothing right now: the labels come from a series it returned in the last 7 days (group {g}). Values are samples.', { g: DET.group }) :
+        live && DET.example === 'metric' ? T('The query returned nothing in the last 7 days: the labels come from another series of the same metric (group {g}). Values are samples.', { g: DET.group }) :
+        live && PV.source === 'live-labels' ? T('Real labels from your query (group {g}). That series is healthy right now (value {v}), so the values shown are samples of each level.', { g: DET.group, v: fmtVal(DET.sample.value) }) :
         live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
         detBusy ? T('Looking for a real series…') :
-        (DET && DET.key === detKey()) ? T('A made-up host: the query returns no series right now (group {g}), so label placeholders stay empty.', { g: DET.group }) :
-        T('A made-up host. Press Detect labels (under the query) to preview with a real series.');
+        T('Made-up example: no real series was found, so values like example-cluster stand for the labels of your metric.');
+      var msgs = (PV.messages || []).map(function (x) {
+        return '<div class="muted" style="font-size:12px;font-weight:600;margin:10px 0 4px">' + esc(x.kind === 'resolved' ? T('Resolved') : T('Alert') + (x.severity ? ' · ' + x.severity : '')) + '</div><pre class="code" style="white-space:pre-wrap">' + esc(x.text) + '</pre>';
+      }).join('');
       if (!m.id.trim() || !m.query.trim()) return '<div class="muted" style="padding:6px 2px">' + T('Fill in the rule id and the query: the message preview appears as soon as the rule is valid.') + '</div>';
-      return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" class="select" style="width:auto" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
-        '<span class="muted" style="font-size:12px">' + T('Updates as you type. Nothing is sent.') + '</span></div>' +
-        (PV.ok ? '<pre class="code" id="pvtxt" style="white-space:pre-wrap">' + esc(PV.text || '…') + '</pre>' :
-          '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('Fix this to see the preview:') + '<ul style="margin:6px 0 0 16px">' + (PV.errors || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>') +
-        '<div class="hint">' + esc(note) + '</div>';
+      return '<div class="muted" style="font-size:12px;margin-bottom:6px">' + T('Updates as you type. Nothing is sent.') + '</div><div class="hint" style="margin-bottom:4px">' + esc(note) + '</div>' +
+        (PV.ok ? '<div style="max-height:65vh;overflow:auto">' + (msgs || '<pre class="code">…</pre>') + '</div>' :
+          '<div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('Fix this to see the preview:') + '<ul style="margin:6px 0 0 16px">' + (PV.errors || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>');
     }
     function upd() { var p = document.getElementById('rp'); if (!p) return; p.innerHTML = right(); hydrate(p); wireRight(); var n = L.errors.length + L.warnings.length, b = document.getElementById('lintn'); if (b) { b.textContent = n || ''; b.hidden = !n; } }
 
@@ -351,7 +353,6 @@
       if (yp) yp.onclick = function () { pasteOpen = !pasteOpen; upd(); var t = document.getElementById('ypt'); if (t) t.focus(); };
       var yt = document.getElementById('ypt');
       if (yt) yt.oninput = function () { pasteTxt = yt.value; };
-      var pk = document.getElementById('pvk'); if (pk) pk.onchange = function () { pvKind = pk.value; preview(); };
       var ya = document.querySelector('[data-yapply]'); if (ya) ya.onclick = applyPaste;
       var yx = document.querySelector('[data-ycancel]'); if (yx) yx.onclick = function () { pasteOpen = false; upd(); };
       var g = document.getElementById('simgo'); if (!g) return;

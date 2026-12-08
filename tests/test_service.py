@@ -867,6 +867,31 @@ class LiveCalls(Env):
         other.set_result("disk_used", vec())                                  # nobody has it: the first answer, empty
         self.assertEqual(s.rule_detect_labels(c, "disk_used", ".*")["group"], "G1")
 
+    def test_preview_examples_and_every_level_plus_resolved(self):
+        c = self.ctx()
+        q = 'ceph_health_detail{severity="HEALTH_ERR"}'
+        d = dict(s.rule(c, "disk")["rule"], id="ceph", query=q, message="check {{ labels.name }} is {{ labels.severity }} on {{ labels.cluster }}")
+        # nothing anywhere: example values, never an empty placeholder
+        pv = s.rule_preview(c, d)
+        self.assertEqual(pv["source"], "sample")
+        self.assertIn("check example-name is HEALTH_ERR on example-cluster", pv["text"])
+        self.assertEqual([(m["kind"], m["severity"]) for m in pv["messages"]][-1][0], "resolved")
+        self.assertEqual([m["severity"] for m in pv["messages"] if m["kind"] == "alert"], ["warning", "critical"])
+        self.assertIn("Duration: ", pv["messages"][-1]["text"])
+        # empty now, but seen in the past: real labels, no value presented as current
+        self.prom.set_result("last_over_time((%s)[7d:10m])" % q, vec(({"name": "OSD_DOWN", "severity": "HEALTH_ERR", "cluster": "c1"}, 1)))
+        det = s.rule_detect_labels(c, q, "G1")
+        self.assertEqual((det["example"], det["series_count"], det["sample"]["value"]), ("history", 0, None))
+        pv = s.rule_preview(c, d, labels=det["sample"]["labels"], grp=det["group"])
+        self.assertIn("check OSD_DOWN is HEALTH_ERR on c1", pv["messages"][0]["text"])
+        # never returned by the query: any series of the same metric
+        self.prom.set_result("last_over_time((%s)[7d:10m])" % q, vec())
+        self.prom.set_result("last_over_time(ceph_health_detail[7d])", vec(({"name": "X", "cluster": "c2"}, 0)))
+        self.assertEqual(s.rule_detect_labels(c, q, "G1")["example"], "metric")
+        self.assertEqual(s._metric_names('sum by (cluster) (rate(node_cpu_seconds_total[5m])) / on (cluster) up_total'),
+                         ["node_cpu_seconds_total", "up_total"])
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
+
     def test_detect_labels_and_preview_of_an_unsaved_rule(self):
         self.prom.set_result("disk_used", vec(({"host": "a", "job": "j", "mountpoint": "/data"}, 95), ({"host": "b", "job": "j", "mountpoint": "/"}, 10)))
         c = self.ctx()

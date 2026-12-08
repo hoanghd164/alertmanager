@@ -1200,15 +1200,57 @@ def rule_detect_labels(ctx, query, groups=".*") -> Dict[str, Any]:
             e = names.setdefault(k, {"name": k, "sample": str(x)[:80], "count": 0})
             e["count"] += 1
     first = res.series[0] if res.series else None
-    return {"group": chosen, "series_count": len(res.series), "took_ms": round(took),
+    example = ""
+    if first is None:           # nothing right now (typical for alert-only metrics): borrow real labels from the past, for display only
+        chosen, first, example = _example_series(ctx, project, query.strip(), groups or ".*", chosen)
+        for k, x in (first[0].items() if first else ()):
+            if k != "__name__":
+                names.setdefault(k, {"name": k, "sample": str(x)[:80], "count": 1})
+    return {"group": chosen, "series_count": len(res.series), "took_ms": round(took), "example": example,
             "labels": sorted(names.values(), key=lambda e: e["name"]),
-            "sample": {"labels": {k: str(x) for k, x in first[0].items() if k != "__name__"}, "value": first[1]} if first else None}
+            "sample": {"labels": {k: str(x) for k, x in first[0].items() if k != "__name__"},
+                       "value": None if example else first[1]} if first else None}
+
+
+def _metric_names(query: str) -> List[str]:
+    """Best guess of the metric names inside a PromQL expression (only used to find an example series)."""
+    q = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', query)
+    found = re.findall(r"([a-zA-Z_:][a-zA-Z0-9_:]*)\s*\{", q)
+    q = re.sub(r"\{[^}]*\}|\[[^\]]*\]|\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", " ", q)
+    found += [n for n in re.findall(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\b(?!\s*[({])", q) if "_" in n or ":" in n]
+    return [n for i, n in enumerate(found) if n not in found[:i] and n not in ("by", "without")]
+
+
+def _example_series(ctx, project, query, groups, chosen):
+    """-> (group, (labels, value) or None, "history" | "metric" | ""): what the query returned in the last 7 days, else any series of its metric."""
+    from types import SimpleNamespace
+    tries = [("history", "last_over_time((%s)[7d:10m])" % query)]
+    tries += [("metric", "last_over_time(%s[7d])" % n) for n in _metric_names(query)[:2]]
+    for how, q in tries:
+        try:
+            grp, res, _t = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=q, groups=groups), None, need_series=True)
+        except ServiceError:
+            continue
+        if res.series:
+            return grp, res.series[0], how
+    return chosen, None, ""
+
+
+def _made_up_labels(rule) -> Dict[str, str]:
+    """No real series at all: a fake host, the query's equality matchers, and example-<name> for every label the message refers to."""
+    out = {"hostname": "test-host-01"}
+    out.update({k: v for k, v in re.findall(r'([a-zA-Z_]\w*)\s*=\s*"([^"\\]*)"', rule.query) if v and k != "__name__"})
+    wanted = re.findall(r"\{\{\s*labels\.(\w+)", "%s %s" % (rule.title or "", getattr(rule, "message", "") or ""))
+    for k in wanted + list(rule.show_labels or []):
+        out.setdefault(k, "example-%s" % k)
+    return out
 
 
 def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert") -> Dict[str, Any]:
     """The message an alert of this (unsaved) rule would carry: -> {ok, text} or {ok: false, errors}. Nothing is sent or stored.
 
-    labels/value/grp = a real series (from rule_detect_labels); without them a made-up host is used."""
+    labels/value/grp = a real series (from rule_detect_labels); without them made-up example labels are used.
+    messages = every alerting level of the rule plus its Resolved, so they can be shown side by side."""
     project = ctx.project()
     try:
         _d, rule = _rule_from_dict(project, rule_dict)
@@ -1218,12 +1260,25 @@ def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert"
         raise _err("invalid", "labels must be a mapping")
     if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
         raise _err("invalid", "value must be a number")
+    made_up = not labels
+    labs = _made_up_labels(rule) if made_up else {str(k): str(x) for k, x in labels.items()}
     try:
-        out = rule_send_test(ctx, rule.id, "", preview=True, kind=kind, labels=({str(k): str(x) for k, x in labels.items()} if labels else None),
-                             value=value, grp=grp, rule_obj=rule)
+        out = rule_send_test(ctx, rule.id, "", preview=True, kind=kind, labels=labs, value=value, grp=grp, rule_obj=rule)
     except ServiceError as e:
         return {"ok": False, "errors": [e.message], "text": ""}
-    return {"ok": True, "text": out["text"], "severity": out["severity"], "value": out["value"], "band": out["band"], "source": out["source"]}
+    now_band = classify(rule, labs, float(value)) if value is not None else None
+    keys = [b[0] for b in rule.bands][-6:]
+    messages = []
+    for knd, band in [("alert", k) for k in keys] + [("resolved", keys[-1])]:
+        real = float(value) if knd == "alert" and now_band is not None and now_band.key == band else None
+        try:
+            one = rule_send_test(ctx, rule.id, "", band=band, preview=True, kind=knd, labels=labs, value=real, grp=grp, rule_obj=rule)
+        except ServiceError as e:
+            messages.append({"kind": knd, "band": band, "severity": "", "value": None, "text": e.message})
+            continue
+        messages.append({"kind": knd, "band": band, "severity": one["severity"], "value": one["value"], "text": one["text"]})
+    return {"ok": True, "text": out["text"], "severity": out["severity"], "value": out["value"], "band": out["band"],
+            "source": "sample" if made_up else out["source"], "messages": messages}
 
 
 def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict[str, Any]:

@@ -340,8 +340,10 @@ Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
   các label có thật thành chip để bấm chọn cho cả **Extra lines (show labels)** lẫn **Hide labels**, nên không gõ sai tên.
   Tab **Preview** bên phải form hiện nội dung tin sẽ nhận và cập nhật khi bạn sửa form. Form **tự dò label** (khoảng 1,5 giây sau khi query hoặc
   groups đổi, kể cả rule mới và sau Paste YAML) để preview bằng series thật; series đang khoẻ vẫn dùng nhãn thật + giá trị mẫu của mức cao nhất.
-  Dò label / Preview / Send test hỏi lần lượt các group khớp `groups` cho tới khi gặp group có metric. Chỉ khi không group nào trả về series thì
-  preview mới dùng host giả `test-host-01` (các biến `{{ labels.x }}` trống) và có dòng ghi chú nói rõ.
+  Dò label / Preview / Send test hỏi lần lượt các group khớp `groups` cho tới khi gặp group có metric. Preview hiện **cùng lúc** tin của từng mức
+  cảnh báo (warning, critical...) và tin Resolved. Khi query đang không trả về gì (ví dụ metric chỉ có lúc lỗi), giá trị ví dụ được lấy theo thứ tự:
+  series mà query trả về trong 7 ngày qua, rồi series bất kỳ của cùng metric trong 7 ngày, cuối cùng là giá trị giả (`example-cluster`, giá trị lấy
+  từ matcher `label="..."` trong query, host `test-host-01`). Dòng ghi chú trên preview nói rõ đang dùng nguồn nào. Chỉ để xem, không gửi, không lưu.
 - `hide_labels`: label **chỉ ẩn khỏi tin nhắn** (dòng `Hostname:` / `Labels:`), ví dụ `[job, instance]`. Không đổi định danh series
   hay dữ liệu lưu trong DB nên sửa lúc nào cũng an toàn; `{{ labels.x }}` trong `message`/`title` vẫn dùng được cho label bị ẩn.
 - Khoá cũ `drop_labels` đã **bỏ**: vẫn đọc được (kể cả `rule_defaults.drop_labels`) nhưng chỉ còn là bí danh của `hide_labels`, kèm cảnh báo lint.
