@@ -45,7 +45,7 @@
   }
   function toModel(d) {
     var isStates = !!d.states && !d.levels;
-    var m = { id: d.id, title: d.title, enable: d.enable !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
+    var m = { id: d.id, title: d.title, enable: d.enable !== false, send_resolved: d.send_resolved !== false, type: isStates ? 'states' : 'levels', query: d.query, levels: [], states: [], unit: d.unit || '', hysteresis: d.hysteresis || 0, when: d.when || '>=',
       'for': d['for'] || '2m', repeat: zero(d.repeat), every: d.every || '30s', groups: d.groups || '.*', on_absent: (d.on_absent && d.on_absent.mode) || 'nodata', expire: (d.on_absent && d.on_absent.expire) || '1d',
       hide: (d.hide_labels || []).concat((d.drop_labels || []).filter(function (x) { return (d.hide_labels || []).indexOf(x) < 0; })).join(', '), show: (d.show_labels || []).join(', '), depends_on: (d.depends_on || []).slice(), match_on: (d.match_on || []).join(', '), notify: (d.notify && typeof d.notify === 'object' && (lk(d.notify, 'default') || lk(d.notify, 'warning'))) || '',
       notify_crit: (d.notify && typeof d.notify === 'object' && lk(d.notify, 'critical')) || '', contacts: (d.contacts || []).slice(), runbook: d.runbook || '', message: d.message || '' };
@@ -57,6 +57,7 @@
   function toDict(m, base) {
     var d = Object.assign({}, base || {});
     d.id = m.id.trim(); d.title = m.title; d.enable = !!m.enable; d.query = m.query;
+    if (m.send_resolved === false) d.send_resolved = false; else delete d.send_resolved;
     if (m.type === 'levels') {
       d.levels = {}; m.levels.forEach(function (l) { if (String(l.t).trim() !== '') d.levels[String(l.t).trim()] = l.s; });
       d.when = m.when || '>='; d.unit = m.unit; d.hysteresis = Number(m.hysteresis) || 0; delete d.states; delete d.bad;
@@ -273,6 +274,7 @@
         field(T('Rule id') + ' *', inp('id', 'disk-used', true), 2, T('Stable id: state follows it, not the title')) + field(T('Title') + ' *', inp('title', 'Disk used'), 2) +
         field(T('Type'), sel('type', [['levels', T('levels — numbers vs thresholds')], ['states', T('states — codes / status values')]], m.type), 2) +
         field(T('Enabled'), '<div class="row" style="height:40px"><button type="button" class="switch ' + (m.enable ? 'on' : '') + '" data-swf="enable"' + dis + ' aria-label="' + esc(T('Enabled')) + '"></button><span class="muted">' + (m.enable ? T('evaluated every loop') : T('ignored')) + '</span></div>', 2) +
+        field(T('Send Resolved message'), '<div class="row" style="height:40px"><button type="button" class="switch ' + (m.send_resolved ? 'on' : '') + '" data-swf="send_resolved"' + dis + ' aria-label="' + esc(T('Send Resolved message')) + '"></button><span class="muted">' + (m.send_resolved ? T('sent when it recovers') : T('closes silently')) + '</span></div>', 4, T('Off for one-time events (for example a failover): the alert still closes and stays in history.')) +
         field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button>' + (ro ? '' : '<button type="button" class="btn sm" data-detect>' + icon('search') + ' ' + T('Detect labels') + '</button>') + '<span class="muted" style="font-size:12px" id="tq"></span><span class="muted" style="font-size:12px" id="dtm">' + esc(detMsg) + '</span></div><div id="tqr">' + tqHtml() + '</div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
         (m.type === 'levels' ? field(T('Levels (threshold → severity)'), lvRows + (ro ? '' : '<button type="button" class="btn sm" data-add="lv">' + icon('rule') + ' ' + T('Add level') + '</button>'), 2) +
           field(T('Compare (when)'), sel('when', [['>=', T('>= value at or above threshold')], ['>', T('> value above threshold')], ['<=', T('<= value at or below threshold')], ['<', T('< value below threshold')]], m.when), 2, T('Use <span class="mono">&lt;=</span> or <span class="mono">&lt;</span> for "low is bad" (days left, free space): list thresholds from high to low, e.g. 30 warning, 7 critical')) +
@@ -306,7 +308,7 @@
       mm.querySelectorAll('[data-st]').forEach(function (i) { i.oninput = i.onchange = function () { var p = i.dataset.st.split(':'); m.states[+p[0]][p[1]] = i.value; changed(); }; });
       mm.querySelectorAll('[data-rm]').forEach(function (b) { b.onclick = function () { var p = b.dataset.rm.split(':'); (p[0] === 'lv' ? m.levels : m.states).splice(+p[1], 1); draw(); lint(); preview(); }; });
       mm.querySelectorAll('[data-add]').forEach(function (b) { b.onclick = function () { if (b.dataset.add === 'lv') m.levels.push({ t: '', s: 'warning' }); else m.states.push({ v: '', name: '', bad: 'warning' }); draw(); }; });
-      mm.querySelectorAll('[data-swf]').forEach(function (b) { b.onclick = function () { m.enable = !m.enable; draw(); lint(); }; });
+      mm.querySelectorAll('[data-swf]').forEach(function (b) { b.onclick = function () { var k = b.dataset.swf; m[k] = !m[k]; draw(); lint(); preview(); }; });
       mm.querySelectorAll('[data-multi]').forEach(function (w) { w.onclick = function (e) { var c = e.target.closest('[data-v]'); if (!c || ro) return; var a = m[w.dataset.multi], i = a.indexOf(c.dataset.v); if (i < 0) a.push(c.dataset.v); else a.splice(i, 1); c.classList.toggle('on'); changed(); }; });
       mm.querySelector('[data-testq]').onclick = function () {
         var out = document.getElementById('tq');

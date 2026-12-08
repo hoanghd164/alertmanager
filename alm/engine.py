@@ -745,6 +745,8 @@ class Engine(object):
                         entry.announced = False
                         entry.extra["swallowed"] = 1
                     self._record("silenced", rule.id, grp, ev.skey, ev.severity, rule.title, "%s muted by %s" % (ev.kind, sid or "pause"), ev.labels, ev.value)
+            if ev.kind == "resolved" and not getattr(rule, "send_resolved", True):
+                ev.quiet, ev.receivers = True, []          # closed and kept in history, nothing sent
             self._record(ev.kind, rule.id, grp, ev.skey, ev.severity, rule.title, self._summary(rule, ev), ev.labels, ev.value, ev.receivers)
             out.append(ev)
         send = [e for e in out if not e.quiet and e.kind not in ("silenced", "nodata_closed")]

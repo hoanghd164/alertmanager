@@ -37,6 +37,7 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 | `runbook` | | `''` | link/hướng dẫn, in vào tin (trừ Resolved) |
 | `message` | | tên state hoặc `value unit` | mẫu nội dung, §11 |
 | `resolved_message` | | `Back to normal` | mẫu nội dung cho Resolved |
+| `send_resolved` | | `true` | `false` = không gửi tin Resolved (alert vẫn đóng, vẫn ghi lịch sử). Dùng cho sự kiện một lần như failover. Web: công tắc **Gửi tin Resolved** trong form rule |
 | `hide_labels` | | `[]` | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn). `drop_labels` cũ vẫn đọc được nhưng chỉ còn là bí danh của key này, kèm cảnh báo lint |
 | `show_labels` | | `[]` | label in thành **dòng riêng** của tin theo thứ tự khai báo, ví dụ `[path, cn]` cho `Path: /etc/...` và `Cn: *.x.tech`; series không có label đó thì bỏ qua; label đã in riêng không lặp lại ở dòng `Labels:` |
 | `rename_labels` | | `{}` | **chưa có tác dụng** (đọc vào, engine không dùng; xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)) |

@@ -370,6 +370,35 @@ class Reads(Env):
         self.assertTrue([r for r in s.config_check(self.ctx(), network=False) if r["status"] == "FAIL"])
 
 
+class SendResolvedOff(Env):
+    """`send_resolved: false`: the alert still closes (history), only the Resolved message is not sent."""
+    def run_episode(self, send_resolved):
+        c = self.ctx()
+        d = dict(s.rule(c, "disk")["rule"])
+        if not send_resolved:
+            d["send_resolved"] = False
+        s.rule_save(c, d, orig_id="disk")
+        self.build()
+        self.sent.clear()
+        self.set("G1", "disk_used", [disk("a", 95)])
+        self.tick(6)
+        alerts = len(self.sent)
+        self.set("G1", "disk_used", [disk("a", 10)])
+        self.tick(6)
+        row = self.db.q1("SELECT state FROM series WHERE rule_id='disk'")
+        return alerts, len(self.sent) - alerts, row[0], self.db.q1("SELECT COUNT(*) FROM events WHERE kind='resolved'")[0]
+
+    def test_default_sends_resolved(self):
+        self.assertEqual(self.run_episode(True), (2, 2, "closed", 1))      # two receivers
+
+    def test_off_closes_silently(self):
+        self.assertEqual(self.run_episode(False), (2, 0, "closed", 1))
+        c = self.ctx()
+        rule = s.rule(c, "disk")["rule"]
+        self.assertIs(rule["send_resolved"], False)                      # survives the save/load round trip
+        self.assertEqual([m["kind"] for m in s.rule_preview(c, rule)["messages"]], ["alert", "alert"])
+
+
 class AlertReset(Env):
     """alert_reset: forget ONE tracked alert; the rule and its baseline stay, so a still-bad metric alerts again after `for`."""
     def test_reset_then_the_series_alerts_again(self):

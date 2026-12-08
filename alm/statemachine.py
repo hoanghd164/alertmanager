@@ -484,7 +484,7 @@ def simulate(rule, values, interval_s=30, settings=None, route=None, baseline=Fa
             entry = None
         msgs = []
         for x in ev:
-            if x.quiet:
+            if x.quiet or (x.kind == "resolved" and not getattr(rule, "send_resolved", True)):
                 continue
             to = ""
             if route:

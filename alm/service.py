@@ -1315,7 +1315,7 @@ def rule_preview(ctx, rule_dict, labels=None, value=None, grp=None, kind="alert"
     now_band = classify(rule, labs, float(value)) if value is not None else None
     keys = [b[0] for b in rule.bands][-12:]
     messages = []
-    for knd, band in [("alert", k) for k in keys] + [("resolved", k) for k in keys]:
+    for knd, band in [("alert", k) for k in keys] + [("resolved", k) for k in keys if rule.send_resolved]:
         real = float(value) if knd == "alert" and now_band is not None and now_band.key == band else None
         try:
             one = rule_send_test(ctx, rule.id, "", band=band, preview=True, kind=knd, labels=labs, value=real, grp=grp, rule_obj=rule)
