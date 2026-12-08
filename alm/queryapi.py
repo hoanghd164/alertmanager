@@ -91,7 +91,7 @@ def token_revoke(db, token_id) -> Dict[str, Any]:
     return {"revoked": token_id}
 
 
-def token_check(db, token, now=None) -> Dict[str, Any]:
+def token_check(db, token, now=None, rate=None) -> Dict[str, Any]:
     """The row of a valid, unexpired token, else QueryApiError(unauthorized / too_many)."""
     now = time.time() if now is None else now
     bad = QueryApiError("unauthorized", "invalid, expired or revoked token")
@@ -103,8 +103,9 @@ def token_check(db, token, now=None) -> Dict[str, Any]:
         raise bad
     with _LOCK:
         hits = _HITS[row["id"]] = [t for t in _HITS.get(row["id"], []) if now - t < 60]
-        if len(hits) >= RATE_PER_MIN:
-            raise QueryApiError("too_many", "more than %d requests per minute for this token" % RATE_PER_MIN)
+        limit = RATE_PER_MIN if rate is None else int(rate)        # 0 = unlimited (set in Settings > Query API)
+        if limit > 0 and len(hits) >= limit:
+            raise QueryApiError("too_many", "more than %d requests per minute for this token (raise it in Settings > Query API)" % limit)
         hits.append(now)
     return row
 

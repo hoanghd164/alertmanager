@@ -101,6 +101,15 @@ class QueryApiWeb(unittest.TestCase):
         tok = self.token()["token"]
         codes = [self.call(tok, "/api/ext/groups").status_code for _ in range(queryapi.RATE_PER_MIN + 1)]
         self.assertEqual((codes[0], codes[-1]), (200, 429))
+        queryapi._HITS.clear()
+        self.assertEqual(self.admin.put("/api/settings", json={"patch": {"query_api": {"rate_per_min": 0}}}).status_code, 200)
+        codes = [self.call(tok, "/api/ext/groups").status_code for _ in range(queryapi.RATE_PER_MIN + 5)]
+        self.assertEqual(set(codes), {200})                           # 0 = unlimited
+        self.assertEqual(self.admin.put("/api/settings", json={"patch": {"query_api": {"rate_per_min": 3}}}).status_code, 200)
+        queryapi._HITS.clear()
+        codes = [self.call(tok, "/api/ext/groups").status_code for _ in range(5)]
+        self.assertEqual(codes, [200, 200, 200, 429, 429])
+        self.assertEqual(self.admin.put("/api/settings", json={"patch": {"query_api": {"rate_per_min": -1}}}).status_code, 400)
         now = time.time()
         for kind, args in (("query", {}), ("query", {"query": "x" * 5000}), ("series", {}), ("nope", {"query": "up"}),
                            ("query_range", {"query": "up", "start": now - 86400, "end": now, "step": 1}),

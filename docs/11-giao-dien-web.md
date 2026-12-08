@@ -164,7 +164,7 @@ Cho phép một máy khác chạy PromQL qua alm (cùng cổng 443 của console
 Chung: `Authorization: Bearer <token>`, `?project=`, `group` (không chọn thì thử lần lượt tới group có dữ liệu), `limit` (số series trả về, mặc định 100, tối đa 1000),
 `timeout` (giây, mặc định 10, tối đa 30). Kết quả: `group`, `endpoint`, `took_ms` (thời gian Prometheus trả lời), `status`, `series_count`, `truncated`, `data`, `error` (lỗi PromQL).
 
-Giới hạn: 60 request/phút mỗi token, query tối đa 4000 ký tự, khoảng thời gian tối đa 31 ngày, 1000 điểm mỗi series, câu trả lời tối đa 8 MB, tối đa 20 token.
+Giới hạn: mặc định 60 request/phút mỗi token (đổi ở **Settings → API truy vấn → Requests per minute**, hoặc `query_api.rate_per_min`; `0` = không giới hạn, đặt lại sau khi dùng xong), query tối đa 4000 ký tự, khoảng thời gian tối đa 31 ngày, 1000 điểm mỗi series, câu trả lời tối đa 8 MB, tối đa 20 token.
 Token **không đăng nhập được** vào console và không gọi được route nào khác; method khác `GET` bị trả 405. Mỗi query được ghi vào log `web` (tên token, IP, group, thời gian, query).
 Token đọc được **mọi metric** của project (không lọc theo label): chỉ cấp cho người được phép xem toàn bộ.
 

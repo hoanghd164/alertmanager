@@ -656,6 +656,8 @@
 "Reset queued · the engine applies it on its next loop (about 30 s)": "Đã ghi nhận yêu cầu · engine sẽ xử lý ở vòng kế tiếp (khoảng 30 giây)",
 "Query API (read only)": "API truy vấn (chỉ đọc)",
 "Allow API queries": "Cho phép truy vấn qua API",
+"Requests per minute (per token)": "Số request mỗi phút (mỗi token)",
+"0 = unlimited. Raise it for a heavy session, then set it back.": "0 = không giới hạn. Nâng lên khi cần chạy nhiều query, xong nên đặt lại.",
 "Lets a client with a token run PromQL through alm. GET only, nothing can be changed.": "Cho máy client có token chạy PromQL qua alm. Chỉ GET, không sửa được gì.",
 "API tokens": "Token API",
 "API on": "API đang mở",

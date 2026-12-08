@@ -112,7 +112,7 @@ def default_settings() -> Dict[str, Any]:
                 "queue_max_age_seconds": 900, "telegram_workers": 8, "per_chat_rate": 20,
                 "show_group": True},                    # False = no "Datasource_group:" line in alert messages
         # read-only PromQL API for outside clients (Bearer token, see Settings > Query API). Off = every token is refused.
-        "query_api": {"enable": False},
+        "query_api": {"enable": False, "rate_per_min": 60},     # requests per token per minute; 0 = unlimited
         # optional HTTP proxy used to reach Telegram (ipaddr/port are used when enable is true)
         "telegram_proxies": {"enable": False, "ipaddr": "x", "port": 3128},
         # Telegram Bot API base (tests point it at a local fake server)
@@ -1262,6 +1262,7 @@ def _validate_settings(s, errs):
     num("digest.threshold", 1, True)
     num("digest.max_items", 1, True)
     boolean("query_api.enable")
+    num("query_api.rate_per_min", 0, True)
     boolean("msg.send_msg")
     boolean("msg.show_group")
     enum("msg.form_msg", ("markdown", "html", "text"))

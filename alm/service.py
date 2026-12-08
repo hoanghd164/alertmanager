@@ -1404,7 +1404,9 @@ def query_token_revoke(ctx, token_id) -> Dict[str, Any]:
 
 def query_token_check(ctx, token) -> Dict[str, Any]:
     """Authenticate a client request -> {id, name}. The token is checked before the switch, so strangers learn nothing."""
-    row = _qapi(queryapi.token_check, ctx.try_db_ro(), token, ctx.now())
+    project = ctx.project_or_none()
+    rate = ((project.settings.get("query_api") or {}).get("rate_per_min") if project is not None else None)
+    row = _qapi(queryapi.token_check, ctx.try_db_ro(), token, ctx.now(), rate)
     if not query_api_enabled(ctx):
         raise _err("forbidden", "the query API is switched off (Settings > Query API)")
     try:
