@@ -521,6 +521,7 @@ class Routes(Base):
         self.assertTrue(any(n.endswith("/main.yml") for n in names))
         self.assertTrue(any(n.endswith("/notify.yml") for n in names))
         self.assertTrue(any(n.endswith("/MANIFEST.txt") for n in names))
+        self.assertTrue(any(n.endswith("/projects.yml") for n in names))
         self.assertFalse(any(".sqlite" in n or "/.backup/" in n for n in names))
         self.assertEqual(self.viewer().get("/api/config/export").status_code, 403)
 

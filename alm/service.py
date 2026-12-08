@@ -3242,18 +3242,33 @@ def config_export(ctx) -> Tuple[str, bytes]:
                 add(os.path.join("external", os.path.basename(os.path.dirname(p)) + "-" + os.path.basename(p)), p)
     except (cfgmod.ConfigError, ValueError, OSError):
         pass
+    extra: List[Tuple[str, bytes]] = []            # projects.yml: enabled flags, default project, console title/language/theme
+    try:                                           # the legacy console login (web.auth) is an account: never exported
+        import yaml
+        reg = cfgmod._plain(projmod.load(ctx.projects_file, create=False))
+        if isinstance(reg.get("web"), dict):
+            reg["web"].pop("auth", None)
+        extra.append(("projects.yml", yaml.safe_dump(reg, sort_keys=False, allow_unicode=True).encode("utf-8")))
+    except Exception:
+        pass
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ctx.now()))
     top = "%s-config-%s" % (ctx.name, stamp)
     manifest = ("alm configuration export\nproject: %s\nversion: %s\ncreated: %s\n\nfiles:\n%s\n\n"
                 "NOT included: the state database (alert state, events, users, query tokens).\n"
                 "WARNING: notify.yml and main.yml can hold bot tokens and datasource credentials. Keep this archive private.\n"
-                % (ctx.name, __version__, fmt_ts(ctx.now()), "\n".join("  " + a for a, _p in entries)))
+                "projects.yml (project registry, no console login) goes to <config dir>/, the other files to <config dir>/%s/.\n"
+                % (ctx.name, __version__, fmt_ts(ctx.now()), "\n".join("  " + a for a in [e[0] for e in extra] + [a for a, _p in entries]),
+                   ctx.name))
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         mi = tarfile.TarInfo(top + "/MANIFEST.txt")
         mb = manifest.encode("utf-8")
         mi.size, mi.mtime, mi.mode = len(mb), int(ctx.now()), 0o600
         tf.addfile(mi, io.BytesIO(mb))
+        for arc, data in extra:
+            ti = tarfile.TarInfo(top + "/" + arc)
+            ti.size, ti.mtime, ti.mode = len(data), int(ctx.now()), 0o600
+            tf.addfile(ti, io.BytesIO(data))
         for arc, p in entries:
             with open(p, "rb") as f:
                 data = f.read()

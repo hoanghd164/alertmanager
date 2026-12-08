@@ -158,7 +158,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | POST /api/projects/<name>/enable|disable|default ; DELETE /api/projects/<name> | - | delete chuyển vào `config/.trash` |
 | POST /api/engine/<kind> | `{wait: bool=true}`; kind = reload|pause|resume|probe_now (khác -> 404) | `{request_id,status,result,engine_alive}` |
 | POST /api/db/backup | `{}` (đích không do client chọn) | `db_backup` |
-| GET /api/config/export | admin; trả `.tar.gz` (main.yml, notify.yml, rules, MANIFEST; không DB), audited | `config_export` |
+| GET /api/config/export | admin; trả `.tar.gz` (main.yml, notify.yml, rules, projects.yml không có web.auth, MANIFEST; không DB), audited | `config_export` |
 | POST /api/db/vacuum | `{}` | `db_vacuum` |
 
 ### Tĩnh
