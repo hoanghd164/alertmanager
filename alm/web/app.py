@@ -748,6 +748,12 @@ def create_app(base=None, config_dir=None):
         return service.rule_preview(ctx, check_lists(d["rule"]), labels=d.get("labels"), value=d.get("value"),
                                     grp=sfield(d, "group") or None, kind=sfield(d, "kind") or "alert")
 
+    @api("/api/rules/add-matcher", ("POST",), audited=False)
+    def r_rule_add_matcher(ctx):
+        """Rewrite a PromQL text: add `label op "value"` to every metric selector (the editor's exclude/only-this-value suggestion). Pure text."""
+        d = body()
+        return service.promql_add_matcher(sfield(d, "query", 20000), sfield(d, "label", 128), sfield(d, "op", 4), d.get("value") if isinstance(d.get("value"), str) else None)
+
     @api("/api/rules/test-query", ("POST",), audited=False)
     def r_rule_test_query(ctx):
         """A few real series of this unsaved rule's query, with the level each would get. Sends and stores nothing."""

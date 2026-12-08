@@ -1234,7 +1234,12 @@ def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
         _d, rule = _rule_from_dict(project, rule_dict)
     except ServiceError:
         rule = None
-    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups), None, need_series=True)
+    drop0 = set(cfgmod.IDENTITY_DROP)
+
+    def alerting(got):          # a group whose answer holds at least one series in an alerting level wins over one that only has healthy series
+        return rule is not None and any(classify(rule, {k: x for k, x in lab.items() if k not in drop0}, v) is not None for lab, v in got.series)
+    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups), None, need_series=True,
+                                    prefer=alerting if rule is not None else None)
     series, example = res.series, ""
     if not series:
         chosen, first, example = _example_series(ctx, project, query.strip(), groups, chosen)
@@ -1257,6 +1262,86 @@ def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
     missing = sorted({u for u in used if u != "datasource_group" and u not in names}) if series else []
     return {"group": chosen, "took_ms": round(took), "series_count": len(res.series), "example": example, "counts": counts,
             "rows": [r for _k, r in rows[:max(1, int(limit))]], "missing_labels": missing, "rule_ok": rule is not None}
+
+
+_PROMQL_WORDS = frozenset(("by", "without", "on", "ignoring", "group_left", "group_right", "and", "or", "unless", "offset", "bool",
+                           "inf", "nan", "start", "end", "atan2", "sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "topk",
+                           "bottomk", "quantile", "count_values", "limitk", "limit_ratio"))
+
+
+def promql_add_matcher(query, label, op, value) -> Dict[str, Any]:
+    """Add `label op "value"` to EVERY metric selector of a PromQL expression (`m` -> `m{label!="v"}`, `m{a="1"}` -> `m{a="1", label!="v"}`).
+
+    op: != (exclude), = (only), !~ (exclude regex), =~ (only regex). Strings, comments, durations, label lists of by/without/on/ignoring/
+    group_left/group_right and function names are left alone. -> {query, selectors}; the count lets the caller tell that nothing matched."""
+    if op not in ("=", "!=", "=~", "!~"):
+        raise _err("invalid", "op must be one of = != =~ !~")
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label):
+        raise _err("invalid", "label is not a valid label name")
+    if not isinstance(value, str) or len(value) > 500:
+        raise _err("invalid", "value must be a string")
+    if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+        raise _err("invalid", "query is empty or too long")
+    if op in ("=~", "!~"):
+        try:
+            re.compile(value)
+        except re.error as e:
+            raise _err("invalid", "value is not a valid regex: %s" % e)
+    matcher = '%s%s"%s"' % (label, op, value.replace("\\", "\\\\").replace('"', '\\"'))
+    q, n, i, out, count = query, len(query), 0, [], 0
+    labels_list = []            # stack of paren states: True while inside a by()/without()/on()... label list
+    prev_word = ""
+    while i < n:
+        c = q[i]
+        if c in "\"'`":                                          # a string
+            j = i + 1
+            while j < n and q[j] != c:
+                j += 2 if (q[j] == "\\" and c != "`") else 1
+            out.append(q[i:j + 1]); i = j + 1; prev_word = ""; continue
+        if c == "#":                                             # a comment to the end of the line
+            j = q.find("\n", i); j = n if j < 0 else j
+            out.append(q[i:j]); i = j; continue
+        if c == "[":                                             # range / subquery: durations only
+            j = q.find("]", i); j = n if j < 0 else j + 1
+            out.append(q[i:j]); i = j; prev_word = ""; continue
+        if c == "(":
+            labels_list.append(prev_word in ("by", "without", "on", "ignoring", "group_left", "group_right"))
+            out.append(c); i += 1; prev_word = ""; continue
+        if c == ")":
+            if labels_list:
+                labels_list.pop()
+            out.append(c); i += 1; prev_word = ""; continue
+        if c == "{":                                             # a selector without a metric name: {job="x"}
+            j, depth = i + 1, 0
+            while j < n and not (q[j] == "}" and depth == 0):
+                if q[j] in "\"'`":
+                    k = j + 1
+                    while k < n and q[k] != q[j]:
+                        k += 2 if (q[k] == "\\" and q[j] != "`") else 1
+                    j = k
+                j += 1
+            body = q[i + 1:j]
+            out.append("{" + (body.rstrip() + ", " if body.strip() else "") + matcher + "}"); count += 1
+            i = j + 1; prev_word = ""; continue
+        if c.isdigit() or (c == "." and i + 1 < n and q[i + 1].isdigit()):     # a number or a duration such as 5m
+            j = i + 1
+            while j < n and (q[j].isalnum() or q[j] in "._"):
+                j += 1
+            out.append(q[i:j]); i = j; prev_word = ""; continue
+        m = re.match(r"[A-Za-z_:][A-Za-z0-9_:]*", q[i:])
+        if m:
+            word = m.group(0); j = i + len(word)
+            rest = q[j:].lstrip()
+            in_list = bool(labels_list and labels_list[-1])
+            if word in _PROMQL_WORDS or in_list or rest.startswith("(") or (word in ("by", "without") and rest.startswith("(")):
+                out.append(word); i = j; prev_word = word; continue
+            if rest.startswith("{"):                             # m{...}: the block is handled by the "{" branch with the name before it
+                out.append(word); i = j; prev_word = word; continue
+            out.append(word + "{" + matcher + "}"); count += 1; i = j; prev_word = word; continue
+        out.append(c); i += 1
+        if not c.isspace():
+            prev_word = ""
+    return {"query": "".join(out), "selectors": count}
 
 
 def _metric_names(query: str) -> List[str]:
@@ -1497,7 +1582,7 @@ def _query_upstream(sess, addr, req, timeout, limit) -> Dict[str, Any]:
     return out
 
 
-def _live_fetch(ctx, project, r, group=None, need_series=False):
+def _live_fetch(ctx, project, r, group=None, need_series=False, prefer=None):
     """One live query of rule `r` on the first usable group's leader -> (group, result, took_ms). Raises ServiceError.
 
     need_series=True (preview / detect / send-test): a group whose answer is empty or failed does not end the search; the first
@@ -1514,7 +1599,7 @@ def _live_fetch(ctx, project, r, group=None, need_series=False):
         raise _err("invalid", "rule '%s' matches no datasource group (groups: %s)" % (id, r.groups))
     mgr = _throwaway_manager(ctx, {g: project.datasources[g] for g in cands}, project)
     try:
-        chosen, res, took = None, None, 0.0
+        chosen, res, took, best = None, None, 0.0, -1
         mgr.probe_all(ctx.now(), force=True)
         for g in cands:
             if not mgr.leader(g):
@@ -1522,9 +1607,11 @@ def _live_fetch(ctx, project, r, group=None, need_series=False):
             t0 = time.time()
             got = mgr.fetch_all([(g, r.query)], max_series=int(project.settings["datasource_policy"].get("max_series", 200000)))[(g, r.query)]
             has = got.ok is True and bool(got.series)
-            if chosen is None or has or (res.ok is not True and got.ok is True):
-                chosen, res, took = g, got, (time.time() - t0) * 1000.0
-            if has or not need_series:
+            # 3 = has series that satisfy `prefer` (e.g. match a level), 2 = has series, 1 = empty answer, 0 = failed; the first best one wins
+            score = (3 if (prefer is None or prefer(got)) else 2) if has else (1 if got.ok is True else 0)
+            if score > best:
+                chosen, res, took, best = g, got, (time.time() - t0) * 1000.0, score
+            if not need_series or score == 3:
                 break
         if not chosen:
             raise _err("unavailable", "no usable Prometheus endpoint in group(s) %s" % ", ".join(cands))

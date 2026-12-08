@@ -934,6 +934,43 @@ class LiveCalls(Env):
         self.assertEqual((r["rule_ok"], r["rows"][0]["severity"], r["series_count"]), (False, "", 16))
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
 
+    def test_promql_add_matcher(self):
+        add = lambda q, op="!=", v="C1", lab="cluster": s.promql_add_matcher(q, lab, op, v)
+        r = add("100 * (node_bonding_slaves - node_bonding_active) / node_bonding_slaves")
+        self.assertEqual(r["query"], '100 * (node_bonding_slaves{cluster!="C1"} - node_bonding_active{cluster!="C1"}) / node_bonding_slaves{cluster!="C1"}')
+        self.assertEqual(r["selectors"], 3)
+        self.assertEqual(add('up{job="node", instance!~".*9100.*"}')["query"], 'up{job="node", instance!~".*9100.*", cluster!="C1"}')
+        self.assertEqual(add('{job="a"}')["query"], '{job="a", cluster!="C1"}')
+        self.assertEqual(add("up{}")["query"], 'up{cluster!="C1"}')
+        q = add('100 * sum by (cluster, instance) (rate(node_network_receive_drop_total{device!~"lo"}[15m])) / (sum by (cluster) (rate(node_network_receive_packets_total[15m])) > 100)')["query"]
+        self.assertEqual(q, '100 * sum by (cluster, instance) (rate(node_network_receive_drop_total{device!~"lo", cluster!="C1"}[15m])) / '
+                            '(sum by (cluster) (rate(node_network_receive_packets_total{cluster!="C1"}[15m])) > 100)')
+        q = add("changes((max by (cluster, ceph_daemon) (ceph_mgr_status))[10m:30s]) * max by (cluster, ceph_daemon) (ceph_mgr_status)")["query"]
+        self.assertEqual(q.count('{cluster!="C1"}'), 2)
+        q = add('a{x="1"} * on (cluster) group_left (name) b offset 5m')["query"]
+        self.assertEqual(q, 'a{x="1", cluster!="C1"} * on (cluster) group_left (name) b{cluster!="C1"} offset 5m')
+        self.assertEqual(add("up", "!~", "a.*|b")["query"], 'up{cluster!~"a.*|b"}')
+        self.assertEqual(add("up", "=", 'say "hi"')["query"], 'up{cluster="say \\"hi\\""}')
+        self.assertEqual(add("vector(0)")["selectors"], 0)
+        self.assertEqual(code_of(s.promql_add_matcher, "up", "cluster", "<>", "x"), "invalid")
+        self.assertEqual(code_of(s.promql_add_matcher, "up", "bad label", "=", "x"), "invalid")
+        self.assertEqual(code_of(s.promql_add_matcher, "up", "c", "=~", "("), "invalid")
+
+    def test_test_query_prefers_a_group_with_a_level_match(self):
+        other = FakePrometheus()
+        other.start()
+        self.addCleanup(other.stop)
+        self.write("main.yml", MAIN.replace('G1: ["10.0.0.1:9090", {endpoint: "10.0.0.2:9090", priority: 5, note: backup}]', 'G1: ["%s"]' % self.prom.addr)
+                   .replace('G2: ["10.0.1.1:9090"]', 'G2: ["%s"]' % other.addr))
+        self.prom.set_result("disk_used", vec(({"host": "healthy"}, 10)))      # G1 answers first but nothing alerts there
+        other.set_result("disk_used", vec(({"host": "bad"}, 95)))
+        c = self.ctx()
+        r = s.rule_test_query(c, dict(s.rule(c, "disk")["rule"], id="unsaved"))
+        self.assertEqual((r["group"], r["rows"][0]["labels"]["host"], r["rows"][0]["severity"]), ("G2", "bad", "critical"))
+        other.set_result("disk_used", vec(({"host": "fine"}, 20)))              # nobody alerts: the first group with series
+        r = s.rule_test_query(c, dict(s.rule(c, "disk")["rule"], id="unsaved"))
+        self.assertEqual((r["group"], r["rows"][0]["severity"]), ("G1", "ok"))
+
     def test_detect_labels_and_preview_of_an_unsaved_rule(self):
         self.prom.set_result("disk_used", vec(({"host": "a", "job": "j", "mountpoint": "/data"}, 95), ({"host": "b", "job": "j", "mountpoint": "/"}, 10)))
         c = self.ctx()

@@ -339,6 +339,9 @@ Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
   `Hostname: <giá trị>` và **không** in `Labels:`; không có label host nào thì in `Labels:` liệt kê các label còn lại. Nếu chính label host
   được chọn làm dòng riêng (ví dụ `instance`) thì nó in ở dòng riêng (`Instance: ...`) thay cho `Hostname:`, và vẫn không in `Labels:`. Trên web, form rule có nút **Dò label** (Detect labels) dưới ô query: chạy query một lần trên Prometheus thật và liệt kê
   các label có thật thành chip để bấm chọn cho cả **Extra lines (show labels)** lẫn **Hide labels**, nên không gõ sai tên.
+  Nút **Test query** hiện tối đa 10 series thật (series khớp một mức của rule xếp trước; nhiều group thì chọn group có series khớp mức trước, không có thì group đầu tiên có dữ liệu).
+  **Bấm vào một nhãn** trong kết quả (ví dụ `cluster=BKK01-NVME-01`) để thêm điều kiện vào query: **Exclude** (`cluster!="..."`), **Only this** (`=`) hoặc **Exclude (regex)** (`!~`). Điều kiện được thêm vào MỌI metric trong query
+  (`a - b` thành `a{...} - b{...}`), rồi query chạy lại ngay. Nhãn phải có ở metric gốc; nhãn do `label_join`/`label_replace` tạo ra thì không dùng được.
   Tab **Preview** bên phải form hiện nội dung tin sẽ nhận và cập nhật khi bạn sửa form. Form **tự dò label** (khoảng 1,5 giây sau khi query hoặc
   groups đổi, kể cả rule mới và sau Paste YAML) để preview bằng series thật; series đang khoẻ vẫn dùng nhãn thật + giá trị mẫu của mức cao nhất.
   Dò label / Preview / Send test hỏi lần lượt các group khớp `groups` cho tới khi gặp group có metric. Preview hiện **cùng lúc** tin Alert và tin

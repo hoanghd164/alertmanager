@@ -213,8 +213,16 @@
         (r.rows.length ? '<div class="tablewrap" style="max-height:260px;overflow:auto">' + table([[T('Value'), 'num'], T('Level'), T('Labels')], r.rows.map(function (x) {
           var cls = x.severity === 'critical' ? 'b-crit' : x.severity === 'warning' ? 'b-warn' : x.severity === 'ok' ? 'b-ok' : x.severity === 'info' ? 'b-info' : 'b-gray';
           return { c: ['<b>' + esc(x.value == null ? '–' : fmtVal(x.value)) + '</b>', x.severity ? '<span class="badge ' + cls + '">' + esc(x.severity) + '</span>' : '<span class="muted">—</span>',
-            Object.keys(x.labels).map(function (k) { return '<span class="pill" style="white-space:normal;word-break:break-all">' + esc(k + '=' + x.labels[k]) + '</span>'; }).join(' ')] };
-        })) + '</div>' : '');
+            Object.keys(x.labels).map(function (k) { return '<button type="button" class="pill" data-lbl="' + esc(k) + '" data-val="' + esc(x.labels[k]) + '"' + (ro ? ' disabled' : '') + ' title="' + esc(T('Click to exclude or keep only this value in the query')) + '" style="white-space:normal;word-break:break-all;cursor:pointer">' + esc(k + '=' + x.labels[k]) + '</button>'; }).join(' ')] };
+        })) + '</div>' + tqPick() : '');
+    }
+    /* a label clicked in the result: offer to add it to the query as a matcher (excluded, kept, or as a regex) */
+    var TQSEL = null;
+    function tqPick() {
+      if (!TQSEL) return '';
+      return '<div class="banner info" style="margin-top:8px"><div class="grow"><b class="mono">' + esc(TQSEL.k + '="' + TQSEL.v + '"') + '</b><div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">' +
+        '<button type="button" class="btn sm" data-mop="!=">' + esc(T('Exclude')) + ' <span class="mono">!=</span></button><button type="button" class="btn sm" data-mop="=">' + esc(T('Only this')) + ' <span class="mono">=</span></button>' +
+        '<button type="button" class="btn sm" data-mop="!~">' + esc(T('Exclude (regex)')) + ' <span class="mono">!~</span></button><button type="button" class="btn sm ghost" data-mop="">' + esc(T('Cancel')) + '</button></div></div></div>';
     }
     function showTq() { var o = document.getElementById('tqr'); if (o) o.innerHTML = tqHtml(); }
     function setDet() {
@@ -334,6 +342,19 @@
           function (e) { out.textContent = '✘ ' + e.message; });
       };
       var dbtn = mm.querySelector('[data-detect]'); if (dbtn) dbtn.onclick = function () { detect(); };
+      mm.addEventListener('click', function (e) {                       // labels in the Test query result: exclude / keep a value in the query text
+        if (ro) return;
+        var p = e.target.closest('[data-lbl]'), o = e.target.closest('[data-mop]');
+        if (p) { TQSEL = { k: p.dataset.lbl, v: p.dataset.val }; showTq(); return; }
+        if (!o || !TQSEL) return;
+        var op = o.dataset.mop, sel = TQSEL; TQSEL = null;
+        if (!op) { showTq(); return; }
+        API.post('/api/rules/add-matcher', { query: m.query, label: sel.k, op: op, value: op === '!~' || op === '=~' ? reEsc(sel.v) : sel.v }, { quiet: true }).then(function (r) {
+          if (!r.selectors) { toast(T('No metric selector found in the query to add it to.'), 'err'); showTq(); return; }
+          m.query = r.query; var q = mm.querySelector('textarea[data-f="query"]'); if (q) q.value = r.query;
+          lintSoon(); previewSoon(); mm.querySelector('[data-testq]').click();        // run the new query right away
+        }, function (er) { toast((er && er.message) || String(er), 'err'); showTq(); });
+      });
       mm.addEventListener('click', function (e) {                       // chips of detected labels: toggle the name in the comma list
         var c = e.target.closest('[data-pk]'); if (!c || ro) return;
         var k = c.dataset.pk, cur = splitList(m[k]), n = c.dataset.v, i = cur.indexOf(n);
