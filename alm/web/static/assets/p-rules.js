@@ -10,12 +10,20 @@
     var n = function (f) { return LIST.filter(f).length; };
     return [['all', 'All', LIST.length], ['on', 'Enabled', n(function (r) { return r.enable; })], ['off', 'Disabled', n(function (r) { return !r.enable; })], ['levels', 'Levels', n(function (r) { return r.kind === 'levels'; })],
       ['states', 'States', n(function (r) { return r.kind === 'states'; })], ['bad', 'Problems', n(function (r) { return r.lint.length || r.failing; })]]
-      .map(function (c) { return '<button class="chip ' + (F === c[0] ? 'on' : '') + '" data-f="' + c[0] + '">' + esc(T(c[1])) + ' <span class="n">' + num(c[2]) + '</span></button>'; }).join('');
+      .map(function (c) { return '<button class="chip ' + (F === c[0] ? 'on' : '') + '" data-f="' + c[0] + '">' + esc(T(c[1])) + ' <span class="n">' + num(c[2]) + '</span></button>'; }).join('') + catChips();
+  }
+  /* suggested categories: the first word of the rule id (net-rx-drop -> net, ceph-osd-down -> ceph), so nothing has to be typed or remembered */
+  var G = '';
+  var catOf = function (r) { return String(r.id).split('-')[0]; };
+  function catChips() {
+    var cnt = {}; LIST.forEach(function (r) { cnt[catOf(r)] = (cnt[catOf(r)] || 0) + 1; });
+    var names = Object.keys(cnt).sort(); if (names.length < 2) return '';
+    return '<span class="muted" style="margin:0 4px 0 10px;align-self:center">|</span>' + names.map(function (k) { return '<button class="chip ' + (G === k ? 'on' : '') + '" data-g="' + esc(k) + '" title="' + esc(T('Rules whose id starts with {k}-', { k: k })) + '">' + esc(k) + ' <span class="n">' + num(cnt[k]) + '</span></button>'; }).join('');
   }
   function visible() {
     return LIST.filter(function (r) {
       var ok = F === 'all' || (F === 'on' && r.enable) || (F === 'off' && !r.enable) || F === r.kind || (F === 'bad' && (r.lint.length || r.failing));
-      return ok && (!Q || (r.id + ' ' + r.title + ' ' + r.query).toLowerCase().indexOf(Q) >= 0);
+      return ok && (!G || catOf(r) === G) && (!Q || (r.id + ' ' + r.title + ' ' + r.query).toLowerCase().indexOf(Q) >= 0);
     });
   }
   function listHtml() {
@@ -514,7 +522,7 @@
     }).then(function () {
       return load().then(function (html) { document.getElementById('tbl').innerHTML = html; hydrate(document.getElementById('tbl')); });
     }).then(function () { var e = new URLSearchParams(location.search).get('edit'); if (e) openByIdThen(e, 'edit'); });
-    document.getElementById('chips').onclick = function (e) { var b = e.target.closest('[data-f]'); if (b) { F = b.dataset.f; reload('#tbl', function () { document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); } };
+    document.getElementById('chips').onclick = function (e) { var g = e.target.closest('[data-g]'); var b = g ? g : e.target.closest('[data-f]'); if (g) G = G === g.dataset.g ? '' : g.dataset.g; if (b) { if (!g) F = b.dataset.f; reload('#tbl', function () { document.getElementById('chips').innerHTML = chipsHtml(); return listHtml(); }); } };
     document.getElementById('q').oninput = debounce(function (e) { Q = e.target.value.toLowerCase(); reload('#tbl', listHtml); }, 250);
     document.getElementById('exp').onclick = function () {
       Promise.all(LIST.map(function (r) { return API.get('/api/rules/' + API.enc(r.id)).then(function (x) { return x.yaml; }); })).then(function (ys) {
