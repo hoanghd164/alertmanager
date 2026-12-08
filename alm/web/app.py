@@ -38,7 +38,7 @@ IDLE_SECONDS = 12 * 3600
 MAX_BODY = 1024 * 1024
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "unavailable": 503, "internal": 500,
-          "unauthorized": 401}
+          "unauthorized": 401, "too_many": 429}
 # endpoints a user who still has to change the password may call
 REVOKED = {}          # session ids ended by logout -> expiry (in memory; a web restart forgets them, the 12 h idle limit still applies)
 MUST_CHANGE_OK = ("/api/me", "/api/password", "/api/logout")
@@ -433,6 +433,31 @@ def create_app(base=None, config_dir=None):
         except Exception:
             return False
 
+    def ext_guard():
+        """/api/ext/*: GET only, `Authorization: Bearer <token>`; the cookie session is ignored here and tokens work nowhere else."""
+        g.token = None
+        if request.method not in ("GET", "HEAD"):
+            return err_response("method_not_allowed", "this API is read only (GET)", 405)
+        kind, _, token = request.headers.get("Authorization", "").partition(" ")
+        if kind.lower() != "bearer" or not token.strip():
+            return err_response("unauthorized", "send Authorization: Bearer <token>", 401)
+        try:
+            proj = sparam("project", 64)
+            if proj is not None and proj not in known_projects():
+                return err_response("unauthorized", "invalid, expired or revoked token", 401)
+            g.ctx = get_ctx(proj)
+            g.token = service.query_token_check(g.ctx, token.strip())
+        except ServiceError as e:
+            if e.code == "unauthorized":
+                log.warning("query API: refused token from %s", request.remote_addr)
+            return err_response(e.code, e.message, STATUS.get(e.code, 400))
+        except ApiError as e:
+            return err_response(e.code, e.message, e.status)
+        except Exception:
+            log.exception("query API auth failed (failing closed)")
+            return err_response("unavailable", "authentication backend unavailable", 503)
+        return None
+
     @app.before_request
     def guard():
         g.user = None
@@ -440,6 +465,8 @@ def create_app(base=None, config_dir=None):
         p = request.path
         if not p.startswith("/api/"):
             return None
+        if p.startswith("/api/ext/"):
+            return ext_guard()                              # token clients: read only, never a session
         mutation = request.method not in ("GET", "HEAD", "OPTIONS")
         if mutation:
             if request.mimetype != "application/json":
@@ -940,6 +967,49 @@ def create_app(base=None, config_dir=None):
         return service.state_reset(ctx, rule=sfield(d, "rule", 128) or None, wait=bfield(d, "wait", True))
 
     # ---- settings / projects / users
+    # ---- read-only query API: token management (admin session) and the token endpoints (/api/ext/, see ext_guard)
+    def admin_only():
+        if g.user["role"] != "admin":
+            raise ApiError("forbidden", "administrators only", 403)
+
+    @api("/api/query-tokens")
+    def r_query_tokens(ctx):
+        admin_only()
+        return service.query_tokens(ctx)
+
+    @api("/api/query-tokens", ("POST",))
+    def r_query_token_create(ctx):
+        d = body()
+        return service.query_token_create(ctx, d.get("name"), d.get("hours"), g.user["name"])
+
+    @api("/api/query-tokens/<token_id>", ("DELETE",))
+    def r_query_token_revoke(ctx, token_id):
+        return service.query_token_revoke(ctx, token_id)
+
+    @api("/api/ext/groups")
+    def r_ext_groups(ctx):
+        return service.query_api_groups(ctx)
+
+    def ext_run(ctx, kind):
+        args = {k: request.args.get(k) for k in ("query", "match", "group", "time", "start", "end", "step", "limit", "timeout")}
+        out = service.query_api_run(ctx, kind, {k: v for k, v in args.items() if v is not None})
+        log.info("query API: token=%s(%s) ip=%s project=%s kind=%s group=%s ms=%s series=%s error=%s q=%s", g.token["name"], g.token["id"],
+                 request.remote_addr, ctx.name, kind, out.get("group"), out.get("took_ms"), out.get("series_count"), bool(out.get("error")),
+                 auth.clean_for_log(args.get("query") or args.get("match") or "", 300))
+        return out
+
+    @api("/api/ext/query")
+    def r_ext_query(ctx):
+        return ext_run(ctx, "query")
+
+    @api("/api/ext/query_range")
+    def r_ext_range(ctx):
+        return ext_run(ctx, "query_range")
+
+    @api("/api/ext/series")
+    def r_ext_series(ctx):
+        return ext_run(ctx, "series")
+
     @api("/api/settings")
     def r_settings(ctx):
         out = service.settings_get(ctx)

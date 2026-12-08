@@ -111,6 +111,8 @@ def default_settings() -> Dict[str, Any]:
         "msg": {"send_msg": True, "form_msg": "markdown", "queue_max_size": 1000,
                 "queue_max_age_seconds": 900, "telegram_workers": 8, "per_chat_rate": 20,
                 "show_group": True},                    # False = no "Datasource_group:" line in alert messages
+        # read-only PromQL API for outside clients (Bearer token, see Settings > Query API). Off = every token is refused.
+        "query_api": {"enable": False},
         # optional HTTP proxy used to reach Telegram (ipaddr/port are used when enable is true)
         "telegram_proxies": {"enable": False, "ipaddr": "x", "port": 3128},
         # Telegram Bot API base (tests point it at a local fake server)
@@ -1247,7 +1249,7 @@ def _validate_settings(s, errs):
             errs.append("main.yml: %s: %s" % (label, e))
 
     for sect in ("startup", "flapping", "digest", "msg", "telegram_proxies", "datasource_policy",
-                 "healthcheck", "logging", "database", "rule_defaults"):
+                 "healthcheck", "logging", "database", "rule_defaults", "query_api"):
         v = get(sect)
         if v is not None and not isinstance(v, dict):
             errs.append("main.yml: default.%s must be a mapping (got %r)" % (sect, v))
@@ -1259,6 +1261,7 @@ def _validate_settings(s, errs):
         num("flapping." + k, 0, True)
     num("digest.threshold", 1, True)
     num("digest.max_items", 1, True)
+    boolean("query_api.enable")
     boolean("msg.send_msg")
     boolean("msg.show_group")
     enum("msg.form_msg", ("markdown", "html", "text"))

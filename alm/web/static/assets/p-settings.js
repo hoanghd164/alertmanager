@@ -21,6 +21,7 @@
       ['datasource_policy.timeout_seconds', T('Query timeout (s)'), T('Per HTTP query.'), 'num'], ['datasource_policy.max_workers', T('Fetch threads'), T('Parallel Prometheus queries.'), 'num'], ['datasource_policy.max_series', T('Max series per query'), T('Larger answers are truncated.'), 'num']]],
     ['logging', T('Logging'), [['logging.levels', T('Log levels'), T('Which kinds of lines are written to the log file.'), 'levels'], ['logging.rotate', T('Rotation'), '', ['size', 'daily', 'none']], ['logging.max_mb', T('Max size (MB)'), '', 'num'], ['logging.backups', T('Files kept'), '', 'num']]],
     ['ruledef', T('Rule defaults'), [['rule_defaults.notify', T('Default notify'), T('Receiver or group a rule uses when it names none.'), 'notify'], ['rule_defaults.for', T('Default for'), T('Pending time before firing, e.g. 2m.'), 'text'], ['rule_defaults.every', T('Default every'), T('Evaluation period, e.g. 30s.'), 'text']]],
+    ['qapi', T('Query API (read only)'), [['query_api.enable', T('Allow API queries'), T('Lets a client with a token run PromQL through alm. GET only, nothing can be changed.'), 'sw']]],
     ['health', T('Health check message'), [['healthcheck.enable', T('Send heartbeat'), T('A "still running" message with counts.'), 'sw'], ['healthcheck.schedules', T('Times'), T('Daily times, comma separated.'), 'list'], ['healthcheck.notify', T('Send to'), T('Receiver or group.'), 'notify']]]
   ];
   var CONSOLE_ROWS = [['title', T('Title'), '', 'text'], ['language', T('Default language'), '', ['en', 'vi']], ['theme', T('Default theme'), '', ['auto', 'light', 'dark']]];
@@ -115,6 +116,34 @@
       table([T('User'), T('Role'), T('Last login'), T('State')], us.map(function (u) { return { c: ['<b>' + esc(u.name) + '</b>', esc(u.role), esc(fmtTs(u.last_login)), u.locked ? '<span class="badge b-warn">' + T('locked') + '</span>' : u.must_change ? '<span class="badge b-info">' + T('must change password') + '</span>' : '<span class="badge b-ok">' + T('active') + '</span>'] }; })) +
       '</div><div class="code" style="margin-top:12px">alm user add NAME --role viewer\nalm user passwd NAME\nalm user lock NAME | unlock NAME | del NAME</div></div>';
   }
+  /* tokens of the read-only query API (admins). A token is shown once, at creation; only its hash is kept on the server. */
+  function tokensCard(q) {
+    if (!isAdmin() || !q) return '';
+    return '<div class="card" id="s-qtok"><div class="card-head"><h3>' + T('API tokens') + '</h3>' + (q.enabled ? '<span class="badge b-ok">' + T('API on') + '</span>' : '<span class="badge b-gray">' + T('API off') + '</span>') + '<span class="sp"></span><button class="btn sm primary" id="tknew">' + icon('lock') + ' ' + T('New token') + '</button></div>' +
+      (q.tokens.length ? '<div class="tablewrap">' + table([T('Name'), T('Created'), T('Expires'), T('Last used'), [T('Actions'), 'act']], q.tokens.map(function (t) {
+        return { c: ['<b>' + esc(t.name) + '</b><div class="muted" style="font-size:12px">' + esc(t.created_by || '') + '</div>', esc(fmtTs(t.created)), esc(fmtTs(t.expires)) + (t.expired ? ' <span class="badge b-warn">' + T('expired') + '</span>' : ''),
+          esc(t.last_used ? fmtTs(t.last_used) : '—'), '<button class="btn sm danger" data-tkr="' + esc(t.id) + '" data-tkn="' + esc(t.name) + '">' + T('Revoke') + '</button>'] };
+      })) + '</div>' : '<div class="muted">' + T('No tokens yet.') + '</div>') +
+      '<div class="hint" style="margin-top:10px">' + T('Endpoints (GET, header Authorization: Bearer): <span class="mono">/api/ext/groups</span>, <span class="mono">query</span>, <span class="mono">query_range</span>, <span class="mono">series</span>.') + '</div></div>';
+  }
+  function wireTokens(s) {
+    var n = $('tknew'); if (!n) return;
+    n.onclick = function () {
+      formModal({ title: T('New token'), values: { name: '', hours: '24' }, banner: T('Anyone holding the token can read every metric until it expires or is revoked.'),
+        fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true }, { k: 'hours', label: T('Valid for'), type: 'select', options: [['1', T('1 hour')], ['8', T('8 hours')], ['24', T('24 hours')], ['168', T('7 days')], ['720', T('30 days')]] }],
+        okLabel: T('Create'), onSave: function (v) {
+          return API.post('/api/query-tokens', { name: v.name, hours: Number(v.hours) }).then(function (r) {
+            closeAll();
+            var m = openModal('<h3 style="margin-bottom:10px">' + T('Copy the token now') + '</h3><div class="banner" style="margin-bottom:10px">' + icon('alert') + '<div>' + T('It is shown only this once.') + '</div></div><div class="code mono" style="word-break:break-all">' + esc(r.token) + '</div><div class="row" style="margin-top:14px;justify-content:flex-end;gap:8px"><button class="btn primary" data-tkc>' + icon('copy') + ' ' + T('Copy') + '</button><button class="btn" data-x>' + T('Close') + '</button></div>');
+            m.querySelector('[data-tkc]').onclick = function () { copyText(r.token); };
+            m.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = function () { closeAll(); paint(); }; });
+          }, function () { /* toasted */ });
+        } });
+    };
+    s.querySelectorAll('[data-tkr]').forEach(function (b) {
+      b.onclick = function () { confirmBox(T('Revoke token “{n}”?', { n: b.dataset.tkn }), T('It stops working immediately.'), function () { act(API.del('/api/query-tokens/' + API.enc(b.dataset.tkr)), T('Token revoked'), paint); }, T('Revoke')); };
+    });
+  }
   function orphHtml(list) {
     if (!list.length) return '<div class="empty"><div class="big">🧹</div>' + T('No orphan entries.') + '</div>';
     return table([T('Rule'), T('Group'), T('Series'), T('Reason'), [T('Age'), 'num']], list.slice(0, 200).map(function (o) { return { c: [esc(o.rule), esc(o.group), labelsHtml(o.labels, 2), esc(o.reason), esc(fmtDur(o.age_s))] }; }));
@@ -133,10 +162,11 @@
 
   function paint() {
     return Promise.all([API.get('/api/settings'), API.get('/api/projects'), API.get('/api/users'), API.get('/api/db'), API.get('/api/state/orphans'), API.get('/api/rules'),
-      API.get('/api/notify', null, { quiet: true }).then(function (n) { return n; }, function () { return null; })]).then(function (r) {
+      API.get('/api/notify', null, { quiet: true }).then(function (n) { return n; }, function () { return null; }),
+      isAdmin() ? API.get('/api/query-tokens', null, { quiet: true }).then(function (q) { return q; }, function () { return null; }) : null]).then(function (r) {
       NT = { groups: (r[6] && r[6].groups) || {}, receivers: (r[6] && r[6].receivers) || {} };            // a failed read leaves the list empty, the select still works
       S = r[0].default; CONSOLE = r[0].console || {}; DIRTY = {}; setDirty();
-      var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
+      var all = SECS.map(function (s) { return sec(s[0], s[1], s[2]) + (s[0] === 'qapi' ? tokensCard(r[7]) : ''); }).join('') + sec('console', T('Console'), CONSOLE_ROWS.map(function (x) { return ['#' + x[0], x[1], x[2], x[3]]; })) + projectsCard(r[1]) + usersCard(r[2]) + maintCard(r[3], r[4], r[5]);
       $('secs').innerHTML = all; hydrate($('secs'));
       var nav = SECS.map(function (s) { return [s[0], s[1]]; }).concat([['console', T('Console')], ['projects', T('Projects')], ['users', T('Users')], ['maint', T('Maintenance')]]);
       $('snav').innerHTML = nav.map(function (n) { return '<a href="#s-' + n[0] + '" data-n="' + n[0] + '">' + esc(n[1]) + '</a>'; }).join('');
@@ -165,6 +195,7 @@
     }
     var snav = $('snav'); snav.onclick = function (e) { var a = e.target.closest('a'); if (!a) return; e.preventDefault(); $('s-' + a.dataset.n).scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     if (!isAdmin()) return;
+    wireTokens(s);
     $('np').onclick = function () {
       formModal({ title: T('New project'), values: { name: '', from: '' }, banner: T('A project is a folder under config/ with its own rules and settings. Created disabled.'),
         fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true, mono: true, validate: function (v) { return !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(v || '') ? T('lowercase letters, digits, - _') : pj.projects.some(function (p) { return p.name === v; }) ? T('already exists') : ''; } },
@@ -206,6 +237,13 @@
       var parts = p.split('.'), o = patch; parts.slice(0, -1).forEach(function (k) { o = o[k] = o[k] || {}; }); o[parts[parts.length - 1]] = v;
     });
     if (bad) { toast(T('A number field is not a number'), 'err'); return; }
+    if (patch.query_api && patch.query_api.enable === true) {
+      confirmBox(T('Open the query API?'), T('Holders of a token will be able to read every metric of this project from outside the console. Tokens can be revoked at any time.'), function () { send(patch, cons); }, T('Open it'));
+      return;
+    }
+    send(patch, cons);
+  }
+  function send(patch, cons) {
     var calls = [];
     if (Object.keys(patch).length) calls.push(API.put('/api/settings', { patch: patch }));
     if (Object.keys(cons).length) calls.push(API.put('/api/settings/console', cons));

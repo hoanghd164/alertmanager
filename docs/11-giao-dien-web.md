@@ -146,6 +146,38 @@ Danh sách route, mã lỗi và mô hình bảo mật: `memory/API.md` (thiết 
 `{"error": {"code", "message", "details"}}` với mã HTTP: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `unavailable` 503, `internal` 500,
 `too_many_attempts` 429, `must_change_password` 403. Mọi route nhận `?project=NAME` (mặc định: project mặc định).
 
+## 9. API truy vấn chỉ đọc cho máy client (`/api/ext/`)
+
+Cho phép một máy khác chạy PromQL qua alm (cùng cổng 443 của console) để xem output, label, latency. **Mặc định tắt.**
+
+1. **Settings → API truy vấn (chỉ đọc)** → bật **Cho phép truy vấn qua API** → Save (có hộp xác nhận). Key: `main.yml › default.query_api.enable`.
+2. Thẻ **Token API** → **Tạo token**: đặt tên, chọn hạn (1 giờ đến 30 ngày; token nào cũng có hạn). Token chỉ hiện một lần, server chỉ lưu hash.
+   **Thu hồi** có hiệu lực ngay. Tắt công tắc thì mọi token bị từ chối (403). Token theo từng project.
+
+| Endpoint (chỉ `GET`) | Tham số |
+|---|---|
+| `/api/ext/groups` | |
+| `/api/ext/query` | `query`, `time` |
+| `/api/ext/query_range` | `query`, `start`, `end`, `step` (mặc định 1 giờ gần nhất) |
+| `/api/ext/series` | `match`, `start`, `end` |
+
+Chung: `Authorization: Bearer <token>`, `?project=`, `group` (không chọn thì thử lần lượt tới group có dữ liệu), `limit` (số series trả về, mặc định 100, tối đa 1000),
+`timeout` (giây, mặc định 10, tối đa 30). Kết quả: `group`, `endpoint`, `took_ms` (thời gian Prometheus trả lời), `status`, `series_count`, `truncated`, `data`, `error` (lỗi PromQL).
+
+Giới hạn: 60 request/phút mỗi token, query tối đa 4000 ký tự, khoảng thời gian tối đa 31 ngày, 1000 điểm mỗi series, câu trả lời tối đa 8 MB, tối đa 20 token.
+Token **không đăng nhập được** vào console và không gọi được route nào khác; method khác `GET` bị trả 405. Mỗi query được ghi vào log `web` (tên token, IP, group, thời gian, query).
+Token đọc được **mọi metric** của project (không lọc theo label): chỉ cấp cho người được phép xem toàn bộ.
+
+Client dùng sẵn `bin/alm-query` (Python chuẩn, copy sang máy client được):
+
+```bash
+mkdir -p ~/.config/alm && chmod 700 ~/.config/alm
+echo 'https://alm.example.com' > ~/.config/alm/url
+(umask 077; cat > ~/.config/alm/token)   # dán token, Enter, Ctrl-D
+bin/alm-query query 'ceph_mgr_status'
+bin/alm-query range 'sum by (cluster)(swift_handoff_parts)' --since 6h --step 300
+```
+
 ## Nút `?` và key cấu hình
 
 Trong **Settings**, form **Rule**, form **Notify** và **Endpoints**, mỗi mục quan trọng có nút `?` cạnh tên: bấm để xem giải thích (bấm ra ngoài hoặc Esc để đóng). Dưới tên mục là **key tương ứng trong file config** (ví dụ `main.yml › default.digest.threshold`, `receivers.<name>.chat_id`, `on_absent.mode`), dùng để đối chiếu khi sửa tay YAML hoặc dùng CLI.

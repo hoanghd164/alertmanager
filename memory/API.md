@@ -166,6 +166,11 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 ## CLI — xem memory/CLI_DESIGN.md (cây lệnh, cờ, exit code, quy tắc giá trị)
 Cờ chung `-p/--project`, `-c/--config-dir`, `--json`, `--no-color`, `-v`. Exit 0 OK / 1 WARN / 2 ERR (lỗi dịch vụ khác invalid, không tìm thấy, xung đột, crash) / 3 usage hoặc dữ liệu không hợp lệ. Lệnh phá huỷ dry-run mặc định, `--yes` để làm thật; `--wait` chờ engine xác nhận request `control`.
 
+## Query API chỉ đọc (2026-12-08)
+- `alm/queryapi.py` (token + tham số), `service.query_*`, `app.ext_guard`: `/api/ext/{groups,query,query_range,series}` chỉ GET, Bearer token, bật bằng `query_api.enable` (mặc định false).
+- Token: bảng `meta` key `query_api_tokens` (chỉ sha256), bắt buộc có hạn <= 720h; quản lý bằng session admin: `GET/POST /api/query-tokens`, `DELETE /api/query-tokens/<id>`.
+- `/api/ext/` không đọc cookie session; token không dùng được ở route khác. Rate limit 60/phút/token nằm trong RAM của process web.
+
 ## Chênh lệch giữa bản thiết kế cũ của file này và code (đã sửa 2026-12-07)
 - Route mới so với bản cũ: `/api/targets/host`, `/api/rules/<id>/send-test`, `/api/rules/import`, `/api/notify/check`, `/api/settings/console`, `/api/db/backup`, `/api/db/vacuum`, `/api/endpoints/groups/<g>/endpoints/<addr>/maintenance`.
 - `alm config migrate` và `alm db migrate-legacy` KHÔNG còn (gỡ 2026-12-05).

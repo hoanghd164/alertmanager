@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Client of the read-only query API of alm (stdlib only, runs on the admin's machine).
+
+Setup (once):
+    mkdir -p ~/.config/alm && chmod 700 ~/.config/alm
+    echo 'https://alm.example.com' > ~/.config/alm/url
+    (umask 077; cat > ~/.config/alm/token)      # paste the token, Enter, Ctrl-D
+Use:
+    alm-query groups
+    alm-query query 'up'
+    alm-query range 'up' --since 6h --step 300
+    alm-query series 'ceph_mgr_status' --since 7d
+Options: --group NAME, --project NAME, --limit N, --timeout S.  ALM_URL / ALM_TOKEN override the files.
+The token is read from the file or the environment only (never an argument, so it stays out of the shell history).
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF = os.path.expanduser("~/.config/alm")
+
+
+def setting(env, name):
+    if os.environ.get(env):
+        return os.environ[env].strip()
+    try:
+        with open(os.path.join(CONF, name)) as f:
+            return f.read().strip()
+    except OSError:
+        sys.exit("missing %s: set %s or write %s" % (name, env, os.path.join(CONF, name)))
+
+
+def seconds(text):
+    m = re.fullmatch(r"(\d+)([smhd]?)", text)
+    if not m:
+        sys.exit("use a duration like 30m, 6h or 7d")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):           # never carry the token to another address
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="read-only PromQL through alm")
+    ap.add_argument("kind", choices=["groups", "query", "range", "series"])
+    ap.add_argument("expr", nargs="?")
+    ap.add_argument("--group")
+    ap.add_argument("--project")
+    ap.add_argument("--since", default="1h")
+    ap.add_argument("--step", type=int)
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--timeout", type=int, default=10)
+    a = ap.parse_args()
+    base = setting("ALM_URL", "url").rstrip("/")
+    u = urllib.parse.urlsplit(base)
+    if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost"):
+        sys.exit("the URL must use https: the token would travel in clear text")
+    q = {"project": a.project}
+    path = "query_range" if a.kind == "range" else a.kind
+    if a.kind != "groups":
+        if not a.expr:
+            sys.exit("give the PromQL expression (series: the selector)")
+        q.update({"match" if a.kind == "series" else "query": a.expr, "group": a.group, "limit": a.limit, "timeout": a.timeout})
+        if a.kind in ("range", "series"):
+            q["end"] = int(time.time())
+            q["start"] = q["end"] - seconds(a.since)
+            q["step"] = a.step if a.kind == "range" else None
+    url = "%s/api/ext/%s?%s" % (base, path, urllib.parse.urlencode({k: v for k, v in q.items() if v is not None}))
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + setting("ALM_TOKEN", "token"), "User-Agent": "alm-query"})
+    t0 = time.time()
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=a.timeout + 20) as r:
+            out = json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit("HTTP %d: %s" % (e.code, e.read().decode("utf-8", "replace")[:500]))
+    except urllib.error.URLError as e:
+        sys.exit("cannot reach %s: %s" % (base, e.reason))
+    out["client_ms"] = round((time.time() - t0) * 1000)
+    json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
+    print()
+
+
+if __name__ == "__main__":
+    main()

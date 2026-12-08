@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__, auth, paths, projects as projmod
 from . import config as cfgmod
+from . import queryapi
 from .datasource import DatasourceManager, MemoryStore, Policy
 from .db import Db
 from .statemachine import Settings, classify, simulate as sm_simulate
@@ -1371,6 +1372,127 @@ def _throwaway_manager(ctx, groups: Dict[str, Any], project):
     pol = Policy.from_settings(project.settings.get("datasource_policy") or {})
     can = {g: project.canary.get(g, []) for g in groups}
     return DatasourceManager(groups, can, pol, MemoryStore(), ctx.clock, session_factory=ctx.session_factory)
+
+
+# ======================================================================================
+# read-only query API (outside clients, Bearer token) - see alm/queryapi.py
+# ======================================================================================
+
+def _qapi(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except queryapi.QueryApiError as e:
+        raise ServiceError(e.code, e.message)
+
+
+def query_api_enabled(ctx) -> bool:
+    project = ctx.project_or_none()
+    return bool(project is not None and (project.settings.get("query_api") or {}).get("enable") is True)
+
+
+def query_tokens(ctx) -> Dict[str, Any]:
+    return {"enabled": query_api_enabled(ctx), "max_hours": queryapi.MAX_HOURS, "tokens": _qapi(queryapi.tokens_list, ctx.try_db_ro(), ctx.now())}
+
+
+def query_token_create(ctx, name, hours, created_by="") -> Dict[str, Any]:
+    return _qapi(queryapi.token_create, ctx.db_rw(), name, hours, created_by, ctx.now())
+
+
+def query_token_revoke(ctx, token_id) -> Dict[str, Any]:
+    return _qapi(queryapi.token_revoke, ctx.db_rw(), token_id)
+
+
+def query_token_check(ctx, token) -> Dict[str, Any]:
+    """Authenticate a client request -> {id, name}. The token is checked before the switch, so strangers learn nothing."""
+    row = _qapi(queryapi.token_check, ctx.try_db_ro(), token, ctx.now())
+    if not query_api_enabled(ctx):
+        raise _err("forbidden", "the query API is switched off (Settings > Query API)")
+    try:
+        queryapi.token_touch(ctx.db_rw(), row["id"], ctx.now())
+    except (sqlite3.Error, ServiceError):
+        pass                                          # "last used" is a convenience only
+    return {"id": row["id"], "name": row.get("name", "")}
+
+
+def query_api_groups(ctx) -> Dict[str, Any]:
+    return {"project": ctx.name, "groups": sorted(ctx.project().datasources)}
+
+
+def query_api_run(ctx, kind, args) -> Dict[str, Any]:
+    """One bounded GET on a group's leader: kind = query | query_range | series. -> {group, took_ms, status, series_count, data}.
+
+    Without `group` the groups are tried in order until one returns something. Prometheus errors (bad PromQL) come back as `error`."""
+    project = ctx.project()
+    req = _qapi(queryapi.build_request, kind, args, ctx.now())
+    limit = int(_qapi(queryapi._num, args.get("limit"), "limit", 100, 1, queryapi.MAX_SERIES))
+    timeout = _qapi(queryapi._num, args.get("timeout"), "timeout", 10, 1, queryapi.MAX_TIMEOUT_S)
+    group = args.get("group") or ""
+    if group and group not in project.datasources:
+        raise _err("not_found", "datasource group '%s' not found" % group)
+    cands = [group] if group else list(project.datasources)
+    mgr = _throwaway_manager(ctx, {g: project.datasources[g] for g in cands}, project)
+    best = None
+    try:
+        mgr.probe_all(ctx.now(), force=True)
+        for g in cands:
+            leader = mgr.leader(g)
+            if not leader:
+                continue
+            out = _query_upstream(mgr._sess[(g, leader)], leader, req, timeout, limit)
+            out["group"] = g
+            if best is None or out.get("series_count") or (best.get("error") and not out.get("error")):
+                best = out
+            if best.get("series_count"):
+                break
+    finally:
+        mgr.close()
+    if best is None:
+        raise _err("unavailable", "no usable Prometheus endpoint in group(s) %s" % ", ".join(cands))
+    return dict(best, kind=kind, params=req["params"])
+
+
+def _query_upstream(sess, addr, req, timeout, limit) -> Dict[str, Any]:
+    base = addr.rstrip("/") if "://" in addr else "http://" + addr
+    out: Dict[str, Any] = {"endpoint": scrub(addr), "took_ms": 0, "status": None, "series_count": 0, "truncated": False, "data": None, "error": None}
+    t0 = time.time()
+    try:
+        r = sess.get(base + req["path"], params=req["params"], timeout=timeout, stream=True)
+        out["status"] = r.status_code
+        buf = bytearray()
+        for chunk in r.iter_content(65536):
+            buf += chunk
+            if len(buf) > queryapi.MAX_BYTES:
+                r.close()
+                out["error"] = "answer larger than %d MB: narrow the query" % (queryapi.MAX_BYTES // 1048576)
+                break
+            if time.time() - t0 > timeout:
+                r.close()
+                out["error"] = "timed out after %g s" % timeout
+                break
+    except Exception as e:
+        out["error"] = scrub("%s: %s" % (type(e).__name__, str(e)[:200]))
+    out["took_ms"] = round((time.time() - t0) * 1000)
+    if out["error"]:
+        return out
+    out["bytes"] = len(buf)
+    try:
+        obj = json.loads(bytes(buf).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        out["error"] = "HTTP %s: not a JSON answer" % out["status"]
+        return out
+    if not isinstance(obj, dict) or obj.get("status") != "success":
+        out["error"] = scrub(str(obj.get("error") if isinstance(obj, dict) else "")[:500] or "HTTP %s" % out["status"])
+        return out
+    data = obj.get("data")
+    if obj.get("warnings"):
+        out["warnings"] = [scrub(str(w)[:300]) for w in obj["warnings"][:10]]
+    items = data.get("result") if isinstance(data, dict) and data.get("resultType") in ("vector", "matrix") else (data if isinstance(data, list) else None)
+    if items is None:                                   # scalar / string
+        out["series_count"], out["data"] = (1 if data else 0), data
+        return out
+    out["series_count"], out["truncated"] = len(items), len(items) > limit
+    out["data"] = dict(data, result=items[:limit]) if isinstance(data, dict) else items[:limit]
+    return out
 
 
 def _live_fetch(ctx, project, r, group=None, need_series=False):
