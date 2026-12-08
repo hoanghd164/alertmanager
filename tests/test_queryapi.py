@@ -110,5 +110,14 @@ class QueryApiWeb(unittest.TestCase):
         self.assertEqual((req["path"], req["params"]["end"] - req["params"]["start"]), ("/api/v1/query_range", 3600))
 
 
+class StaticTokenCopy(unittest.TestCase):
+    def test_the_settings_page_has_its_own_copy_helper(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "alm", "web", "static", "assets", "p-settings.js"), encoding="utf-8") as f:
+            js = f.read()
+        self.assertIn("function copyText(", js)            # page scripts are isolated: the one of p-rules.js is not visible here
+        self.assertIn("copyText(r.token)", js)
+
+
 if __name__ == "__main__":
     unittest.main()

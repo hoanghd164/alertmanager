@@ -116,6 +116,15 @@
       table([T('User'), T('Role'), T('Last login'), T('State')], us.map(function (u) { return { c: ['<b>' + esc(u.name) + '</b>', esc(u.role), esc(fmtTs(u.last_login)), u.locked ? '<span class="badge b-warn">' + T('locked') + '</span>' : u.must_change ? '<span class="badge b-info">' + T('must change password') + '</span>' : '<span class="badge b-ok">' + T('active') + '</span>'] }; })) +
       '</div><div class="code" style="margin-top:12px">alm user add NAME --role viewer\nalm user passwd NAME\nalm user lock NAME | unlock NAME | del NAME</div></div>';
   }
+  /* clipboard with a fallback for plain-http consoles, where navigator.clipboard does not exist */
+  function copyText(t) {
+    var ok = function () { toast(T('Token copied')); }, fb = function () {
+      var a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0'; document.body.appendChild(a); a.select();
+      var good = false; try { good = document.execCommand('copy'); } catch (e) { good = false; } a.remove();
+      if (good) ok(); else toast(T('Copy failed: select the token and copy it by hand'), 'err');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, fb); else fb();
+  }
   /* tokens of the read-only query API (admins). A token is shown once, at creation; only its hash is kept on the server. */
   function tokensCard(q) {
     if (!isAdmin() || !q) return '';

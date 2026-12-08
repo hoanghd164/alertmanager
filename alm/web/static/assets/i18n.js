@@ -672,6 +672,8 @@
 "30 days": "30 ngày",
 "Create": "Tạo",
 "Copy the token now": "Copy token ngay",
+"Token copied": "Đã copy token",
+"Copy failed: select the token and copy it by hand": "Copy không được: hãy bôi đen token và copy bằng tay",
 "It is shown only this once.": "Token chỉ hiện một lần duy nhất.",
 "Copy": "Copy",
 "Revoke token “{n}”?": "Thu hồi token “{n}”?",
