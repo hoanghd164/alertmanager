@@ -956,6 +956,20 @@ class LiveCalls(Env):
         self.assertEqual(code_of(s.promql_add_matcher, "up", "bad label", "=", "x"), "invalid")
         self.assertEqual(code_of(s.promql_add_matcher, "up", "c", "=~", "("), "invalid")
 
+    def test_alert_query_is_narrowed_to_one_alert_and_can_run(self):
+        self.set("G1", "disk_used", [disk("a", 95)])
+        self.tick(6)
+        c = self.ctx()
+        a = s.alerts(c, rule="disk", severity="critical")["items"][0]
+        out = s.alert_query(c, a["id"])
+        self.assertEqual(out["group"], "G1")
+        self.assertTrue(out["query"].startswith("disk_used{") and 'host="a"' in out["query"], out)
+        self.assertEqual(code_of(s.alert_query, c, "disk~nope~G1"), "not_found")
+        self.prom.set_result(out["query"], vec(({"host": "a"}, 95)))
+        self.write("main.yml", MAIN.replace('G1: ["10.0.0.1:9090", {endpoint: "10.0.0.2:9090", priority: 5, note: backup}]', 'G1: ["%s"]' % self.prom.addr))
+        r = s.alert_query(self.ctx(), a["id"], run=True)
+        self.assertEqual((r["error"], r["series_count"], r["series"][0]["value"]), (None, 1, "95"))
+
     def test_test_query_prefers_a_group_with_a_level_match(self):
         other = FakePrometheus()
         other.start()

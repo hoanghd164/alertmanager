@@ -804,6 +804,11 @@ def create_app(base=None, config_dir=None):
             audit(g.user["name"], "rule-send-test rule=%s target=%s" % (rule_id, target))
         return out
 
+    @api("/api/alerts/<alert_id>/query", ("POST",), audited=False)
+    def r_alert_query(ctx, alert_id):
+        """The rule's query narrowed to this alert's labels; run=true also runs it once on the alert's group. Read only."""
+        return service.alert_query(ctx, alert_id, run=bfield(body(), "run", False))
+
     @api("/api/alerts/<alert_id>/send-test", ("POST",), audited=False)
     def r_alert_send_test(ctx, alert_id):
         """Render the message of this real series and (unless preview) send it as [TEST]. Never changes the state database."""

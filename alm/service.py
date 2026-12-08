@@ -591,6 +591,29 @@ def alert_reset(ctx, id, dry=False) -> Dict[str, Any]:
     return out
 
 
+def alert_query(ctx, id, run=False) -> Dict[str, Any]:
+    """The rule's query narrowed to ONE alert (every label of the series added as `label="value"` to each metric selector), so it can be
+    pasted into Grafana or run here. run=True also executes it once on the alert's datasource group (read only). -> {query, rule, group, endpoint?,
+    took_ms?, series?, error?}. Labels created inside the query (label_join, label_replace) may make the narrowed query return nothing."""
+    rule_id, grp, skey = split_alert_id(id)
+    row = ctx.db_ro().q1("SELECT labels FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    if not row:
+        raise _err("not_found", "alert %s not found" % id)
+    rule = _rule_or_404(ctx, rule_id)
+    q = rule.query
+    for k, v in sorted(_jl(row["labels"], {}).items()):
+        if k not in ("__name__", "datasource_group"):
+            q = promql_add_matcher(q, str(k), "=", str(v))["query"]
+    out: Dict[str, Any] = {"rule": rule_id, "group": grp, "query": q, "original": rule.query}
+    if run:
+        res = query_api_run(ctx, "query", {"query": q, "group": grp, "limit": 20})
+        data = res.get("data")
+        items = data.get("result", []) if isinstance(data, dict) else []
+        out.update({"endpoint": res.get("endpoint"), "took_ms": res.get("took_ms"), "error": res.get("error"), "series_count": res.get("series_count"),
+                    "series": [{"labels": x.get("metric", {}), "value": (x.get("value") or [None, None])[1]} for x in items if isinstance(x, dict)]})
+    return out
+
+
 def alert(ctx, id) -> Dict[str, Any]:
     rule_id, grp, skey = split_alert_id(id)
     db = ctx.db_ro()

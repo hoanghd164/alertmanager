@@ -29,6 +29,30 @@
     return API.post('/api/alerts/silence', { rule: reEsc(a.rule), match: match, until: Math.round(Date.now() / 1000 + secs), reason: 'silenced from the console' });
   };
   /* real [TEST] message of one tracked series (its labels, value, group); read only: no state, outbox or history changes */
+  /* the rule's query narrowed to this one alert: copy it into Grafana, or run it here once on the alert's datasource group */
+  window.alertQuery = function (a) {
+    API.post('/api/alerts/' + API.enc(a.id) + '/query', {}, { quiet: true }).then(function (r) {
+      var m = openModal('<div class="row" style="margin-bottom:10px"><h3 class="grow">' + esc(T('Query of this alert')) + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+        '<div class="muted" style="font-size:13px;margin-bottom:8px">' + T('The rule’s query with every label of this alert added. Run it on the Prometheus of group <b>{g}</b> (in Grafana pick the datasource of that group).', { g: esc(r.group) }) + '</div>' +
+        '<div class="code mono" style="white-space:pre-wrap;word-break:break-all">' + esc(r.query) + '</div>' +
+        '<div class="row" style="margin-top:12px;gap:8px"><button class="btn sm" data-cp>' + icon('copy') + ' ' + T('Copy') + '</button><button class="btn primary sm" data-run>' + icon('zap') + ' ' + T('Run now') + '</button></div><div id="aqout" style="margin-top:12px"></div>');
+      m.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
+      m.querySelector('[data-cp]').onclick = function () {
+        var ok = function () { toast(T('Copied')); }, fb = function () {
+          var t = document.createElement('textarea'); t.value = r.query; t.style.position = 'fixed'; t.style.opacity = '0'; document.body.appendChild(t); t.select();
+          var good = false; try { good = document.execCommand('copy'); } catch (e) { good = false; } t.remove(); if (good) ok(); else toast(T('Copy failed: select the query and copy it by hand'), 'err');
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(r.query).then(ok, fb); else fb();
+      };
+      m.querySelector('[data-run]').onclick = function () {
+        var o = document.getElementById('aqout'); o.innerHTML = '<span class="muted">…</span>';
+        API.post('/api/alerts/' + API.enc(a.id) + '/query', { run: true }, { quiet: true }).then(function (x) {
+          o.innerHTML = '<div class="hint" style="margin-bottom:6px">' + esc(x.error ? '✘ ' + x.error : T('{n} series · {ms} ms via {e}', { n: num(x.series_count), ms: num(x.took_ms), e: x.endpoint })) + '</div>' +
+            (x.series && x.series.length ? table([[T('Value'), 'num'], T('Labels')], x.series.map(function (s) { return { c: ['<b>' + esc(s.value) + '</b>', labelsHtml(s.labels, 12)] }; })) : (x.error ? '' : '<div class="muted">' + T('No series: the alert may have recovered, or a label comes from label_join / label_replace.') + '</div>'));
+        }, function (e) { o.innerHTML = '<span class="muted">✘ ' + esc((e && e.message) || e) + '</span>'; });
+      };
+    }, function (e) { toast((e && e.message) || String(e), 'err'); });
+  };
   window.alertSendTest = function (a) {
     var url = '/api/alerts/' + API.enc(a.id) + '/send-test', pseq = 0;
     Promise.all([API.get('/api/notify', null, { quiet: true }), API.post(url, { preview: true }, { quiet: true })]).then(function (res) {
@@ -65,13 +89,14 @@
         '</dd><dt>' + T('Value') + '</dt><dd><b>' + esc(fmtVal(a.value)) + '</b></dd><dt>' + T('State') + '</dt><dd>' + esc(a.state) + (a.band != null ? ' · ' + esc(a.band) : '') + '</dd><dt>' + T('Since') + '</dt><dd>' + esc(fmtTs(a.since)) +
         '</dd><dt>' + T('Notified') + '</dt><dd>' + esc(fmtTs(a.notified_at)) + '</dd><dt>' + T('Receivers') + '</dt><dd>' + esc((a.receivers || []).join(', ') || '—') + '</dd>' +
         (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') + '</dl>';
-      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
+      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dquery">' + icon('zap') + ' ' + T('Show query') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
       d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
         cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h', 'alm alert reset ' + a.id + ' --yes']);
       var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
       var b = document.getElementById('dsil');
       if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
       var tb = document.getElementById('dtest'); if (tb) tb.onclick = function () { alertSendTest(a); };
+      var qb = document.getElementById('dquery'); if (qb) qb.onclick = function () { alertQuery(a); };
       var rb = document.getElementById('dreset');
       if (rb) rb.onclick = function () {                       // forget this one alert (keeps the rule): if still bad it alerts again after `for`
         API.post('/api/alerts/' + API.enc(a.id) + '/reset', { dry: true }, { quiet: true }).then(function (pv) {
