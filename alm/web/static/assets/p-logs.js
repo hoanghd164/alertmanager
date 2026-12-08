@@ -20,7 +20,7 @@
   function setMsg(el, text) { el.innerHTML = mark(text); }                    /* mark() escapes every piece */
   function line(r, isNew) {
     var lv = r.level === 'WARNING' ? 'WARN' : r.level;
-    return '<div class="logline ' + (isNew ? 'new' : '') + '" data-i="' + num(r._k) + '"><span class="t muted">' + esc(r.time ? r.time.slice(5) : '') + '</span><span class="lv ' + esc(lv) + '">' + esc(lv) + '</span><span class="src muted">' + esc(r.logger) + '</span><span class="msg">' + mark(r.msg) + '</span></div>';
+    return '<div class="logline ' + (isNew ? 'new' : '') + '" data-i="' + num(r._k) + '"><span class="t muted">' + esc(r.time ? r.time.slice(5) : '') + '</span><span class="lv ' + esc(lv) + '">' + esc(lv) + '</span><span class="src muted" title="' + esc(r.logger) + '">' + esc(r.logger) + '</span><span class="msg">' + mark(r.msg) + '</span></div>';
   }
   var query = function (extra) { return Object.assign({ source: S.src, level: S.lv, q: S.q, limit: 300 }, extra || {}); };
   function paint() {

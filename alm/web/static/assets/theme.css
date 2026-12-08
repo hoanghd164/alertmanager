@@ -155,7 +155,8 @@ table.t td.num, table.t th.num { text-align: right; }
 
 /* logs */
 .logbox { font-family: var(--mono); font-size: 12.5px; background: var(--card-2); border-radius: 10px; border: 1px solid var(--line); max-height: 560px; overflow: auto; }
-.logline { display: grid; grid-template-columns: 150px 62px 92px 1fr; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--line); cursor: pointer; align-items: baseline; }
+.logline .src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }  /* long logger names must not run into the message */
+.logline { display: grid; grid-template-columns: 150px 62px 170px minmax(0, 1fr); gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--line); cursor: pointer; align-items: baseline; }
 .logline:hover { background: var(--primary-soft); } .logline:last-child { border: 0; } .logline .msg { white-space: pre-wrap; word-break: break-word; }
 .lv { font-weight: 700; } .lv.INFO { color: var(--info); } .lv.WARN { color: var(--warn); } .lv.ERROR { color: var(--crit); } .lv.DEBUG { color: var(--muted); }
 .logline.new { animation: flash 1.2s; } @keyframes flash { from { background: var(--primary-soft); } to { background: transparent; } }
