@@ -930,6 +930,10 @@ class LiveCalls(Env):
         self.assertEqual((r["rows"][0]["labels"]["host"], r["rows"][0]["severity"]), ("bad", "critical"))     # alerting first
         self.assertEqual(r["counts"], {"critical": 1, "ok": 15})
         self.assertEqual(r["missing_labels"], ["cluster"])
+        self.assertEqual((r["limit_s"], r["slow"]), (5.0, False))                 # the engine's timeout, and a fast query is not flagged
+        with mock.patch.object(s, "_live_fetch", wraps=s._live_fetch) as lf:
+            s.rule_test_query(c, d)
+            self.assertEqual(lf.call_args.kwargs["timeout"], s.TEST_QUERY_TIMEOUT_S)      # waits longer than the engine so a slow query shows its real time
         r = s.rule_test_query(c, {"query": "disk_used"})                     # not a valid rule yet: series without levels
         self.assertEqual((r["rule_ok"], r["rows"][0]["severity"], r["series_count"]), (False, "", 16))
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)

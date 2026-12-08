@@ -1236,6 +1236,9 @@ def rule_detect_labels(ctx, query, groups=".*") -> Dict[str, Any]:
                        "value": None if example else first[1]} if first else None}
 
 
+TEST_QUERY_TIMEOUT_S = 30          # the editor's Test query waits this long, so a slow query shows its real time instead of failing at the engine's limit
+
+
 def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
     """Run the query of an unsaved rule once and show a few real series (alerting ones first), each with the level the rule would give it,
     plus the labels the rule refers to that no series has. A rule that does not validate yet still shows its series (no levels).
@@ -1258,11 +1261,15 @@ def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
     except ServiceError:
         rule = None
     drop0 = set(cfgmod.IDENTITY_DROP)
+    try:
+        engine_limit = float((project.settings.get("datasource_policy") or {}).get("timeout_seconds", 5))
+    except (TypeError, ValueError):
+        engine_limit = 5.0
 
     def alerting(got):          # a group whose answer holds at least one series in an alerting level wins over one that only has healthy series
         return rule is not None and any(classify(rule, {k: x for k, x in lab.items() if k not in drop0}, v) is not None for lab, v in got.series)
     chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups), None, need_series=True,
-                                    prefer=alerting if rule is not None else None)
+                                    prefer=alerting if rule is not None else None, timeout=TEST_QUERY_TIMEOUT_S, budget_s=45)
     series, example = res.series, ""
     if not series:
         chosen, first, example = _example_series(ctx, project, query.strip(), groups, chosen)
@@ -1284,7 +1291,8 @@ def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
         used += [str(x) for x in val] if isinstance(val, list) else []
     missing = sorted({u for u in used if u != "datasource_group" and u not in names}) if series else []
     return {"group": chosen, "took_ms": round(took), "series_count": len(res.series), "example": example, "counts": counts,
-            "rows": [r for _k, r in rows[:max(1, int(limit))]], "missing_labels": missing, "rule_ok": rule is not None}
+            "rows": [r for _k, r in rows[:max(1, int(limit))]], "missing_labels": missing, "rule_ok": rule is not None,
+            "limit_s": engine_limit, "slow": took > engine_limit * 1000.0}
 
 
 _PROMQL_WORDS = frozenset(("by", "without", "on", "ignoring", "group_left", "group_right", "and", "or", "unless", "offset", "bool",
@@ -1605,7 +1613,7 @@ def _query_upstream(sess, addr, req, timeout, limit) -> Dict[str, Any]:
     return out
 
 
-def _live_fetch(ctx, project, r, group=None, need_series=False, prefer=None):
+def _live_fetch(ctx, project, r, group=None, need_series=False, prefer=None, timeout=None, budget_s=None):
     """One live query of rule `r` on the first usable group's leader -> (group, result, took_ms). Raises ServiceError.
 
     need_series=True (preview / detect / send-test): a group whose answer is empty or failed does not end the search; the first
@@ -1624,11 +1632,14 @@ def _live_fetch(ctx, project, r, group=None, need_series=False, prefer=None):
     try:
         chosen, res, took, best = None, None, 0.0, -1
         mgr.probe_all(ctx.now(), force=True)
+        started = time.time()
         for g in cands:
             if not mgr.leader(g):
                 continue
+            if budget_s and best >= 0 and time.time() - started > budget_s:
+                break                       # a slow query must not be repeated on every group of a long list
             t0 = time.time()
-            got = mgr.fetch_all([(g, r.query)], max_series=int(project.settings["datasource_policy"].get("max_series", 200000)))[(g, r.query)]
+            got = mgr.fetch_all([(g, r.query)], timeout=timeout, max_series=int(project.settings["datasource_policy"].get("max_series", 200000)))[(g, r.query)]
             has = got.ok is True and bool(got.series)
             # 3 = has series that satisfy `prefer` (e.g. match a level), 2 = has series, 1 = empty answer, 0 = failed; the first best one wins
             score = (3 if (prefer is None or prefer(got)) else 2) if has else (1 if got.ok is True else 0)

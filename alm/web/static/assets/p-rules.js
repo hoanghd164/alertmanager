@@ -208,7 +208,11 @@
         !r.rows.length ? T('No data: the query returns nothing, and no example was found in the last 7 days.') :
         T('Showing {n} of {t} series (alerting first)', { n: num(r.rows.length), t: num(r.series_count) });
       var cnt = Object.keys(r.counts || {}).map(function (k) { return k + ': ' + num(r.counts[k]); }).join(' · ');
-      return '<div class="hint" style="margin:8px 0 4px">' + esc(head + (cnt ? ' · ' + cnt : '')) + '</div>' +
+      var sec = r.took_ms / 1000, lim = r.limit_s;
+      var verdict = r.slow ? '<div class="banner" style="margin:8px 0 4px">' + icon('alert') + '<div>' + esc(T('Took {t} s, longer than the engine’s query timeout ({l} s): in production this query FAILS and the rule never alerts. Make it lighter (filter in the query, a recording rule in Prometheus) or raise the timeout.', { t: sec.toFixed(1), l: num(lim) })) + '</div></div>' :
+        sec > lim * 0.5 ? '<div class="hint" style="margin:8px 0 4px;color:var(--warn)">' + esc(T('Took {t} s: over half of the engine’s query timeout ({l} s). It may fail when Prometheus is busy.', { t: sec.toFixed(1), l: num(lim) })) + '</div>' :
+        '<div class="hint" style="margin:8px 0 4px;color:var(--ok)">' + esc(T('Took {t} s: well within the engine’s query timeout ({l} s).', { t: sec.toFixed(2), l: num(lim) })) + '</div>';
+      return verdict + '<div class="hint" style="margin:8px 0 4px">' + esc(head + (cnt ? ' · ' + cnt : '')) + '</div>' +
         (r.missing_labels.length ? '<div class="banner" style="margin-bottom:8px">' + icon('alert') + '<div>' + esc(T('Used by the rule but not found in these series: {x}', { x: r.missing_labels.join(', ') })) + '</div></div>' : '') +
         (r.rows.length ? '<div class="tablewrap" style="max-height:260px;overflow:auto">' + table([[T('Value'), 'num'], T('Level'), T('Labels')], r.rows.map(function (x) {
           var cls = x.severity === 'critical' ? 'b-crit' : x.severity === 'warning' ? 'b-warn' : x.severity === 'ok' ? 'b-ok' : x.severity === 'info' ? 'b-info' : 'b-gray';
