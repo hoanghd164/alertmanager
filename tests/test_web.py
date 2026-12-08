@@ -510,6 +510,20 @@ class Routes(Base):
         with mock.patch("alm.service._control", lambda ctx, kind, args, wait: {"status": "done", "result": {"before": 2, "after": 1}}):
             self.ok(self.admin.post("/api/db/vacuum"))
 
+    def test_config_export_is_admin_only_tar(self):
+        import io
+        import tarfile
+        r = self.admin.get("/api/config/export")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        with tarfile.open(fileobj=io.BytesIO(r.data), mode="r:gz") as tf:
+            names = tf.getnames()
+        self.assertTrue(any(n.endswith("/main.yml") for n in names))
+        self.assertTrue(any(n.endswith("/notify.yml") for n in names))
+        self.assertTrue(any(n.endswith("/MANIFEST.txt") for n in names))
+        self.assertFalse(any(".sqlite" in n or "/.backup/" in n for n in names))
+        self.assertEqual(self.viewer().get("/api/config/export").status_code, 403)
+
     def test_audit_events_for_mutations_only(self):
         n0 = len([e for e in self.env.db.recent_events(limit=500, kind="audit")])
         self.admin.get("/api/status")

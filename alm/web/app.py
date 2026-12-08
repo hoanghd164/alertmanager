@@ -23,7 +23,7 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
-from flask import Flask, g, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory, session
 from flask.sessions import SecureCookieSessionInterface
 
 from alm import auth
@@ -1149,6 +1149,16 @@ def create_app(base=None, config_dir=None):
     @api("/api/db/backup", ("POST",))
     def r_db_backup(ctx):
         return service.db_backup(ctx, dest=None)              # destination is never client-controlled
+
+    @app.route("/api/config/export")
+    def r_config_export():
+        admin_only()                                          # the archive holds bot tokens and datasource credentials
+        name, data = service.config_export(g.ctx)
+        audit(g.user["name"], "project=%s config export" % getattr(g.ctx, "name", ""))
+        r = Response(data, mimetype="application/gzip")
+        r.headers["Content-Disposition"] = 'attachment; filename="%s"' % name
+        r.headers["Cache-Control"] = "no-store"
+        return r
 
     @api("/api/db/vacuum", ("POST",))
     def r_db_vacuum(ctx):

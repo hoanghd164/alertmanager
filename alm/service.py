@@ -3207,6 +3207,62 @@ def db_backup(ctx, dest=None) -> Dict[str, Any]:
     return {"path": dest, "size": os.path.getsize(dest)}
 
 
+_EXPORT_SKIP = (".backup", ".lock", ".trash")
+
+
+def config_export(ctx) -> Tuple[str, bytes]:
+    """The project's configuration as one .tar.gz: main.yml (settings, datasources), notify.yml (channels, receivers, contacts),
+    every rule file, plus a MANIFEST.txt. Never the state database (alert state, users, tokens). The files are copied verbatim, so the
+    archive holds secrets (bot tokens, datasource credentials): the web route is admin-only and audited."""
+    import io
+    import tarfile
+    pd = os.path.abspath(ctx.dir)
+    if not os.path.isfile(os.path.join(pd, "main.yml")):
+        raise _err("not_found", "project has no main.yml")
+    entries: List[Tuple[str, str]] = []            # (archive name, absolute path)
+    seen = set()
+
+    def add(arc, path):
+        if arc not in seen and os.path.isfile(path):
+            seen.add(arc)
+            entries.append((arc, path))
+
+    for dp, dns, fns in os.walk(pd):
+        dns[:] = sorted(d for d in dns if d not in _EXPORT_SKIP and not d.startswith("."))
+        for fn in sorted(fns):
+            if fn.startswith("._") or fn.endswith(".tmp") or fn.startswith(".tmp-") or fn in _EXPORT_SKIP:
+                continue
+            p = os.path.join(dp, fn)
+            if not os.path.islink(p):
+                add(os.path.relpath(p, pd), p)
+    try:                                           # rule files listed in default.config_files that live outside the project dir
+        doc, _ex = cfgmod._rt_map(os.path.join(pd, "main.yml"), None)
+        for p in cfgmod._rule_files(pd, cfgmod._plain(doc), []):
+            if os.path.commonpath([pd, p]) != pd:
+                add(os.path.join("external", os.path.basename(os.path.dirname(p)) + "-" + os.path.basename(p)), p)
+    except (cfgmod.ConfigError, ValueError, OSError):
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ctx.now()))
+    top = "%s-config-%s" % (ctx.name, stamp)
+    manifest = ("alm configuration export\nproject: %s\nversion: %s\ncreated: %s\n\nfiles:\n%s\n\n"
+                "NOT included: the state database (alert state, events, users, query tokens).\n"
+                "WARNING: notify.yml and main.yml can hold bot tokens and datasource credentials. Keep this archive private.\n"
+                % (ctx.name, __version__, fmt_ts(ctx.now()), "\n".join("  " + a for a, _p in entries)))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        mi = tarfile.TarInfo(top + "/MANIFEST.txt")
+        mb = manifest.encode("utf-8")
+        mi.size, mi.mtime, mi.mode = len(mb), int(ctx.now()), 0o600
+        tf.addfile(mi, io.BytesIO(mb))
+        for arc, p in entries:
+            with open(p, "rb") as f:
+                data = f.read()
+            ti = tarfile.TarInfo(top + "/" + arc.replace(os.sep, "/"))
+            ti.size, ti.mtime, ti.mode = len(data), int(os.path.getmtime(p)), 0o600
+            tf.addfile(ti, io.BytesIO(data))
+    return top + ".tar.gz", buf.getvalue()
+
+
 def db_prune_history(ctx, before=None, older=None, dry=True) -> Dict[str, Any]:
     """Delete endpoint switch history older than a time. History is otherwise kept forever. Dry run by default."""
     now = ctx.now()

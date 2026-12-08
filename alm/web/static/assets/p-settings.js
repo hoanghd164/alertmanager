@@ -165,7 +165,7 @@
     var a = isAdmin(), t = db.tables || {};
     return '<div class="card" id="s-maint"><div class="card-head"><h3>' + T('Maintenance') + '</h3></div>' +
       '<div class="kpis" style="margin-bottom:14px"><div class="kpi"><b>' + esc(Math.round(db.size_mb * 10) / 10) + ' MB</b><span>' + T('state DB (SQLite, WAL)') + '</span></div><div class="kpi"><b>' + num(t.series) + '</b><span>' + T('tracked series') + '</span></div><div class="kpi"><b>' + num(orph.length) + '</b><span>' + T('orphan / No-data entries') + '</span></div><div class="kpi"><b>' + esc(db.integrity) + '</b><span>' + T('integrity check') + '</span></div></div>' +
-      (a ? '<div class="row" style="flex-wrap:wrap;margin-bottom:16px"><button class="btn" id="dbbak">' + icon('dl') + ' ' + T('Back up DB now') + '</button><button class="btn" id="dbvac">' + icon('check') + ' ' + T('Check & vacuum') + '</button><button class="btn" id="cfgchk">' + icon('eye') + ' ' + T('Check configuration') + '</button>' +
+      (a ? '<div class="row" style="flex-wrap:wrap;margin-bottom:16px"><button class="btn" id="dbbak">' + icon('dl') + ' ' + T('Back up DB now') + '</button><button class="btn" id="dbvac">' + icon('check') + ' ' + T('Check & vacuum') + '</button><button class="btn" id="cfgchk">' + icon('eye') + ' ' + T('Check configuration') + '</button><button class="btn" id="cfgexp">' + icon('dl') + ' ' + T('Export config (.tar.gz)') + '</button>' +
         '<button class="btn" data-eng="reload">' + icon('refresh') + ' ' + T('Reload config') + '</button><button class="btn" data-eng="pause">' + T('Pause engine') + '</button><button class="btn" data-eng="resume">' + T('Resume engine') + '</button></div>' : '') +
       '<div id="chkout"></div><div class="sec-title">' + T('Orphan entries') + '</div><div class="tablewrap" id="orph">' + orphHtml(orph) + '</div>' +
       (a ? '<div class="row" style="margin:12px 0;flex-wrap:wrap"><span class="muted">' + T('Close No-data entries older than') + '</span><input id="older" class="mono" value="24h" style="width:80px;height:36px;border:1px solid var(--line);border-radius:9px;padding:0 10px;background:var(--card)"><button class="btn" id="prunep">' + T('Preview') + '</button><button class="btn danger" id="prune">' + T('Close silently…') + '</button></div>' +
@@ -223,6 +223,12 @@
     });
     $('dbbak').onclick = function () { act(API.post('/api/db/backup', {}), null, function (r) { toast(T('Backup written: {p}', { p: r.path || r.dest || 'ok' })); }); };
     $('dbvac').onclick = function () { act(API.post('/api/db/vacuum', {}), T('Integrity check ok · vacuum done'), paint); };
+    $('cfgexp').onclick = function () {
+      confirmBox(T('Export configuration?'), T('One .tar.gz with main.yml (settings, datasources), notify.yml and every rule file. The state database is not included. It contains bot tokens and datasource credentials: keep it private.'), function () {
+        var pr = API.project();
+        window.location.href = '/api/config/export' + (pr ? '?project=' + encodeURIComponent(pr) : '');
+      }, T('Download'), true);
+    };
     $('cfgchk').onclick = function () {
       API.get('/api/config/check', { network: false }).then(function (rs) { $('chkout').innerHTML = '<div class="tablewrap" style="margin-bottom:14px">' + table([T('Status'), T('Check'), T('Detail')], rs.map(function (x) { return { c: [badge(x.status === 'PASS' ? 'ok' : x.status === 'WARN' ? 'warning' : 'critical', x.status), esc(x.name), esc(x.detail)] }; })) + '</div>'; });
     };
