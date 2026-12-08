@@ -1212,6 +1212,52 @@ def rule_detect_labels(ctx, query, groups=".*") -> Dict[str, Any]:
                        "value": None if example else first[1]} if first else None}
 
 
+def rule_test_query(ctx, rule_dict, limit=10) -> Dict[str, Any]:
+    """Run the query of an unsaved rule once and show a few real series (alerting ones first), each with the level the rule would give it,
+    plus the labels the rule refers to that no series has. A rule that does not validate yet still shows its series (no levels).
+    Read only. An empty answer shows example series from the past (`example` = history | metric)."""
+    if not isinstance(rule_dict, dict):
+        raise _err("invalid", "rule must be a mapping")
+    query, groups = rule_dict.get("query"), rule_dict.get("groups") or ".*"
+    if not isinstance(query, str) or not query.strip():
+        raise _err("invalid", "query is empty")
+    if not isinstance(groups, str):
+        raise _err("invalid", "groups must be a regex string")
+    try:
+        re.compile(groups)
+    except re.error as e:
+        raise _err("invalid", "groups is not a valid regex: %s" % e)
+    from types import SimpleNamespace
+    project = ctx.project()
+    try:
+        _d, rule = _rule_from_dict(project, rule_dict)
+    except ServiceError:
+        rule = None
+    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups), None, need_series=True)
+    series, example = res.series, ""
+    if not series:
+        chosen, first, example = _example_series(ctx, project, query.strip(), groups, chosen)
+        series = [first] if first else []
+    drop = set(cfgmod.IDENTITY_DROP)
+    rows, counts, names = [], {}, set()
+    for lab0, value in series:
+        lab = {k: str(x) for k, x in lab0.items() if k not in drop}
+        names.update(lab)
+        b = classify(rule, lab, value) if rule is not None and not example else None
+        sev = b.sev if b is not None else ("" if rule is None or example else "ok")
+        if sev:
+            counts[sev] = counts.get(sev, 0) + 1
+        rows.append((-(b.rank + 1) if b is not None else 0, {"labels": lab, "value": None if example else value, "severity": sev}))
+    rows.sort(key=lambda x: x[0])
+    used = re.findall(r"\{\{\s*labels\.(\w+)", "%s %s" % (rule_dict.get("title") or "", rule_dict.get("message") or ""))
+    for key in ("show_labels", "match_on"):          # hiding a label that does not exist is harmless: not reported
+        val = rule_dict.get(key)
+        used += [str(x) for x in val] if isinstance(val, list) else []
+    missing = sorted({u for u in used if u != "datasource_group" and u not in names}) if series else []
+    return {"group": chosen, "took_ms": round(took), "series_count": len(res.series), "example": example, "counts": counts,
+            "rows": [r for _k, r in rows[:max(1, int(limit))]], "missing_labels": missing, "rule_ok": rule is not None}
+
+
 def _metric_names(query: str) -> List[str]:
     """Best guess of the metric names inside a PromQL expression (only used to find an example series)."""
     q = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', query)

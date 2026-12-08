@@ -721,6 +721,14 @@ def create_app(base=None, config_dir=None):
         return service.rule_preview(ctx, check_lists(d["rule"]), labels=d.get("labels"), value=d.get("value"),
                                     grp=sfield(d, "group") or None, kind=sfield(d, "kind") or "alert")
 
+    @api("/api/rules/test-query", ("POST",), audited=False)
+    def r_rule_test_query(ctx):
+        """A few real series of this unsaved rule's query, with the level each would get. Sends and stores nothing."""
+        d = body()
+        if not isinstance(d.get("rule"), dict):
+            raise ApiError("invalid", "rule must be a mapping", 400)
+        return service.rule_test_query(ctx, check_lists(d["rule"]))
+
     @api("/api/rules/<rule_id>")
     def r_rule(ctx, rule_id):
         return service.rule(ctx, rule_id)

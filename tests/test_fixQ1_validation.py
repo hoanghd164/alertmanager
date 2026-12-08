@@ -274,6 +274,9 @@ class WebCheckYamlWithRules(WebCheckYaml):
         v = Client(self.app, "viewer", VIEWER_PW)
         self.assertEqual(v.post("/api/rules/preview", json={"rule": base}).status_code, 403)
         self.assertEqual(v.post("/api/rules/detect-labels", json={"query": "up"}).status_code, 403)
+        self.assertEqual(v.post("/api/rules/test-query", json={"rule": base}).status_code, 403)
+        self.assertEqual(self.admin.post("/api/rules/test-query", json={"rule": "x"}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/rules/test-query", json={"rule": dict(base, query=" ")}).status_code, 400)
 
     def test_static_rule_editor_has_preview_and_pickers(self):
         js = open(os.path.join(os.path.dirname(__file__), "..", "alm", "web", "static", "assets", "p-rules.js"), encoding="utf-8").read()

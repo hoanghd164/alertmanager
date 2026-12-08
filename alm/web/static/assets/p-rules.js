@@ -104,7 +104,7 @@
     var base = src ? clone(src) : blank(), m = toModel(base), orig = mode === 'edit' ? base.id : null, tab = tab0 || 'preview', L = { errors: [], warnings: [], yaml: '' }, simTxt = '', simHtml = '', seq = 0;
     var pasteOpen = false, pasteTxt = '', pasteMsg = '', pasteBad = false;
     /* detected labels of the query (one live query, nothing stored) and the live message preview */
-    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvSeq = 0, pvBand = null;
+    var DET = null, detBusy = false, detMsg = '', detTried = '', PV = { ok: true, text: '', errors: [], source: '' }, pvSeq = 0, pvBand = null, TQ = null;
     var detKey = function () { return m.query.trim() + '|' + m.groups; };
     var splitList = function (s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
     var admin = isAdmin(), ro = !admin;
@@ -192,6 +192,22 @@
       return names.map(function (n) { return '<button type="button" class="chip ' + (cur.indexOf(n) >= 0 ? 'on' : '') + '" data-pk="' + k + '" data-v="' + esc(n) + '" title="' + esc(sample[n] === undefined ? '' : n + ' = ' + sample[n]) + '"' + dis + '>' + esc(n) + '</button>'; }).join('');
     }
     function refreshPick(k) { var o = document.getElementById('pk_' + k); if (o) o.innerHTML = pickHtml(k); }
+    /* Test query result: real series under the query, so labels and values can be matched against the rule */
+    function tqHtml() {
+      var r = TQ; if (!r) return '';
+      var head = r.example ? T('The query returns nothing right now. One example series from the last 7 days:') :
+        !r.rows.length ? T('No data: the query returns nothing, and no example was found in the last 7 days.') :
+        T('Showing {n} of {t} series (alerting first)', { n: num(r.rows.length), t: num(r.series_count) });
+      var cnt = Object.keys(r.counts || {}).map(function (k) { return k + ': ' + num(r.counts[k]); }).join(' · ');
+      return '<div class="hint" style="margin:8px 0 4px">' + esc(head + (cnt ? ' · ' + cnt : '')) + '</div>' +
+        (r.missing_labels.length ? '<div class="banner" style="margin-bottom:8px">' + icon('alert') + '<div>' + esc(T('Used by the rule but not found in these series: {x}', { x: r.missing_labels.join(', ') })) + '</div></div>' : '') +
+        (r.rows.length ? '<div class="tablewrap" style="max-height:260px;overflow:auto">' + table([[T('Value'), 'num'], T('Level'), T('Labels')], r.rows.map(function (x) {
+          var cls = x.severity === 'critical' ? 'b-crit' : x.severity === 'warning' ? 'b-warn' : x.severity === 'ok' ? 'b-ok' : x.severity === 'info' ? 'b-info' : 'b-gray';
+          return { c: ['<b>' + esc(x.value == null ? '–' : fmtVal(x.value)) + '</b>', x.severity ? '<span class="badge ' + cls + '">' + esc(x.severity) + '</span>' : '<span class="muted">—</span>',
+            Object.keys(x.labels).map(function (k) { return '<span class="pill" style="white-space:normal;word-break:break-all">' + esc(k + '=' + x.labels[k]) + '</span>'; }).join(' ')] };
+        })) + '</div>' : '');
+    }
+    function showTq() { var o = document.getElementById('tqr'); if (o) o.innerHTML = tqHtml(); }
     function setDet() {
       var o = document.getElementById('dtm'); if (o) o.textContent = detBusy ? '…' : detMsg;
       var b = document.querySelector('[data-detect]'); if (b) b.disabled = detBusy;
@@ -257,7 +273,7 @@
         field(T('Rule id') + ' *', inp('id', 'disk-used', true), 2, T('Stable id: state follows it, not the title')) + field(T('Title') + ' *', inp('title', 'Disk used'), 2) +
         field(T('Type'), sel('type', [['levels', T('levels — numbers vs thresholds')], ['states', T('states — codes / status values')]], m.type), 2) +
         field(T('Enabled'), '<div class="row" style="height:40px"><button type="button" class="switch ' + (m.enable ? 'on' : '') + '" data-swf="enable"' + dis + ' aria-label="' + esc(T('Enabled')) + '"></button><span class="muted">' + (m.enable ? T('evaluated every loop') : T('ignored')) + '</span></div>', 2) +
-        field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button>' + (ro ? '' : '<button type="button" class="btn sm" data-detect>' + icon('search') + ' ' + T('Detect labels') + '</button>') + '<span class="muted" style="font-size:12px" id="tq"></span><span class="muted" style="font-size:12px" id="dtm">' + esc(detMsg) + '</span></div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
+        field(T('PromQL query') + ' *', '<textarea data-f="query" rows="3" class="mono" placeholder="100 - node_filesystem_avail_bytes * 100 / node_filesystem_size_bytes"' + dis + '>' + esc(m.query) + '</textarea><div class="row" style="margin-top:6px"><button type="button" class="btn sm" data-testq>' + icon('zap') + ' ' + T('Test query') + '</button>' + (ro ? '' : '<button type="button" class="btn sm" data-detect>' + icon('search') + ' ' + T('Detect labels') + '</button>') + '<span class="muted" style="font-size:12px" id="tq"></span><span class="muted" style="font-size:12px" id="dtm">' + esc(detMsg) + '</span></div><div id="tqr">' + tqHtml() + '</div>', 4, T('Do not end with a filter like <span class="mono">&gt; 90</span>: the series would vanish when OK.')) +
         (m.type === 'levels' ? field(T('Levels (threshold → severity)'), lvRows + (ro ? '' : '<button type="button" class="btn sm" data-add="lv">' + icon('rule') + ' ' + T('Add level') + '</button>'), 2) +
           field(T('Compare (when)'), sel('when', [['>=', T('>= value at or above threshold')], ['>', T('> value above threshold')], ['<=', T('<= value at or below threshold')], ['<', T('< value below threshold')]], m.when), 2, T('Use <span class="mono">&lt;=</span> or <span class="mono">&lt;</span> for "low is bad" (days left, free space): list thresholds from high to low, e.g. 30 warning, 7 critical')) +
           field(T('Unit & hysteresis'), '<div class="row"><input type="text" data-f="unit" style="width:90px" value="' + esc(m.unit) + '" placeholder="%"' + dis + '><input type="text" data-f="hysteresis" style="width:110px" value="' + esc(m.hysteresis) + '" placeholder="' + esc(T('hysteresis')) + '"' + dis + '></div>', 2, T('Hysteresis: leave a band only below (threshold − h)'))
@@ -294,6 +310,14 @@
       mm.querySelectorAll('[data-multi]').forEach(function (w) { w.onclick = function (e) { var c = e.target.closest('[data-v]'); if (!c || ro) return; var a = m[w.dataset.multi], i = a.indexOf(c.dataset.v); if (i < 0) a.push(c.dataset.v); else a.splice(i, 1); c.classList.toggle('on'); changed(); }; });
       mm.querySelector('[data-testq]').onclick = function () {
         var out = document.getElementById('tq');
+        if (!ro) {                                                        // the query as typed (saved or not), with real series below
+          if (!m.query.trim()) { out.textContent = T('Write the query first.'); return; }
+          out.textContent = '…'; TQ = null; showTq();
+          API.post('/api/rules/test-query', { rule: toDict(m, base) }, { quiet: true }).then(function (r) {
+            out.textContent = '✔ ' + T('{n} series · {ms} ms via {g}', { n: num(r.series_count), ms: num(r.took_ms), g: r.group }); TQ = r; showTq();
+          }, function (e) { out.textContent = '✘ ' + e.message; });
+          return;
+        }
         if (!orig) { out.textContent = T('Save the rule first: the test runs the saved query.'); return; }
         out.textContent = '…';
         API.post('/api/rules/' + API.enc(orig) + '/test', {}, { quiet: true }).then(function (r) { out.textContent = '✔ ' + T('{n} series · {ms} ms via {g} ({e})', { n: num(r.series_count), ms: num(Math.round(r.took_ms || 0)), g: r.group, e: r.endpoint }) + (m.query !== base.query ? ' · ' + T('saved version tested') : ''); },

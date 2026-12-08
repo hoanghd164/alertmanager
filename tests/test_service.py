@@ -892,6 +892,19 @@ class LiveCalls(Env):
                          ["node_cpu_seconds_total", "up_total"])
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
 
+    def test_test_query_shows_real_series_of_an_unsaved_rule(self):
+        self.prom.set_result("disk_used", vec(*[({"host": "h%02d" % i}, 10) for i in range(15)] + [({"host": "bad"}, 95)]))
+        c = self.ctx()
+        d = dict(s.rule(c, "disk")["rule"], id="unsaved", message="{{ labels.host }} {{ labels.cluster }}")
+        r = s.rule_test_query(c, d)
+        self.assertEqual((r["series_count"], len(r["rows"]), r["rule_ok"]), (16, 10, True))
+        self.assertEqual((r["rows"][0]["labels"]["host"], r["rows"][0]["severity"]), ("bad", "critical"))     # alerting first
+        self.assertEqual(r["counts"], {"critical": 1, "ok": 15})
+        self.assertEqual(r["missing_labels"], ["cluster"])
+        r = s.rule_test_query(c, {"query": "disk_used"})                     # not a valid rule yet: series without levels
+        self.assertEqual((r["rule_ok"], r["rows"][0]["severity"], r["series_count"]), (False, "", 16))
+        self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
+
     def test_detect_labels_and_preview_of_an_unsaved_rule(self):
         self.prom.set_result("disk_used", vec(({"host": "a", "job": "j", "mountpoint": "/data"}, 95), ({"host": "b", "job": "j", "mountpoint": "/"}, 10)))
         c = self.ctx()
