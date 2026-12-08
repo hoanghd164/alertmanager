@@ -153,9 +153,13 @@
       b.onclick = function () { confirmBox(T('Revoke token “{n}”?', { n: b.dataset.tkn }), T('It stops working immediately.'), function () { act(API.del('/api/query-tokens/' + API.enc(b.dataset.tkr)), T('Token revoked'), paint); }, T('Revoke')); };
     });
   }
+  var ORPH = [], ORPH_PAGE = 1, ORPH_PER = 10;
   function orphHtml(list) {
-    if (!list.length) return '<div class="empty"><div class="big">🧹</div>' + T('No orphan entries.') + '</div>';
-    return table([T('Rule'), T('Group'), T('Series'), T('Reason'), [T('Age'), 'num']], list.slice(0, 200).map(function (o) { return { c: [esc(o.rule), esc(o.group), labelsHtml(o.labels, 2), esc(o.reason), esc(fmtDur(o.age_s))] }; }));
+    if (list !== undefined) { ORPH = list; ORPH_PAGE = 1; }
+    if (!ORPH.length) return '<div class="empty"><div class="big">🧹</div>' + T('No orphan entries.') + '</div>';
+    var pages = Math.max(1, Math.ceil(ORPH.length / ORPH_PER)); if (ORPH_PAGE > pages) ORPH_PAGE = pages;
+    return table([T('Rule'), T('Group'), T('Series'), T('Reason'), [T('Age'), 'num']], ORPH.slice((ORPH_PAGE - 1) * ORPH_PER, ORPH_PAGE * ORPH_PER).map(function (o) { return { c: [esc(o.rule), esc(o.group), labelsHtml(o.labels, 2), esc(o.reason), esc(fmtDur(o.age_s))] }; })) +
+      '<div class="pager">' + pager(ORPH.length, ORPH_PAGE, ORPH_PER) + '</div>';
   }
   function maintCard(db, orph, rules) {
     var a = isAdmin(), t = db.tables || {};
@@ -203,6 +207,7 @@
       });
     }
     var snav = $('snav'); snav.onclick = function (e) { var a = e.target.closest('a'); if (!a) return; e.preventDefault(); $('s-' + a.dataset.n).scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+    var ob = $('orph'); if (ob) ob.onclick = function (e) { var b = e.target.closest('[data-p]'); if (b) { ORPH_PAGE = +b.dataset.p; ob.innerHTML = orphHtml(); hydrate(ob); } };
     if (!isAdmin()) return;
     wireTokens(s);
     $('np').onclick = function () {
@@ -235,7 +240,8 @@
     $('reset').onclick = function () {
       var r = $('rr').value;
       formModal({ title: r ? T('Reset state of {r}', { r: r }) : T('Reset state'), banner: T('This cannot be undone. Type <b>RESET</b> to confirm.'), danger: true, fields: [{ k: 'c', label: T('Confirmation'), mono: true, req: true, validate: function (v) { return v !== 'RESET' ? T('type RESET') : ''; } }], okLabel: T('Reset state'),
-        onSave: function () { return act(API.post('/api/state/reset', { rule: r || null, confirm: 'RESET' }), T('State reset requested'), function () { closeAll(); paint(); }); } });
+        live: function (m, v) { var b = m.querySelector('[data-ok]'); if (b) b.disabled = v.c !== 'RESET'; },        // grey until RESET is typed
+        onSave: function () { closeAll(); return act(API.post('/api/state/reset', { rule: r || null, confirm: 'RESET', wait: false }), T('Reset queued · the engine applies it on its next loop (about 30 s)'), function () { setTimeout(paint, 35000); }); } });
     };
   }
   function save() {

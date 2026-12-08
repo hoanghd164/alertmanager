@@ -653,6 +653,7 @@
 "The message preview is available to administrators.": "Xem trước tin nhắn chỉ dành cho quản trị viên.",
 "Looking for a real series…": "Đang tìm series thật…",
 "Send Resolved message": "Gửi tin Resolved",
+"Reset queued · the engine applies it on its next loop (about 30 s)": "Đã ghi nhận yêu cầu · engine sẽ xử lý ở vòng kế tiếp (khoảng 30 giây)",
 "Query API (read only)": "API truy vấn (chỉ đọc)",
 "Allow API queries": "Cho phép truy vấn qua API",
 "Lets a client with a token run PromQL through alm. GET only, nothing can be changed.": "Cho máy client có token chạy PromQL qua alm. Chỉ GET, không sửa được gì.",
