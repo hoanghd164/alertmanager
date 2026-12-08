@@ -3366,6 +3366,79 @@ def config_import(ctx, data, dry=True) -> Dict[str, Any]:
     return res
 
 
+_DEFAULT_MAIN = """## Default configuration (restored). Add datasources and notify.yml receivers, then enable the rule.
+default:
+  rule_defaults:
+    for: 2m
+    every: 30s
+    notify: ''
+
+datasources: {}
+"""
+_DEFAULT_NOTIFY = """## channels -> receivers -> groups. Rules refer to a group or receiver name.
+channels: {}
+receivers: {}
+groups: {}
+contacts: {}
+"""
+_DEFAULT_RULES = """# The one built-in rule: a target that Prometheus cannot scrape (`up` is 0).
+# It is disabled until a receiver exists: set `notify:` to one, then enable it.
+rules:
+  - id: node-down
+    title: Target down
+    enable: false
+    query: up
+    states:
+      "0": down
+      "1": up
+    bad:
+      "0": critical
+    for: 3m
+    every: 30s
+    groups: .*
+    on_absent:
+      mode: nodata
+      expire: 1d
+    notify: ''
+    message: "{{ labels.instance }} is {{ state }} (scrape failed)"
+"""
+
+
+def config_reset(ctx, dry=True) -> Dict[str, Any]:
+    """Put THIS project back to a factory configuration: default settings, no datasources, empty notify.yml, and a single (disabled)
+    `up` rule; every other rule file is removed (backed up in <project>/.backup). Also clears the alert state (baseline included),
+    this project's engine log and the console options. Users, query tokens and which projects are enabled are untouched; the project
+    keeps its name (the database and log names derive from it). dry=True only reports."""
+    files = {"main.yml": _DEFAULT_MAIN, "notify.yml": _DEFAULT_NOTIFY, "rules/common.yml": _DEFAULT_RULES}
+    try:
+        res = cfgmod.import_files(ctx.dir, files, dry=bool(dry))
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+    lf = log_file(ctx, "engine")
+    res["log_cleared"] = [p for p in (lf, lf + ".1") if os.path.exists(p)]
+    if dry:
+        return res
+    for p in res["log_cleared"]:
+        try:
+            if p == lf:
+                os.truncate(p, 0)                       # the engine appends: it keeps writing at the new end
+            else:
+                os.remove(p)
+        except OSError:
+            res["log_cleared"].remove(p)
+    try:
+        projmod.set_web(title="Alertmanager", language="en", theme="auto", path=ctx.projects_file)
+    except (ValueError, OSError):
+        pass
+    if ctx.engine_alive():
+        try:
+            _control(ctx, "state_reset", {"rule": None}, False)
+        except Exception:
+            pass
+    _post_reload(ctx)
+    return res
+
+
 def db_prune_history(ctx, before=None, older=None, dry=True) -> Dict[str, Any]:
     """Delete endpoint switch history older than a time. History is otherwise kept forever. Dry run by default."""
     now = ctx.now()

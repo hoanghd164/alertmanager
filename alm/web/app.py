@@ -1167,6 +1167,14 @@ def create_app(base=None, config_dir=None):
             raise ApiError("invalid", "the file is too large (max %d KB)" % (MAX_BODY // 1024), 413)
         return service.config_import(ctx, request.get_data(cache=True), dry=not bparam("apply"))     # preview unless ?apply=1
 
+    @api("/api/config/reset", ("POST",))
+    def r_config_reset(ctx):
+        admin_only()
+        d = body()
+        if bfield(d, "apply", False) and str(d.get("confirm") or "") != "RESET":
+            raise ApiError("invalid", "type RESET to confirm", 400)
+        return service.config_reset(ctx, dry=not bfield(d, "apply", False))
+
     @api("/api/db/vacuum", ("POST",))
     def r_db_vacuum(ctx):
         return service.db_vacuum(ctx)

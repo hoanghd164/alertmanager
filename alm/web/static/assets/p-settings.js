@@ -169,7 +169,8 @@
         '<button class="btn" data-eng="reload">' + icon('refresh') + ' ' + T('Reload config') + '</button><button class="btn" data-eng="pause">' + T('Pause engine') + '</button><button class="btn" data-eng="resume">' + T('Resume engine') + '</button></div>' : '') +
       '<div id="chkout"></div><div class="sec-title">' + T('Orphan entries') + '</div><div class="tablewrap" id="orph">' + orphHtml(orph) + '</div>' +
       (a ? '<div class="row" style="margin:12px 0;flex-wrap:wrap"><span class="muted">' + T('Close No-data entries older than') + '</span><input id="older" class="mono" value="24h" style="width:80px;height:36px;border:1px solid var(--line);border-radius:9px;padding:0 10px;background:var(--card)"><button class="btn" id="prunep">' + T('Preview') + '</button><button class="btn danger" id="prune">' + T('Close silently…') + '</button></div>' +
-        '<div class="danger-zone"><b>' + T('Danger zone') + '</b><div class="muted" style="margin:4px 0 10px">' + T('Forget alert state. Open alerts are dropped without Resolved; the next loop re-evaluates from scratch (first-run rules apply again).') + '</div><div class="row" style="flex-wrap:wrap"><select class="select" id="rr"><option value="">' + T('Every rule') + '</option>' + rules.map(function (r) { return '<option>' + esc(r.id) + '</option>'; }).join('') + '</select><button class="btn danger" id="reset">' + T('Reset state…') + '</button></div></div>' : '') + '</div>';
+        '<div class="danger-zone"><b>' + T('Danger zone') + '</b><div class="muted" style="margin:4px 0 10px">' + T('Forget alert state. Open alerts are dropped without Resolved; the next loop re-evaluates from scratch (first-run rules apply again).') + '</div><div class="row" style="flex-wrap:wrap"><select class="select" id="rr"><option value="">' + T('Every rule') + '</option>' + rules.map(function (r) { return '<option>' + esc(r.id) + '</option>'; }).join('') + '</select><button class="btn danger" id="reset">' + T('Reset state…') + '</button></div>' +
+        '<div class="muted" style="margin:14px 0 10px">' + T('Restore the default configuration of this project: default settings, no datasources, empty notify, one disabled “up” rule, empty engine log and alert state. Old files are kept in .backup.') + '</div><div class="row"><button class="btn danger" id="cfgdef">' + T('Restore default config…') + '</button></div></div>' : '') + '</div>';
   }
   function parseDur(s) { var m = /^\s*(\d+)\s*([smhdw]?)\s*$/.exec(s); return m ? Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]]) : null; }
 
@@ -212,7 +213,7 @@
     wireTokens(s);
     $('np').onclick = function () {
       formModal({ title: T('New project'), values: { name: '', from: '' }, banner: T('A project is a folder under config/ with its own rules and settings. Created disabled.'),
-        fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true, mono: true, validate: function (v) { return !/^[a-z0-9][a-z0-9_-]{1,40}$/.test(v || '') ? T('lowercase letters, digits, - _') : pj.projects.some(function (p) { return p.name === v; }) ? T('already exists') : ''; } },
+        fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true, mono: true, validate: function (v) { return !/^[A-Za-z0-9][A-Za-z0-9_-]{1,40}$/.test(v || '') ? T('letters, digits, - _') : pj.projects.some(function (p) { return p.name === v; }) ? T('already exists') : ''; } },
           { k: 'from', label: T('Copy from'), type: 'select', options: [['', T('Blank template')]].concat(pj.projects.map(function (p) { return [p.name, p.name]; })) }],
         onSave: function (v) { return act(API.post('/api/projects', { name: v.name, copy_from: v.from || null }), T('Project created (disabled)'), function () { closeAll(); paint(); }); } });
     };
@@ -238,6 +239,16 @@
             paint();
           });
         }, T('Restore'));
+      }, function () { /* the API layer already toasted */ });
+    };
+    $('cfgdef').onclick = function () {
+      API.post('/api/config/reset', {}).then(function (r) {
+        var body = impList(T('New'), r.added) + impList(T('Changed'), r.changed) + impList(T('Removed'), r.removed) +
+          '<div style="margin-top:6px">' + T('Engine log: {n} file(s) emptied', { n: num((r.log_cleared || []).length) }) + '</div>';
+        formModal({ title: T('Restore default config?'), banner: T('This replaces the settings, datasources, notify and all rules of this project, and empties its alert state and engine log. Old files are kept in .backup. Users and the database tables stay. Type <b>RESET</b> to confirm.') + body, danger: true,
+          fields: [{ k: 'c', label: T('Confirmation'), mono: true, req: true, validate: function (v) { return v !== 'RESET' ? T('type RESET') : ''; } }], okLabel: T('Restore default config'),
+          live: function (m, v) { var b = m.querySelector('[data-ok]'); if (b) b.disabled = v.c !== 'RESET'; },
+          onSave: function () { closeAll(); return act(API.post('/api/config/reset', { apply: true, confirm: 'RESET' }), T('Default configuration restored · engine reload requested'), paint); } });
       }, function () { /* the API layer already toasted */ });
     };
     $('cfgexp').onclick = function () {

@@ -2894,7 +2894,11 @@ def import_files(project_dir, files, dry=True) -> Dict[str, Any]:
                 continue
             with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
                 (same if f.read() == text else changed).append(rel)
-        removed = sorted("rules/" + os.path.basename(p) for p in old_rules if "rules/" + os.path.basename(p) not in files)
+        on_disk = set("rules/" + os.path.basename(p) for p in old_rules)
+        rd = os.path.join(pd, "rules")
+        if os.path.isdir(rd):                    # a stray rules/*.yml the old main.yml did not list would be loaded by the new one
+            on_disk.update("rules/" + n for n in os.listdir(rd) if FILE_RE.match(n) and os.path.isfile(os.path.join(rd, n)))
+        removed = sorted(r for r in on_disk if r not in files)
         out = {"added": added, "changed": changed, "unchanged": same, "removed": removed, "dry": bool(dry)}
         if dry:
             return out

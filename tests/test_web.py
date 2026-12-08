@@ -574,6 +574,24 @@ class Routes(Base):
         self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", bad).status_code, 400)
         self.assertEqual(rd(os.path.join(pd, "main.yml")), before)
 
+    def test_config_reset_to_default(self):
+        import os
+        pd = self.app.extensions["alm_ctx"](None).dir
+        r = self.ok(self.admin.post("/api/config/reset", json={}))
+        self.assertTrue(r["dry"])
+        self.assertIn("main.yml", r["changed"] + r["added"] + r["unchanged"])
+        self.assertIn("datasources:", rd(os.path.join(pd, "main.yml")))          # a preview writes nothing
+        self.assertNotIn("datasources: {}", rd(os.path.join(pd, "main.yml")))
+        self.assertEqual(self.admin.post("/api/config/reset", json={"apply": True}).status_code, 400)           # needs RESET
+        self.assertEqual(self.viewer().post("/api/config/reset", json={"apply": True, "confirm": "RESET"}).status_code, 403)
+        r = self.ok(self.admin.post("/api/config/reset", json={"apply": True, "confirm": "RESET"}))
+        self.assertFalse(r["dry"])
+        self.assertIn("datasources: {}", rd(os.path.join(pd, "main.yml")))
+        self.assertEqual(sorted(os.listdir(os.path.join(pd, "rules"))), ["common.yml"])
+        rules = self.ok(self.admin.get("/api/rules"))
+        self.assertEqual([x["id"] for x in (rules["items"] if isinstance(rules, dict) else rules)], ["node-down"])
+        self.assertTrue(any(n.startswith("main.yml.") for n in os.listdir(os.path.join(pd, ".backup"))))
+
     def test_audit_events_for_mutations_only(self):
         n0 = len([e for e in self.env.db.recent_events(limit=500, kind="audit")])
         self.admin.get("/api/status")
