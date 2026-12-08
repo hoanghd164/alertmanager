@@ -469,7 +469,7 @@ def create_app(base=None, config_dir=None):
             return ext_guard()                              # token clients: read only, never a session
         mutation = request.method not in ("GET", "HEAD", "OPTIONS")
         if mutation:
-            if request.mimetype != "application/json":
+            if request.mimetype != ("application/octet-stream" if p == "/api/config/import" else "application/json"):   # the upload is a raw tar.gz
                 return err_response("invalid", "Content-Type must be application/json", 415)
             if not same_origin():
                 return err_response("forbidden", "cross-origin request refused", 403)
@@ -1159,6 +1159,13 @@ def create_app(base=None, config_dir=None):
         r.headers["Content-Disposition"] = 'attachment; filename="%s"' % name
         r.headers["Cache-Control"] = "no-store"
         return r
+
+    @api("/api/config/import", ("POST",))
+    def r_config_import(ctx):
+        admin_only()
+        if request.content_length and request.content_length > MAX_BODY:
+            raise ApiError("invalid", "the file is too large (max %d KB)" % (MAX_BODY // 1024), 413)
+        return service.config_import(ctx, request.get_data(cache=True), dry=not bparam("apply"))     # preview unless ?apply=1
 
     @api("/api/db/vacuum", ("POST",))
     def r_db_vacuum(ctx):

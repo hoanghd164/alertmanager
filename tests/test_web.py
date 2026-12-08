@@ -525,6 +525,55 @@ class Routes(Base):
         self.assertFalse(any(".sqlite" in n or "/.backup/" in n for n in names))
         self.assertEqual(self.viewer().get("/api/config/export").status_code, 403)
 
+    def _tar(self, members):
+        import io
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, data in members:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        return buf.getvalue()
+
+    def _post_raw(self, client, url, data):
+        return client.c.open(url, method="POST", data=data, headers={
+            "Content-Type": "application/octet-stream", "X-ALM-CSRF": client.csrf, "Origin": "http://localhost"})
+
+    def test_config_import_roundtrip_preview_apply_and_refusals(self):
+        import io
+        import os
+        import tarfile
+        arc = self.admin.get("/api/config/export").data
+        with tarfile.open(fileobj=io.BytesIO(arc), mode="r:gz") as tf:
+            mem = {m.name.split("/", 1)[1]: tf.extractfile(m).read() for m in tf if m.isfile()}
+        pd = self.app.extensions["alm_ctx"](None).dir
+        # nothing changed: a preview reports only unchanged files and never writes
+        r = self.ok(self._post_raw(self.admin, "/api/config/import", arc))
+        self.assertTrue(r["dry"])
+        self.assertEqual((r["added"], r["changed"], r["removed"]), ([], [], []))
+        self.assertIn("main.yml", r["unchanged"])
+        # an edited main.yml: preview lists it, apply writes it and keeps a backup of the old one
+        edited = dict(mem)
+        edited["main.yml"] = mem["main.yml"] + b"\n# restored from archive\n"
+        arc2 = self._tar([("pkg/" + k, v) for k, v in edited.items()])
+        r = self.ok(self._post_raw(self.admin, "/api/config/import", arc2))
+        self.assertEqual(r["changed"], ["main.yml"])
+        self.assertNotIn("restored from archive", rd(os.path.join(pd, "main.yml")))
+        r = self.ok(self._post_raw(self.admin, "/api/config/import?apply=1", arc2))
+        self.assertFalse(r["dry"])
+        self.assertIn("restored from archive", rd(os.path.join(pd, "main.yml")))
+        self.assertTrue(any(n.startswith("main.yml.") for n in os.listdir(os.path.join(pd, ".backup"))))
+        # refusals: viewer, garbage, path traversal, no main.yml, an invalid main.yml (nothing is touched)
+        self.assertEqual(self._post_raw(self.viewer(), "/api/config/import?apply=1", arc2).status_code, 403)
+        self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", b"not a tar").status_code, 400)
+        self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", self._tar([("pkg/../../evil.yml", b"x: 1")])).status_code, 400)
+        self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", self._tar([("pkg/notify.yml", b"a: 1")])).status_code, 400)
+        before = rd(os.path.join(pd, "main.yml"))
+        bad = self._tar([("pkg/main.yml", b"default: [not, a, mapping")])
+        self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", bad).status_code, 400)
+        self.assertEqual(rd(os.path.join(pd, "main.yml")), before)
+
     def test_audit_events_for_mutations_only(self):
         n0 = len([e for e in self.env.db.recent_events(limit=500, kind="audit")])
         self.admin.get("/api/status")

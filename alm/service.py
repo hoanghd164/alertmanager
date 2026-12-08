@@ -3278,6 +3278,94 @@ def config_export(ctx) -> Tuple[str, bytes]:
     return top + ".tar.gz", buf.getvalue()
 
 
+_IMPORT_MAX_FILE = 1024 * 1024
+_IMPORT_MAX_TOTAL = 8 * 1024 * 1024
+_IMPORT_MAX_FILES = 300
+
+
+def config_import(ctx, data, dry=True) -> Dict[str, Any]:
+    """Restore a config_export() archive into THIS project: main.yml, notify.yml and the rule files replace the current ones (a backup
+    of everything that changes goes to <project>/.backup), the console options (title, language, theme) of projects.yml are applied.
+    Which projects are enabled / the default project are NOT touched, and neither is the database. dry=True only reports."""
+    import io
+    import tarfile
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise _err("invalid", "no file received")
+    raw: Dict[str, bytes] = {}
+    total = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:gz") as tf:
+            for m in tf:                                   # headers are checked BEFORE any data is read: a gzip bomb stops here
+                if len(raw) >= _IMPORT_MAX_FILES:
+                    raise _err("invalid", "the archive has too many files")
+                if not m.isfile():
+                    continue
+                if m.size > _IMPORT_MAX_FILE or total + m.size > _IMPORT_MAX_TOTAL:
+                    raise _err("invalid", "the archive is too large (file %s)" % m.name[:80])
+                parts = [p for p in m.name.replace("\\", "/").split("/") if p not in ("", ".")]
+                if m.name.startswith("/") or ".." in parts or not parts:
+                    raise _err("invalid", "refused file name %r in the archive" % m.name[:80])
+                f = tf.extractfile(m)
+                if f is None:
+                    continue
+                total += m.size
+                raw["/".join(parts)] = f.read(m.size + 1)[:m.size]
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise _err("invalid", "not a valid .tar.gz file (%s)" % str(e)[:100])
+    mains = sorted((k for k in raw if k == "main.yml" or k.endswith("/main.yml")), key=lambda k: k.count("/"))
+    if not mains or mains[0].count("/") > 1:
+        raise _err("invalid", "the archive has no main.yml (is it an export of this tool?)")
+    prefix = mains[0][:-len("main.yml")]
+    files: Dict[str, str] = {}
+    skipped: List[str] = []
+    registry = None
+    manifest_project = ""
+    for k, b in sorted(raw.items()):
+        if not k.startswith(prefix):
+            skipped.append(k)
+            continue
+        rel = k[len(prefix):]
+        if rel == "MANIFEST.txt":
+            mm = re.search(r"^project:\s*(\S+)", b.decode("utf-8", "replace"), re.M)
+            manifest_project = mm.group(1) if mm else ""
+            continue
+        if rel == "projects.yml":
+            registry = b
+            continue
+        if rel.startswith("external/") or not re.search(r"\.ya?ml$", rel):
+            skipped.append(rel)
+            continue
+        try:
+            text = b.decode("utf-8")
+        except UnicodeDecodeError:
+            raise _err("invalid", "%s is not UTF-8 text" % rel)
+        _check_yaml_aliases(text)
+        files[rel] = text
+    try:
+        res = cfgmod.import_files(ctx.dir, files, dry=bool(dry))
+    except cfgmod.ConfigError as e:
+        raise _cfg_error(e)
+    web = None
+    if registry:
+        try:
+            import yaml
+            w = (yaml.safe_load(registry) or {}).get("web")
+            if isinstance(w, dict):
+                web = {k: w.get(k) for k in ("title", "language", "theme") if w.get(k)}
+        except Exception:
+            web = None
+    res.update({"skipped": skipped, "project_in_archive": manifest_project, "console": web or {}})
+    if not dry:
+        if web:
+            try:
+                projmod.set_web(path=ctx.projects_file, **web)
+            except ValueError as e:
+                res["skipped"].append("projects.yml (%s)" % e)
+                res["console"] = {}
+        _post_reload(ctx)
+    return res
+
+
 def db_prune_history(ctx, before=None, older=None, dry=True) -> Dict[str, Any]:
     """Delete endpoint switch history older than a time. History is otherwise kept forever. Dry run by default."""
     now = ctx.now()

@@ -2853,6 +2853,63 @@ def _item_id(it):
 
 
 @_config_errors
+def import_files(project_dir, files, dry=True) -> Dict[str, Any]:
+    """Replace the project's configuration with `files` ({relative path: text}; main.yml is required).
+
+    The new set is first written to a scratch directory NEXT TO the project (so `../shared/` still resolves) and must load and lint
+    clean there, else nothing is touched (ConfigError). Applying: under the project lock every file that changes or goes away is
+    backed up (<project>/.backup), the new files are committed together (rolled back on a failed write), then rule files under
+    rules/ that the archive does not carry are removed. dry=True only reports what would happen."""
+    import shutil
+    pd = os.path.abspath(project_dir)
+    if "main.yml" not in files:
+        raise ConfigError(["the archive has no main.yml"])
+    for rel in files:
+        parts = rel.split("/")
+        if (os.path.isabs(rel) or ".." in parts or len(parts) > 3 or any(not p or p.startswith(".") for p in parts)
+                or not re.search(r"\.ya?ml$", rel)):
+            raise ConfigError(["refused file name %r" % rel])
+    scratch = os.path.join(os.path.dirname(pd), ".imp-%d-%s" % (os.getpid(), hashlib.sha1(os.urandom(8)).hexdigest()[:8]))
+    try:
+        os.makedirs(scratch, mode=0o700)
+        for rel, text in files.items():
+            dst = os.path.join(scratch, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        bad = [m for _k, m in _problems(scratch)]
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if bad:
+        raise ConfigError(["the archive does not load cleanly (nothing was changed):"] + bad[:20])
+    with _locked(pd):
+        old_main = _load_yaml(os.path.join(pd, "main.yml"), "main.yml", [], required=False)
+        old_rules = [p for p in _rule_files(pd, old_main if isinstance(old_main, dict) else {}, [])
+                     if os.path.dirname(p) == os.path.join(pd, "rules")]
+        added, changed, same = [], [], []
+        for rel, text in sorted(files.items()):
+            p = os.path.join(pd, *rel.split("/"))
+            if not os.path.isfile(p):
+                added.append(rel)
+                continue
+            with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
+                (same if f.read() == text else changed).append(rel)
+        removed = sorted("rules/" + os.path.basename(p) for p in old_rules if "rules/" + os.path.basename(p) not in files)
+        out = {"added": added, "changed": changed, "unchanged": same, "removed": removed, "dry": bool(dry)}
+        if dry:
+            return out
+        overlay = {os.path.join(pd, *rel.split("/")): files[rel] for rel in added + changed}
+        _commit(pd, overlay, True)
+        for rel in removed:
+            p = os.path.join(pd, *rel.split("/"))
+            _backup_file(pd, p)
+            try:
+                os.remove(p)
+            except OSError as e:
+                raise ConfigError(["could not remove %s: %s" % (rel, e)])
+        return out
+
+
 def write_rules(project_dir, items, overwrite=False, backup=True, file=None) -> Dict[str, Any]:
     """Bulk create/replace rules under ONE lock with ONE backup and one write per touched file.
 

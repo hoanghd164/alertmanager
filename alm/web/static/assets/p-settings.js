@@ -165,7 +165,7 @@
     var a = isAdmin(), t = db.tables || {};
     return '<div class="card" id="s-maint"><div class="card-head"><h3>' + T('Maintenance') + '</h3></div>' +
       '<div class="kpis" style="margin-bottom:14px"><div class="kpi"><b>' + esc(Math.round(db.size_mb * 10) / 10) + ' MB</b><span>' + T('state DB (SQLite, WAL)') + '</span></div><div class="kpi"><b>' + num(t.series) + '</b><span>' + T('tracked series') + '</span></div><div class="kpi"><b>' + num(orph.length) + '</b><span>' + T('orphan / No-data entries') + '</span></div><div class="kpi"><b>' + esc(db.integrity) + '</b><span>' + T('integrity check') + '</span></div></div>' +
-      (a ? '<div class="row" style="flex-wrap:wrap;margin-bottom:16px"><button class="btn" id="dbbak">' + icon('dl') + ' ' + T('Back up DB now') + '</button><button class="btn" id="dbvac">' + icon('check') + ' ' + T('Check & vacuum') + '</button><button class="btn" id="cfgchk">' + icon('eye') + ' ' + T('Check configuration') + '</button><button class="btn" id="cfgexp">' + icon('dl') + ' ' + T('Export config (.tar.gz)') + '</button>' +
+      (a ? '<div class="row" style="flex-wrap:wrap;margin-bottom:16px"><button class="btn" id="dbbak">' + icon('dl') + ' ' + T('Back up DB now') + '</button><button class="btn" id="dbvac">' + icon('check') + ' ' + T('Check & vacuum') + '</button><button class="btn" id="cfgchk">' + icon('eye') + ' ' + T('Check configuration') + '</button><button class="btn" id="cfgexp">' + icon('dl') + ' ' + T('Export config (.tar.gz)') + '</button><button class="btn" id="cfgimp">' + icon('dl') + ' ' + T('Restore config from file') + '</button><input type="file" id="cfgfile" accept=".gz,.tgz" hidden>' +
         '<button class="btn" data-eng="reload">' + icon('refresh') + ' ' + T('Reload config') + '</button><button class="btn" data-eng="pause">' + T('Pause engine') + '</button><button class="btn" data-eng="resume">' + T('Resume engine') + '</button></div>' : '') +
       '<div id="chkout"></div><div class="sec-title">' + T('Orphan entries') + '</div><div class="tablewrap" id="orph">' + orphHtml(orph) + '</div>' +
       (a ? '<div class="row" style="margin:12px 0;flex-wrap:wrap"><span class="muted">' + T('Close No-data entries older than') + '</span><input id="older" class="mono" value="24h" style="width:80px;height:36px;border:1px solid var(--line);border-radius:9px;padding:0 10px;background:var(--card)"><button class="btn" id="prunep">' + T('Preview') + '</button><button class="btn danger" id="prune">' + T('Close silently…') + '</button></div>' +
@@ -223,6 +223,23 @@
     });
     $('dbbak').onclick = function () { act(API.post('/api/db/backup', {}), null, function (r) { toast(T('Backup written: {p}', { p: r.path || r.dest || 'ok' })); }); };
     $('dbvac').onclick = function () { act(API.post('/api/db/vacuum', {}), T('Integrity check ok · vacuum done'), paint); };
+    function impList(label, arr) { return arr && arr.length ? '<div style="margin-top:6px"><b>' + label + ' (' + num(arr.length) + ')</b>: <span class="mono">' + arr.map(esc).join(', ') + '</span></div>' : ''; }
+    $('cfgimp').onclick = function () { $('cfgfile').click(); };
+    $('cfgfile').onchange = function () {
+      var f = this.files && this.files[0]; this.value = ''; if (!f) return;
+      if (f.size > 1048576) { toast(T('File too large (max 1 MB)'), 'err'); return; }
+      API.upload('/api/config/import', f).then(function (r) {
+        var body = impList(T('New'), r.added) + impList(T('Changed'), r.changed) + impList(T('Removed'), r.removed) + impList(T('Ignored'), r.skipped) +
+          '<div style="margin-top:6px">' + T('Unchanged files: {n}', { n: num((r.unchanged || []).length) }) + '</div>' +
+          '<div style="margin-top:10px">' + T('Everything listed as New, Changed or Removed replaces the current configuration of this project. The old files are kept in the project .backup folder. The database, users and which projects are enabled are not touched.') + '</div>';
+        confirmBox(T('Restore configuration from this file?'), body, function () {
+          act(API.upload('/api/config/import', f, { apply: true }), null, function (r2) {
+            toast(T('Configuration restored · {n} file(s) written · engine reload requested', { n: num((r2.added || []).length + (r2.changed || []).length) }));
+            paint();
+          });
+        }, T('Restore'));
+      }, function () { /* the API layer already toasted */ });
+    };
     $('cfgexp').onclick = function () {
       confirmBox(T('Export configuration?'), T('One .tar.gz with main.yml (settings, datasources), notify.yml and every rule file. The state database is not included. It contains bot tokens and datasource credentials: keep it private.'), function () {
         var pr = API.project();

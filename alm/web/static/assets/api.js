@@ -36,9 +36,9 @@
     opts = opts || {};
     var init = { method: method, credentials: 'same-origin', headers: { 'Accept': 'application/json' } };
     if (method !== 'GET') {
-      init.headers['Content-Type'] = 'application/json';
       if (csrf) init.headers['X-ALM-CSRF'] = csrf;
-      init.body = JSON.stringify(body || {});
+      if (opts.raw) { init.headers['Content-Type'] = 'application/octet-stream'; init.body = body; }
+      else { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
     }
     return fetch(url(path, method === 'GET' ? body : opts.params), init).then(function (r) {
       return r.text().then(function (txt) {
@@ -62,6 +62,7 @@
     get: function (p, params, o) { return call('GET', p, params, o); },
     post: function (p, b, o) { return call('POST', p, b, o); },
     put: function (p, b, o) { return call('PUT', p, b, o); },
+    upload: function (p, file, params) { return call('POST', p, file, { raw: true, params: params }); },
     del: function (p, b, o) { return call('DELETE', p, b, o); },
     me: function (o) { return call('GET', '/api/me', null, o).then(function (m) { csrf = m.csrf || ''; return m; }); },
     setCsrf: function (t) { csrf = t || ''; },
