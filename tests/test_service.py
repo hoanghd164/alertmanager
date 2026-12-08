@@ -851,6 +851,22 @@ class LiveCalls(Env):
         self.prom.set_result("disk_used", vec())
         self.assertEqual(code_of(s.rule_send_test, c, "disk", "", None, True, "alert", None, None, None, True), "invalid")
 
+    def test_live_calls_skip_a_group_without_the_metric(self):
+        other = FakePrometheus()
+        other.start()
+        self.addCleanup(other.stop)
+        self.write("main.yml", MAIN.replace('G1: ["10.0.0.1:9090", {endpoint: "10.0.0.2:9090", priority: 5, note: backup}]', 'G1: ["%s"]' % self.prom.addr)
+                   .replace('G2: ["10.0.1.1:9090"]', 'G2: ["%s"]' % other.addr))
+        self.prom.set_result("disk_used", vec())                              # G1 is alive but does not have the metric
+        other.set_result("disk_used", vec(({"host": "g2-host"}, 10)))
+        c = self.ctx()
+        det = s.rule_detect_labels(c, "disk_used", ".*")
+        self.assertEqual((det["group"], det["series_count"]), ("G2", 1))
+        pv = s.rule_send_test(c, "disk", "", preview=True, live=True)
+        self.assertIn("g2-host", pv["text"])
+        other.set_result("disk_used", vec())                                  # nobody has it: the first answer, empty
+        self.assertEqual(s.rule_detect_labels(c, "disk_used", ".*")["group"], "G1")
+
     def test_detect_labels_and_preview_of_an_unsaved_rule(self):
         self.prom.set_result("disk_used", vec(({"host": "a", "job": "j", "mountpoint": "/data"}, 95), ({"host": "b", "job": "j", "mountpoint": "/"}, 10)))
         c = self.ctx()

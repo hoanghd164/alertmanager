@@ -206,8 +206,11 @@
       }, function (e) { detBusy = false; detMsg = '✘ ' + ((e && e.message) || e); setDet(); preview(); });
     }
     /* ---- live preview of the Telegram message (a real series when the labels were detected, else a made-up host) ---- */
+    /* a new, pasted or edited query: look for a real series by itself (once per query + groups), so the preview is not a made-up host */
+    var detectSoon = debounce(function () { if (m.query.trim() && !detBusy && detTried !== detKey() && document.getElementById('rp')) detect(); }, 1500);
     function preview() {
       if (ro) return Promise.resolve();                                   // read-only viewers cannot call the preview API
+      if (m.query.trim() && detTried !== detKey()) detectSoon();
       if (!m.id.trim() || !m.query.trim()) { ++pvSeq; PV = { ok: true, text: '', errors: [], source: '' }; if (tab === 'preview') upd(); return Promise.resolve(); }   // a blank new rule: nothing to render yet
       var my = ++pvSeq, body = { rule: toDict(m, base), kind: pvKind };
       if (DET && DET.sample && DET.key === detKey()) { body.labels = DET.sample.labels; body.value = DET.sample.value; body.group = DET.group; }
@@ -220,7 +223,9 @@
       var live = DET && DET.sample && DET.key === detKey();
       var note = live && PV.source === 'live-labels' ? T('Real labels from your query (group {g}). That series is healthy right now (value {v}), so the value shown is a sample of the highest level.', { g: DET.group, v: fmtVal(DET.sample.value) }) :
         live ? T('Real series from your query: its labels and value (group {g}).', { g: DET.group }) :
-        (DET ? T('The query or groups changed since the labels were detected: press Detect labels again for a real series.') : T('A made-up host. Press Detect labels (under the query) to preview with a real series.'));
+        detBusy ? T('Looking for a real series…') :
+        (DET && DET.key === detKey()) ? T('A made-up host: the query returns no series right now (group {g}), so label placeholders stay empty.', { g: DET.group }) :
+        T('A made-up host. Press Detect labels (under the query) to preview with a real series.');
       if (!m.id.trim() || !m.query.trim()) return '<div class="muted" style="padding:6px 2px">' + T('Fill in the rule id and the query: the message preview appears as soon as the rule is valid.') + '</div>';
       return '<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap"><select id="pvk" class="select" style="width:auto" aria-label="' + esc(T('Message type')) + '"><option value="alert"' + (pvKind === 'alert' ? ' selected' : '') + '>' + T('Alert') + '</option><option value="resolved"' + (pvKind === 'resolved' ? ' selected' : '') + '>' + T('Resolved (shows Duration)') + '</option></select>' +
         '<span class="muted" style="font-size:12px">' + T('Updates as you type. Nothing is sent.') + '</span></div>' +

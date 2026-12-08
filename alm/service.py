@@ -1092,7 +1092,7 @@ def rule_send_test(ctx, rule_id, target, band=None, preview=False, kind="alert",
     source = "sample"
     if live and labels is None and value is None:          # a real series of the live query (labels dropped like the engine does)
         from .util import skey as mk_skey
-        chosen, res, _t = _live_fetch(ctx, project, r, None)
+        chosen, res, _t = _live_fetch(ctx, project, r, None, need_series=True)
         drop = set(cfgmod.IDENTITY_DROP)
         best, first = None, None
         for lab0, v0 in res.series:
@@ -1191,7 +1191,7 @@ def rule_detect_labels(ctx, query, groups=".*") -> Dict[str, Any]:
         raise _err("invalid", "groups is not a valid regex: %s" % e)
     from types import SimpleNamespace
     project = ctx.project()
-    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups or ".*"), None)
+    chosen, res, took = _live_fetch(ctx, project, SimpleNamespace(id="(editor)", query=query.strip(), groups=groups or ".*"), None, need_series=True)
     names: Dict[str, Dict[str, Any]] = {}
     for lab, _v in res.series[:2000]:                              # the first 2000 series are plenty to learn the label names
         for k, x in lab.items():
@@ -1272,8 +1272,11 @@ def _throwaway_manager(ctx, groups: Dict[str, Any], project):
     return DatasourceManager(groups, can, pol, MemoryStore(), ctx.clock, session_factory=ctx.session_factory)
 
 
-def _live_fetch(ctx, project, r, group=None):
-    """One live query of rule `r` on the first usable group's leader -> (group, result, took_ms). Raises ServiceError."""
+def _live_fetch(ctx, project, r, group=None, need_series=False):
+    """One live query of rule `r` on the first usable group's leader -> (group, result, took_ms). Raises ServiceError.
+
+    need_series=True (preview / detect / send-test): a group whose answer is empty or failed does not end the search; the first
+    group that really has the metric wins, else the first successful (empty) answer."""
     id = r.id
     cands = [g for g in project.datasources if re.fullmatch(r.groups or ".*", g)]
     if group:
@@ -1286,18 +1289,20 @@ def _live_fetch(ctx, project, r, group=None):
         raise _err("invalid", "rule '%s' matches no datasource group (groups: %s)" % (id, r.groups))
     mgr = _throwaway_manager(ctx, {g: project.datasources[g] for g in cands}, project)
     try:
-        chosen, ld = None, None
+        chosen, res, took = None, None, 0.0
+        mgr.probe_all(ctx.now(), force=True)
         for g in cands:
-            mgr.probe_all(ctx.now(), force=True)
-            ld = mgr.leader(g)
-            if ld:
-                chosen = g
+            if not mgr.leader(g):
+                continue
+            t0 = time.time()
+            got = mgr.fetch_all([(g, r.query)], max_series=int(project.settings["datasource_policy"].get("max_series", 200000)))[(g, r.query)]
+            has = got.ok is True and bool(got.series)
+            if chosen is None or has or (res.ok is not True and got.ok is True):
+                chosen, res, took = g, got, (time.time() - t0) * 1000.0
+            if has or not need_series:
                 break
         if not chosen:
             raise _err("unavailable", "no usable Prometheus endpoint in group(s) %s" % ", ".join(cands))
-        t0 = time.time()
-        res = mgr.fetch_all([(chosen, r.query)], max_series=int(project.settings["datasource_policy"].get("max_series", 200000)))[(chosen, r.query)]
-        took = (time.time() - t0) * 1000.0
     finally:
         mgr.close()
     if res.ok is not True:
