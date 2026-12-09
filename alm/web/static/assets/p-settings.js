@@ -174,7 +174,27 @@
   }
   function parseDur(s) { var m = /^\s*(\d+)\s*([smhdw]?)\s*$/.exec(s); return m ? Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]]) : null; }
 
+  /* No project folder (all deleted by hand, or a fresh install): every project-bound call fails, so show ONLY the Projects card to
+     create one; the chosen project is then selected and its settings page loads. */
+  function paintEmpty(pj) {
+    API.setProject('');
+    $('secs').innerHTML = '<div class="banner info" style="margin-bottom:14px">' + icon('eye') + '<div>' + T('There is no project yet. Create one (the name is up to you), then use Restore config from file to load an export.') + '</div></div>' + projectsCard(pj);
+    $('snav').innerHTML = '';
+    if (!isAdmin()) return;
+    $('np').onclick = function () {
+      formModal({ title: T('New project'), values: { name: '' }, banner: T('A project is a folder under config/ with its own rules and settings. Created disabled.'),
+        fields: [{ k: 'name', label: T('Name'), nohelp: true, req: true, mono: true, validate: function (v) { return !/^[A-Za-z0-9][A-Za-z0-9_-]{1,40}$/.test(v || '') ? T('letters, digits, - _') : ''; } }],
+        onSave: function (v) { return act(API.post('/api/projects', { name: v.name, copy_from: null }), T('Project created (disabled)'), function () { closeAll(); API.setProject(v.name); paint(); }); } });
+    };
+  }
   function paint() {
+    return API.get('/api/projects').then(function (pj) {
+      if (!pj.projects.length) { paintEmpty(pj); return null; }
+      if (API.project() && !pj.projects.some(function (p) { return p.name === API.project(); })) API.setProject('');      // a stale choice
+      return paintFull();
+    });
+  }
+  function paintFull() {
     return Promise.all([API.get('/api/settings'), API.get('/api/projects'), API.get('/api/users'), API.get('/api/db'), API.get('/api/state/orphans'), API.get('/api/rules'),
       API.get('/api/notify', null, { quiet: true }).then(function (n) { return n; }, function () { return null; }),
       isAdmin() ? API.get('/api/query-tokens', null, { quiet: true }).then(function (q) { return q; }, function () { return null; }) : null]).then(function (r) {

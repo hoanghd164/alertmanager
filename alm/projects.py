@@ -336,6 +336,8 @@ def delete(name, path=FILE):
             raise KeyError("project '%s' not found" % name)
         if (data["projects"][name] or {}).get("enabled") is True:
             raise ValueError("disable the project first")
+        if len(data["projects"]) <= 1:     # the console keeps its users in the default project's database: with no project it cannot start
+            raise ValueError("cannot delete the last project (create another one first)")
         src = project_dir(name, path)
         trash = os.path.join(cdir, ".trash")
         os.makedirs(trash, exist_ok=True)

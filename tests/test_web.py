@@ -574,6 +574,13 @@ class Routes(Base):
         self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", bad).status_code, 400)
         self.assertEqual(rd(os.path.join(pd, "main.yml")), before)
 
+    def test_last_project_cannot_be_deleted(self):
+        self.ok(self.admin.post("/api/projects/p/disable"))
+        r = self.admin.delete("/api/projects/p")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("last project", r.get_data(as_text=True))
+        self.assertEqual([x["name"] for x in self.ok(self.admin.get("/api/projects"))["projects"]], ["p"])
+
     def test_config_reset_to_default(self):
         import os
         pd = self.app.extensions["alm_ctx"](None).dir

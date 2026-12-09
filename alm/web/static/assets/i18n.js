@@ -488,6 +488,7 @@
 "Reset state of {r}": "Reset state của {r}",
 "Reset state…": "Reset state…",
 "Restore default config…": "Khôi phục cấu hình mặc định…",
+"There is no project yet. Create one (the name is up to you), then use Restore config from file to load an export.": "Chưa có project nào. Hãy tạo một project (đặt tên tuỳ ý), rồi dùng Restore config from file để nạp file export.",
 "Restore default config": "Khôi phục cấu hình mặc định",
 "Restore default config?": "Khôi phục cấu hình mặc định?",
 "Restore the default configuration of this project: default settings, no datasources, empty notify, one disabled “up” rule, empty engine log and alert state. Old files are kept in .backup.": "Đưa project này về cấu hình mặc định: setting mặc định, không có datasource, notify trống, chỉ một rule “up” đang tắt, log engine và state alert được làm trống. File cũ được giữ trong .backup.",
