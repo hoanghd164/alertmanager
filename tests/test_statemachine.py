@@ -263,6 +263,14 @@ class FlapCarry(unittest.TestCase):
             self.assertFalse(open_, ("announced episode never resolved", case, for_s, seq))
 
 
+class MuteReopen(unittest.TestCase):
+    def test_reopen_after_a_long_ok_gap_inside_the_mute_stays_muted(self):
+        vals = [90, 0, 90, 0, 90, 0, 90, 0] + [0] * 23 + [90, 90, 90, 0]       # mute from t=180, reopen at t=930 (gap > flap window)
+        r = run(lvl_rule(for_s=30, levels=[(80, "warning")]), vals)
+        loud = [(i, x.kind) for i, (_e, _k, ev) in enumerate(r) for x in ev if x.kind == "alert" and not x.quiet and i > 0]
+        self.assertEqual(loud, [])                          # nothing is sent while the flap mute is active
+
+
 class Regressions(unittest.TestCase):
     def test_override_escalation_uses_override_levels(self):
         from alm.statemachine import SEV_ORDER

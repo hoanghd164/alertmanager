@@ -23,7 +23,7 @@
     m.querySelectorAll('[data-x]').forEach(function (b) { b.onclick = closeAll; });
   }
   var admin = function () { return isAdmin(); };
-  var acts = function (items) { return admin() ? rowMenu(items) : rowMenu(items.filter(function (i) { return i[1] === 'test' || i[1] === 'check'; })); };
+  var acts = function (items) { return admin() ? rowMenu(items) : ''; };
 
   function botsView() {
     var ids = Object.keys(N.channels);

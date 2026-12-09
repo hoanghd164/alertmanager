@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import json
+import math
 import os
 import re
 import threading
@@ -27,13 +28,13 @@ from . import queryapi
 from .datasource import DatasourceManager, MemoryStore, Policy
 from .db import Db
 from .statemachine import Settings, classify, simulate as sm_simulate
-from .util import Clock, fmt_duration, fmt_ts, mask_secret, parse_duration, scrub
+from .util import Clock, fmt_duration, fmt_ts, mask_secret, parse_age, parse_duration, scrub
 
 SEVERITIES = cfgmod.SEVERITIES
 HEARTBEAT_FACTOR = 3
 FAR_FUTURE = cfgmod.FAR_FUTURE
 RULE_FAIL_LOOPS = 3                       # RULE_QUERY_FAILING after this many consecutive rejected loops
-SECRET_KEY_RE = re.compile(r"(token|password|passwd|secret|api_key)", re.I)
+SECRET_KEY_RE = re.compile(r"(token|password|passwd|secret|api[_-]?key|authorization|bearer|credential)", re.I)
 
 
 class ServiceError(Exception):
@@ -284,6 +285,8 @@ def mask_settings(o):
         return {k: (mask_secret(v) if SECRET_KEY_RE.search(str(k)) and isinstance(v, (str, int, float)) and not isinstance(v, bool) and v != "" else mask_settings(v)) for k, v in o.items()}
     if isinstance(o, list):
         return [mask_settings(x) for x in o]
+    if isinstance(o, str) and "://" in o and "@" in o:          # a URL with user:password@ (proxies, datasources)
+        return _URL_CRED.sub(r"\1***@", o)
     return o
 
 
@@ -299,6 +302,16 @@ def split_alert_id(aid: str) -> Tuple[str, str, str]:
 
 
 def parse_when(v, now: float, what="time") -> float:
+    """See _parse_when_raw. The result must be a finite time no later than FAR_FUTURE (a huge epoch was saved, then crashed every listing)."""
+    ts = _parse_when_raw(v, now, what)
+    if not math.isfinite(ts):
+        raise _err("invalid", "%s %r is not a finite time" % (what, v))
+    if ts > FAR_FUTURE:
+        raise _err("invalid", "%s %r is too far in the future (use `forever`)" % (what, v))
+    return ts
+
+
+def _parse_when_raw(v, now: float, what="time") -> float:
     """Absolute time from: epoch number, ISO string, or a relative duration ('2h', '+30m').
 
     ISO strings with an explicit offset or a trailing 'Z' are absolute (UTC-aware); naive ISO strings are LOCAL time."""
@@ -317,6 +330,8 @@ def parse_when(v, now: float, what="time") -> float:
             return now + parse_duration(rel)
     except ValueError:
         pass
+    if s.startswith("+") and re.match(r"^\d+(\.\d+)?$", rel):           # "+90" = 90 seconds from now
+        return now + float(rel)
     try:
         iso = s[:-1] + "+00:00" if s[-1:] in ("Z", "z") else s
         return _dt.datetime.fromisoformat(iso).timestamp()      # aware -> absolute; naive -> local time
@@ -450,7 +465,84 @@ def _held_map(project, rows) -> Dict[Tuple[str, str, str], str]:
     return held
 
 
-def _alert_item(row, project, held) -> Dict[str, Any]:
+ACK_MAX_REASON = 500
+
+
+def _live_acks(db, now) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
+    """(rule, grp, skey) -> ack, for acknowledgements that still apply: same episode (`since`), alert not closed, not expired.
+    One indexed lookup per ack (acks are few); never a scan of the series table."""
+    if db is None:
+        return {}
+    out: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for a in db.acks():
+        try:
+            rule_id, grp, skey = split_alert_id(a["id"])
+        except ServiceError:
+            continue
+        r = db.q1("SELECT state, since, sev FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+        if not r or r["state"] == "closed" or abs((r["since"] or 0) - (a["since"] or 0)) >= 0.001:
+            continue
+        if a["until"] and a["until"] <= now:
+            continue
+        rk = SEVERITIES.index
+        if a.get("sev") in SEVERITIES and r["sev"] in SEVERITIES and rk(r["sev"]) > rk(a["sev"]):
+            continue                                            # it got WORSE since it was acknowledged: it needs eyes again
+        out[(rule_id, grp, skey)] = dict(a, state=r["state"], sev=r["sev"])
+    return out
+
+
+def _ack_view(a) -> Optional[Dict[str, Any]]:
+    return None if a is None else {"reason": a["reason"], "by": a["created_by"], "ts": a["created"], "until": a["until"] or 0}
+
+
+def _ack_reason(reason) -> str:
+    if not isinstance(reason, str):
+        raise _err("invalid", "reason must be text")
+    reason = "".join(ch for ch in reason if ch >= " " or ch in "\n\t").strip()
+    if not reason:
+        raise _err("invalid", "a reason is required")
+    if len(reason) > ACK_MAX_REASON:
+        raise _err("invalid", "reason is longer than %d characters" % ACK_MAX_REASON)
+    return reason
+
+
+def _ack_until(until, now) -> float:
+    if until in (None, "", 0):
+        return 0.0
+    ts = parse_when(until, now, "until")
+    if ts <= now:
+        raise _err("invalid", "until is in the past")
+    return 0.0 if ts >= FAR_FUTURE else ts
+
+
+def alert_ack(ctx, id, reason, by, until=None, prune=True) -> Dict[str, Any]:
+    """Mark ONE alert as known: it leaves the Alerts/Firing lists (shown under Acknowledged) until it recovers, `until` passes or it is
+    un-acknowledged. A display mark only: it never changes what the engine sends (use a silence for that)."""
+    reason = _ack_reason(reason)
+    if not str(by or "").strip():
+        raise _err("invalid", "`by` is required")
+    rule_id, grp, skey = split_alert_id(id)
+    db = ctx.db_rw()
+    r = db.q1("SELECT state, since, sev FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    if not r or r["state"] == "closed":
+        raise _err("not_found", "alert %s is not open" % id)
+    now = ctx.now()
+    ts = _ack_until(until, now)
+    if prune:
+        db.prune_acks()
+    db.put_ack(id, r["since"], reason, str(by), ts, now=now, rule_id=rule_id, grp=grp, skey=skey, sev=r["sev"] or "")
+    return {"id": id, "acked": True, "until": ts}
+
+
+def alert_unack(ctx, id) -> Dict[str, Any]:
+    split_alert_id(id)
+    n = ctx.db_rw().delete_ack(id)
+    if not n:
+        raise _err("not_found", "alert %s is not acknowledged" % id)
+    return {"id": id, "acked": False}
+
+
+def _alert_item(row, project, held, ack=None) -> Dict[str, Any]:
     rule = project.rule(row["rule_id"]) if project is not None else None
     title = rule.title if rule else row["rule_id"]
     if rule is not None and "{{" in title:                  # show the title as the message header does: placeholders filled from this series
@@ -463,7 +555,7 @@ def _alert_item(row, project, held) -> Dict[str, Any]:
             "state": row["state"], "severity": row["sev"], "band": row["band"], "value": row["value"],
             "since": row["since"], "notified_at": row["notified_at"], "receivers": row["receivers"],
             "quiet": bool(row["quiet"]), "held_by": held.get((row["rule_id"], row["grp"], row["skey"])),
-            "nodata_since": row["nodata_since"], "flaps": row["flaps"], "pend_n": row["pend_n"]}
+            "nodata_since": row["nodata_since"], "flaps": row["flaps"], "pend_n": row["pend_n"], "ack": _ack_view(ack)}
 
 
 # ======================================================================================
@@ -479,20 +571,42 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
     held = _memo(db, rows, ("held", psig), lambda: _held_map(project, rows))
 
     def count():
-        c = {"state": {}, "severity": {}}
+        c = {"state": {}, "severity": {}, "extra": {"silenced": 0, "inhibited": 0, "closed": 0}}     # extra: chips that are not raw states
         for r in rows:
-            if r["state"] != "closed":
+            if r["state"] == "closed":
+                c["extra"]["closed"] += 1
+            else:
+                if r["quiet"]:
+                    c["extra"]["silenced"] += 1
+                if held.get((r["rule_id"], r["grp"], r["skey"])):
+                    c["extra"]["inhibited"] += 1
                 c["state"][r["state"]] = c["state"].get(r["state"], 0) + 1
                 if r["state"] == "firing" and r["sev"]:
                     c["severity"][r["sev"]] = c["severity"].get(r["sev"], 0) + 1
         return c
     counts = _memo(db, rows, ("counts",), count)
+    acks = _live_acks(db, ctx.now())
+    if acks:                                                   # acknowledged alerts leave the state/severity counts and get their own chip
+        counts = {"state": dict(counts["state"]), "severity": dict(counts["severity"]), "extra": dict(counts["extra"])}
+        for a in acks.values():
+            counts["state"][a["state"]] = max(0, counts["state"].get(a["state"], 0) - 1)
+            if a["state"] == "firing" and a["sev"]:
+                counts["severity"][a["sev"]] = max(0, counts["severity"].get(a["sev"], 0) - 1)
+    counts["extra"] = dict(counts["extra"], acked=len(acks))
     titles = {r.id: r.title for r in project.rules} if project is not None else {}
 
     def hk(r):
         return held.get((r["rule_id"], r["grp"], r["skey"]))
     sel = rows
-    if state in (None, ""):
+    if state == "acked":
+        sel = [r for r in sel if (r["rule_id"], r["grp"], r["skey"]) in acks]
+    elif state in (None, "", "firing", "pending", "nodata") and acks:
+        sel = [r for r in sel if (r["rule_id"], r["grp"], r["skey"]) not in acks]            # known alerts are hidden from the working lists
+        if state in (None, ""):
+            sel = [r for r in sel if r["state"] != "closed"]
+        else:
+            sel = [r for r in sel if r["state"] == state]
+    elif state in (None, ""):
         sel = [r for r in sel if r["state"] != "closed"]
     elif state == "all":
         pass
@@ -518,7 +632,7 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
     total = len(sel)
     limit = max(1, min(int(limit), 5000))
     offset = max(0, int(offset))
-    return {"total": total, "counts": counts, "items": [_alert_item(r, project, held) for r in sel[offset:offset + limit]]}
+    return {"total": total, "counts": counts, "items": [_alert_item(r, project, held, acks.get((r["rule_id"], r["grp"], r["skey"]))) for r in sel[offset:offset + limit]]}
 
 
 def _event_row(r) -> Dict[str, Any]:
@@ -625,7 +739,7 @@ def alert(ctx, id) -> Dict[str, Any]:
     row["receivers"] = _jl(row.get("receivers"), [])
     project = ctx.project_or_none()
     held = _held_map(project, _all_series(db))
-    out = _alert_item(row, project, held)
+    out = _alert_item(row, project, held, _live_acks(db, ctx.now()).get((rule_id, grp, skey)))
     out.update({"cand": row["cand"], "cand_n": row["cand_n"], "rec_n": row["rec_n"], "abs_n": row["abs_n"],
                 "announced": bool(row["announced"]), "closed_at": row["closed_at"], "last_seen": row["last_seen"]})
     ev = db.q("SELECT * FROM events WHERE rule_id=? AND grp=? AND skey=? ORDER BY id DESC LIMIT 50", (rule_id, grp, skey))
@@ -1023,6 +1137,8 @@ def parse_values(text: str) -> List[Optional[float]]:
         if n < 1 or n > 10000:
             raise _err("invalid", "repeat count in %r must be 1..10000" % tok)
         x: Any = None if v == "-" else ("DOWN" if v.lower() == "down" else float(v))
+        if isinstance(x, float) and not math.isfinite(x):
+            raise _err("invalid", "value %r is not a finite number" % tok)
         out.extend([x] * n)
     if not out:
         raise _err("invalid", "no values given")
@@ -1318,7 +1434,7 @@ def promql_add_matcher(query, label, op, value) -> Dict[str, Any]:
             re.compile(value)
         except re.error as e:
             raise _err("invalid", "value is not a valid regex: %s" % e)
-    matcher = '%s%s"%s"' % (label, op, value.replace("\\", "\\\\").replace('"', '\\"'))
+    matcher = '%s%s"%s"' % (label, op, value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r"))
     q, n, i, out, count = query, len(query), 0, [], 0
     labels_list = []            # stack of paren states: True while inside a by()/without()/on()... label list
     prev_word = ""
@@ -1352,7 +1468,8 @@ def promql_add_matcher(query, label, op, value) -> Dict[str, Any]:
                     j = k
                 j += 1
             body = q[i + 1:j]
-            out.append("{" + (body.rstrip() + ", " if body.strip() else "") + matcher + "}"); count += 1
+            body = body.rstrip().rstrip(",").rstrip()                    # x{a="1",} is valid PromQL: no double comma
+            out.append("{" + (body + ", " if body else "") + matcher + "}"); count += 1
             i = j + 1; prev_word = ""; continue
         if c.isdigit() or (c == "." and i + 1 < n and q[i + 1].isdigit()):     # a number or a duration such as 5m
             j = i + 1
@@ -1364,11 +1481,12 @@ def promql_add_matcher(query, label, op, value) -> Dict[str, Any]:
             word = m.group(0); j = i + len(word)
             rest = q[j:].lstrip()
             in_list = bool(labels_list and labels_list[-1])
-            if word in _PROMQL_WORDS or in_list or rest.startswith("(") or (word in ("by", "without") and rest.startswith("(")):
-                out.append(word); i = j; prev_word = word; continue
+            lw = word.lower()                                    # PromQL keywords are case-insensitive (BY, AND, OFFSET, Inf, NaN)
+            if lw in _PROMQL_WORDS or in_list or rest.startswith("("):
+                out.append(word); i = j; prev_word = lw; continue
             if rest.startswith("{"):                             # m{...}: the block is handled by the "{" branch with the name before it
-                out.append(word); i = j; prev_word = word; continue
-            out.append(word + "{" + matcher + "}"); count += 1; i = j; prev_word = word; continue
+                out.append(word); i = j; prev_word = lw; continue
+            out.append(word + "{" + matcher + "}"); count += 1; i = j; prev_word = lw; continue
         out.append(c); i += 1
         if not c.isspace():
             prev_word = ""
@@ -1485,9 +1603,11 @@ def alert_send_test(ctx, alert_id_, target, preview=False, kind="alert") -> Dict
 
 
 def _throwaway_manager(ctx, groups: Dict[str, Any], project):
-    pol = Policy.from_settings(project.settings.get("datasource_policy") or {})
+    dp = project.settings.get("datasource_policy") or {}
+    pol = Policy.from_settings(dp)
     can = {g: project.canary.get(g, []) for g in groups}
-    return DatasourceManager(groups, can, pol, MemoryStore(), ctx.clock, session_factory=ctx.session_factory)
+    return DatasourceManager(groups, can, pol, MemoryStore(), ctx.clock, session_factory=ctx.session_factory,
+                             group_policy=(dp.get("groups") or None))                 # the same per-group overrides the engine uses
 
 
 # ======================================================================================
@@ -1552,7 +1672,10 @@ def query_api_run(ctx, kind, args) -> Dict[str, Any]:
     best = None
     try:
         mgr.probe_all(ctx.now(), force=True)
+        deadline = time.time() + max(2 * timeout, 45)          # one request may not hold a console thread for groups x timeout
         for g in cands:
+            if best is not None and time.time() > deadline:
+                break
             leader = mgr.leader(g)
             if not leader:
                 continue
@@ -1936,6 +2059,8 @@ def group_save(ctx, name, endpoints, canary=None, orig_name=None, force=False, d
     name = str(name or "").strip()
     if not name or re.search(r"\s", name):
         raise _err("invalid", "group name must be non-empty without spaces")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", name):         # it is a URL path segment and a YAML key: no / ? # < > quotes
+        raise _err("invalid", "group name may contain letters, digits and _ . : - only (max 64)")
     if not isinstance(endpoints, list) or not endpoints:
         raise _err("invalid", "a group needs at least one endpoint")
     items = [_ep_item(e) for e in endpoints]
@@ -2296,7 +2421,7 @@ def _mask_channel(c):
     return c
 
 
-_URL_CRED = re.compile(r"(://[^/:@\s]+:)[^@/\s]+@")
+_URL_CRED = re.compile(r"(://[^/:@\s]+:)(?!\d+[/?#])\S*@")
 
 
 def _mask_secrets(c):
@@ -2450,6 +2575,13 @@ def notify_save(ctx, kind, item, orig_id=None) -> Dict[str, Any]:
                     cur["bot_token"] = old["bot_token"]
                 else:
                     cur.pop("bot_token", None)
+            px = cur.get("proxy")
+            if isinstance(px, str) and ":***@" in px:        # the edit form echoed the masked proxy: keep the stored password
+                oldpx = old.get("proxy") if isinstance(old, dict) else None
+                if isinstance(oldpx, str) and oldpx and scrub(oldpx) == px:
+                    cur["proxy"] = oldpx
+                else:
+                    raise _err("invalid", "the proxy password is masked (***): re-type the full proxy URL")
         new_sect = {}
         for k, v in sect.items():
             new_sect[nid if k == (orig_id or nid) else k] = cur if k == (orig_id or nid) else v
@@ -2603,9 +2735,9 @@ def silence_save(ctx, id=None, rule=None, match=None, until=None, reason="", by=
         raise _err("invalid", "silence end time is in the past")      # an unchanged `until` of an expired silence may be edited (reason, match)
     if id:
         sid = id
+        db.add_silence(sid, rule, match, ts, str(reason or ""), str(by), now=now)
     else:
-        sid = db.next_silence_id()
-    db.add_silence(sid, rule, match, ts, str(reason or ""), str(by), now=now)
+        sid = db.create_silence(rule, match, ts, str(reason or ""), str(by), now=now)
     db.control_post("silence_changed", {"id": sid}, now=now)
     return {"id": sid, "until": ts}
 
@@ -2762,7 +2894,7 @@ def settings_save(ctx, patch) -> Dict[str, Any]:
             return any(has_masked(v, bool(SECRET_KEY_RE.search(str(k)))) for k, v in o.items())
         if isinstance(o, list):
             return any(has_masked(x, secret) for x in o)
-        if isinstance(o, str) and "***:***@" in o:                       # masked URL credentials (any key): never write them back
+        if isinstance(o, str) and ("***:***@" in o or re.search(r"://[^/:@\s]+:\*\*\*@", o)):                 # masked URL credentials (user:***@host, any key): never write them back
             return True
         return secret and isinstance(o, str) and bool(re.search(r"^.{0,6}\.\.\..{0,4}$|^\*\*\*$", o))
     if has_masked(patch):
@@ -3154,7 +3286,15 @@ def config_check(ctx, network=True) -> List[Dict[str, str]]:
             add("FAIL", "datasources", e.message)
     try:
         info = db_info(ctx)
-        add("PASS" if info["integrity"] == "ok" else "FAIL", "state db", "%s  %s  %.1f MB  integrity %s" % (info["path"], info["journal_mode"], info["size_mb"], info["integrity"]))
+        if info.get("exists") is False:
+            add("WARN", "state db", "%s not found yet (normal before the first run of the engine)" % info["path"])
+            info = None
+    except ServiceError as e:
+        add("WARN", "state db", e.message)
+        info = None
+    try:
+        if info is not None:
+            add("PASS" if info["integrity"] == "ok" else "FAIL", "state db", "%s  %s  %.1f MB  integrity %s" % (info["path"], info["journal_mode"], info["size_mb"], info["integrity"]))
     except ServiceError as e:
         add("WARN", "state db", e.message)
     try:
@@ -3167,7 +3307,11 @@ def config_check(ctx, network=True) -> List[Dict[str, str]]:
 
 
 def db_info(ctx) -> Dict[str, Any]:
-    db = ctx.db_ro()
+    db = ctx.try_db_ro()
+    if db is None:                                    # a project whose engine never ran has no database yet: not an error
+        empty = {t: 0 for t in ("series", "events", "loops", "endpoint_events", "endpoint_state", "endpoint_stats", "silences", "control", "users")}
+        return {"path": ctx.db_file, "size": 0, "size_mb": 0.0, "wal_size": 0, "journal_mode": "-", "schema_version": 0,
+                "integrity": "no database yet (the engine has not run for this project)", "tables": empty, "page_count": 0, "exists": False}
     p = db.path
     try:
         size = os.path.getsize(p)
@@ -3233,8 +3377,7 @@ def config_export(ctx) -> Tuple[str, bytes]:
             if fn.startswith("._") or fn.endswith(".tmp") or fn.startswith(".tmp-") or fn in _EXPORT_SKIP:
                 continue
             p = os.path.join(dp, fn)
-            if not os.path.islink(p):
-                add(os.path.relpath(p, pd), p)
+            add(os.path.relpath(p, pd), p)             # a symlinked file is archived by its content (add() needs a regular file)
     try:                                           # rule files listed in default.config_files that live outside the project dir
         doc, _ex = cfgmod._rt_map(os.path.join(pd, "main.yml"), None)
         for p in cfgmod._rule_files(pd, cfgmod._plain(doc), []):
@@ -3295,8 +3438,10 @@ def config_import(ctx, data, dry=True) -> Dict[str, Any]:
     total = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:gz") as tf:
+            seen_members = 0
             for m in tf:                                   # headers are checked BEFORE any data is read: a gzip bomb stops here
-                if len(raw) >= _IMPORT_MAX_FILES:
+                seen_members += 1
+                if len(raw) >= _IMPORT_MAX_FILES or seen_members > 4 * _IMPORT_MAX_FILES:
                     raise _err("invalid", "the archive has too many files")
                 if not m.isfile():
                     continue
@@ -3407,7 +3552,7 @@ rules:
 def config_reset(ctx, dry=True) -> Dict[str, Any]:
     """Put THIS project back to a factory configuration: default settings, no datasources, empty notify.yml, and a single (disabled)
     `up` rule; every other rule file is removed (backed up in <project>/.backup). Also clears the alert state (baseline included),
-    this project's engine log and the console options. Users, query tokens and which projects are enabled are untouched; the project
+    and this project's engine log. The console options (shared by all projects), users, query tokens and which projects are enabled are untouched; the project
     keeps its name (the database and log names derive from it). dry=True only reports."""
     files = {"main.yml": _DEFAULT_MAIN, "notify.yml": _DEFAULT_NOTIFY, "rules/common.yml": _DEFAULT_RULES}
     try:
@@ -3418,24 +3563,34 @@ def config_reset(ctx, dry=True) -> Dict[str, Any]:
     res["log_cleared"] = [p for p in (lf, lf + ".1") if os.path.exists(p)]
     if dry:
         return res
+    cleared = []
     for p in res["log_cleared"]:
         try:
             if p == lf:
                 os.truncate(p, 0)                       # the engine appends: it keeps writing at the new end
             else:
                 os.remove(p)
+            cleared.append(p)
         except OSError:
-            res["log_cleared"].remove(p)
-    try:
-        projmod.set_web(title="Alertmanager", language="en", theme="auto", path=ctx.projects_file)
-    except (ValueError, OSError):
-        pass
+            pass
+    res["log_cleared"] = cleared
+    _post_reload(ctx)                                   # the reload row goes first: state_reset then runs against the NEW (default) rules
+    res["state_cleared"] = False
     if ctx.engine_alive():
         try:
             _control(ctx, "state_reset", {"rule": None}, False)
+            res["state_cleared"] = True
         except Exception:
             pass
-    _post_reload(ctx)
+    elif os.path.exists(ctx.db_file):                   # no engine to ask: nobody else writes the state, clear it directly
+        try:
+            db = ctx.db_rw()
+            db.x("DELETE FROM series")
+            db.prune_acks()
+            db.x("DELETE FROM baseline")
+            res["state_cleared"] = True
+        except sqlite3.Error:
+            pass
     return res
 
 
@@ -3448,7 +3603,7 @@ def db_prune_history(ctx, before=None, older=None, dry=True) -> Dict[str, Any]:
         cutoff = _absolute_when(before, now, "before")
     else:
         try:
-            cutoff = now - parse_duration(older)
+            cutoff = now - parse_age(older)
         except (ValueError, TypeError):
             raise _err("invalid", "older %r is not a duration (use e.g. 90d)" % (older,))
     if cutoff > now:
@@ -3534,6 +3689,13 @@ def status(ctx) -> Dict[str, Any]:
         if r["quiet"] and r["state"] != "closed":
             al["quiet"] += 1
     al["silenced"] = al["quiet"]
+    acked = _live_acks(db, now)                                 # known alerts do not count as work to do (nav badge, KPIs)
+    for a in acked.values():
+        if a["state"] in ("firing", "pending", "nodata"):
+            al[a["state"]] = max(0, al[a["state"]] - 1)
+        if a["state"] == "firing" and a["sev"] in ("critical", "warning"):
+            al[a["sev"]] = max(0, al[a["sev"]] - 1)
+    al["acked"] = len(acked)
     if rows or not st:
         pass
     else:

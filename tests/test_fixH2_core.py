@@ -257,6 +257,17 @@ class DbH2(unittest.TestCase):
         c.execute("ALTER TABLE t ADD COLUMN b TEXT")
         dbmod._add_column(Wrap(), "t", "b", "TEXT")                     # ... but the ALTER finds it: no raise
 
+    def test_create_silence_never_overwrites_a_taken_id(self):
+        d = dbmod.Db(self.path)
+        d.add_silence("s-1", ".*", {}, 9e9, "x", "u")
+        d.add_silence("s-2", ".*", {}, 9e9, "y", "u")
+        sid = d.create_silence(".*", {}, 9e9, "new", "u")       # COUNT+1 = 3 is free; a racer took s-3 first:
+        d.add_silence("s-4", ".*", {}, 9e9, "z", "u")
+        sid2 = d.create_silence(".*", {}, 9e9, "new2", "u")
+        self.assertEqual((sid, sid2), ("s-3", "s-5"))
+        self.assertEqual(len(d.silences()), 5)
+        d.close()
+
     def test_two_connections_racing_migrations(self):
         self.old_db(2)
         errs, dbs = [], []

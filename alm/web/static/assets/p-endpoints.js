@@ -45,14 +45,14 @@
           (lead ? '<span class="badge b-ok">' + T('leader {a}', { a: esc(lead.addr) }) + '</span>' :
             probedUp ? '<span class="badge b-warn" title="' + esc(T('The probe answered, but the engine has not elected a leader yet. If this stays, check that the engine is running.')) + '">' + T('probe OK · no leader elected yet') + '</span>' :
             '<span class="badge b-crit">' + T('no usable endpoint') + '</span>') + '<span class="sp"></span>' +
-          '<button class="btn sm" data-ga="probe">' + icon('refresh') + ' ' + T('Probe') + '</button>' +
+          (a ? '<button class="btn sm" data-ga="probe">' + icon('refresh') + ' ' + T('Probe') + '</button>' : '') +
           (a ? '<button class="btn sm" data-ga="addep">' + icon('server') + ' ' + T('Add endpoint') + '</button><button class="btn sm" data-ga="editg">' + icon('rule') + ' ' + T('Edit group') + '</button><button class="btn sm" data-ga="delg" style="color:var(--crit)">' + icon('x') + ' ' + T('Delete') + '</button>' : '') + '</div>' +
           '<div class="row" style="flex-wrap:wrap;margin-bottom:10px;gap:6px"><span class="muted" style="font-size:12.5px">' + T('Canary:') + '</span>' + (g.canary.map(function (c) { return '<span class="pill">' + esc(c) + '</span>'; }).join('') || '<span class="muted">' + T('none — health only') + '</span>') + '</div>' +
           '<div class="tablewrap">' + table([T('Endpoint'), T('State'), [T('Latency'), 'num'], [T('Priority'), 'num'], T('Note'), [T('Actions'), 'act']], g.endpoints.map(function (e0) {
             var e = withProbe(g.name, e0);
             return { a: 'data-ep="' + esc(e.addr) + '"', c: ['<span class="mono"><b>' + esc(e.addr) + '</b></span>', epBadge(e) + (e.maintenance_until ? '<div class="muted" style="font-size:11.5px">' + T('until {t}', { t: esc(fmtTs(e.maintenance_until)) }) + '</div>' : '') + (e.last_err && e.state === 'down' ? '<div class="muted" style="font-size:11.5px">' + esc(e.last_err) + '</div>' : ''),
               e.latency_ms ? esc(Math.round(e.latency_ms)) + ' ms' : '—', e.priority ? esc(e.priority) : '—', '<span class="muted">' + esc(e.note) + '</span>',
-              rowMenu(a ? [[T('Probe now'), 'probe', '', 'zap'], [e.role === 'maint' ? T('End maintenance') : T('Maintenance'), 'maint', '', 'clock'], [T('Edit'), 'edit', '', 'rule'], [T('Remove'), 'rm', 'del', 'x']] : [[T('Probe now'), 'probe', '', 'zap']])] };
+              rowMenu(a ? [[T('Probe now'), 'probe', '', 'zap'], [e.role === 'maint' ? T('End maintenance') : T('Maintenance'), 'maint', '', 'clock'], [T('Edit'), 'edit', '', 'rule'], [T('Remove'), 'rm', 'del', 'x']] : '')] };
           })) + '</div></div>';
       }).join('');
     });
@@ -183,14 +183,14 @@
   ALM.start({ page: 'endpoints', title: T('Endpoints & targets'), sub: T('Prometheus servers the engine queries, and the targets they scrape'), doc: T('doc.endpoints'), init: function () {
     var c = document.getElementById('content');
     c.innerHTML = '<div class="page-actions"><div class="tabs" id="tabs"><button data-t="ds" class="on">' + T('Datasources') + '</button><button data-t="targets">' + T('Targets') + '</button><button data-t="hist">' + T('History') + '</button><button data-t="stats">' + T('Stability') + '</button></div>' +
-      '<span class="grow"></span><button class="btn" id="probe">' + icon('refresh') + ' ' + T('Probe all') + '</button>' + (admin() ? '<button class="btn primary" id="addg">' + icon('server') + ' ' + T('Add group') + '</button>' : '') + '</div><div id="panel">' + skeleton(5, 4) + '</div>';
+      '<span class="grow"></span>' + (admin() ? '<button class="btn" id="probe">' + icon('refresh') + ' ' + T('Probe all') + '</button>' : '') + (admin() ? '<button class="btn primary" id="addg">' + icon('server') + ' ' + T('Add group') + '</button>' : '') + '</div><div id="panel">' + skeleton(5, 4) + '</div>';
     hydrate(c); refreshPanel();
     document.getElementById('tabs').onclick = function (e) {
       var b = e.target.closest('button'); if (!b) return; T_ = b.dataset.t; document.querySelectorAll('#tabs button').forEach(function (x) { x.classList.toggle('on', x === b); });
       if (document.getElementById('addg')) document.getElementById('addg').hidden = T_ !== 'ds'; refreshPanel();
     };
     if (admin()) document.getElementById('addg').onclick = function () { grpForm(null); };
-    document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; probeAndShow(null, null, false).then(function () { b.disabled = false; }, function () { b.disabled = false; }); };
+    if (document.getElementById('probe')) document.getElementById('probe').onclick = function () { var b = this; b.disabled = true; probeAndShow(null, null, false).then(function () { b.disabled = false; }, function () { b.disabled = false; }); };
     var panel = document.getElementById('panel');
     panel.onkeydown = function (e) { if (e.key === 'Enter' && e.target.id === 'hostq') { e.preventDefault(); lookupHost(); } };
     panel.onchange = function (e) {

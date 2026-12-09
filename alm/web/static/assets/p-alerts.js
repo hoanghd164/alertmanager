@@ -2,12 +2,12 @@
   'use strict';
   var PER = 15, qs = new URLSearchParams(location.search);
   var st = { kind: 'all', page: 1, q: qs.get('q') || '', rule: '', group: '', sel: {}, items: [] };
-  var KINDS = [['all', 'All'], ['firing', 'Firing'], ['pending', 'Pending'], ['nodata', 'No data'], ['inhibited', 'Inhibited'], ['silenced', 'Silenced'], ['closed', 'Closed']];
+  var KINDS = [['all', 'All'], ['firing', 'Firing'], ['pending', 'Pending'], ['nodata', 'No data'], ['inhibited', 'Inhibited'], ['silenced', 'Silenced'], ['acked', 'Acknowledged'], ['closed', 'Closed']];
 
   function params() { return { state: st.kind === 'all' ? '' : st.kind, rule: st.rule, group: st.group, q: st.q, limit: PER, offset: (st.page - 1) * PER }; }
   function chips(c) {
-    var s = (c && c.state) || {};
-    return KINDS.map(function (k) { var n = k[0] === 'all' ? Object.keys(s).reduce(function (a, x) { return a + s[x]; }, 0) : s[k[0]]; return '<button class="chip ' + (st.kind === k[0] ? 'on' : '') + '" data-k="' + k[0] + '">' + esc(T(k[1])) + (n != null ? ' <span class="n">' + num(n) + '</span>' : '') + '</button>'; }).join('');
+    var s = (c && c.state) || {}, ex = (c && c.extra) || {};
+    return KINDS.map(function (k) { var n = k[0] === 'all' ? Object.keys(s).reduce(function (a, x) { return a + s[x]; }, 0) : (k[0] in s ? s[k[0]] : (ex[k[0]] || 0)); return '<button class="chip ' + (st.kind === k[0] ? 'on' : '') + '" data-k="' + k[0] + '">' + esc(T(k[1])) + (n != null ? ' <span class="n">' + num(n) + '</span>' : '') + '</button>'; }).join('');
   }
   function selBar() {
     var n = Object.keys(st.sel).length, b = document.getElementById('selbar'); b.hidden = !n;
@@ -15,6 +15,7 @@
   }
   function view() {
     return API.get('/api/alerts', params()).then(function (r) {
+      if (!r.items.length && r.total > 0 && st.page > 1) { st.page = Math.ceil(r.total / PER); return view(); }       // the list shrank under the current page
       st.items = r.items; document.getElementById('chips').innerHTML = chips(r.counts);
       document.getElementById('cnt').textContent = T('{n} alerts', { n: r.total });
       document.getElementById('pager').innerHTML = pager(r.total, st.page, PER); hydrate(document.getElementById('pager'));
@@ -37,7 +38,7 @@
       '<div class="card"><div class="card-head"><h3>' + T('Alerts') + '</h3><span class="badge b-gray" id="cnt"></span><span class="sp"></span>' +
       '<select class="select" id="frule"><option value="">' + T('All rules') + '</option></select><select class="select" id="fgrp"><option value="">' + T('All groups') + '</option></select>' +
       '<label class="search" style="width:220px;height:36px">' + icon('search') + '<input id="q" placeholder="' + esc(T('Filter rule, host, group')) + '" value="' + esc(st.q) + '"></label></div>' +
-      '<div class="row" id="selbar" hidden style="margin-bottom:12px;flex-wrap:wrap"><b id="seln"></b><button class="btn sm" id="bulk">' + icon('mute') + ' ' + T('Silence selected') + '</button><button class="btn sm" id="breset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset selected') + '</button><button class="btn sm ghost" id="clr">' + T('Clear selection') + '</button></div>' +
+      '<div class="row" id="selbar" hidden style="margin-bottom:12px;flex-wrap:wrap"><b id="seln"></b><button class="btn sm" id="bulk">' + icon('mute') + ' ' + T('Silence selected') + '</button><button class="btn sm" id="back">' + icon('check') + ' ' + T('Acknowledge selected') + '</button><button class="btn sm" id="breset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset selected') + '</button><button class="btn sm ghost" id="clr">' + T('Clear selection') + '</button></div>' +
       '<div class="tablewrap" id="tbl">' + skeleton(8, 6) + '</div><div class="pager" id="pager"></div></div>';
     hydrate(c);
     API.get('/api/rules', null, { quiet: true }).then(function (rs) { document.getElementById('frule').insertAdjacentHTML('beforeend', rs.map(function (r) { return '<option value="' + esc(r.id) + '">' + esc(r.id) + '</option>'; }).join('')); });
@@ -70,6 +71,10 @@
             go(); setTimeout(go, 35000);
           });
         }, T('Reset'));
+    };
+    document.getElementById('back').onclick = function () {
+      var ids = Object.keys(st.sel).map(function (k) { return st.sel[k]; }).filter(Boolean).map(function (a) { return a.id; });
+      if (ids.length) ackForm(ids, function () { st.sel = {}; go(); });
     };
     document.getElementById('bulk').onclick = function () {
       var items = Object.keys(st.sel).map(function (k) { return st.sel[k]; }).filter(Boolean);

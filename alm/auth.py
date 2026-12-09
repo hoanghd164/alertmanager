@@ -31,7 +31,7 @@ def clean_for_log(v, n: int = 64) -> str:
     if re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", t):       # an ordinary user name stays readable
         return t
     return repr(t[:n] + ("..." if len(t) > n else ""))
-USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}\Z")
 
 
 def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
@@ -40,7 +40,10 @@ def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
 
 def hash_password(password: str, n: int = SCRYPT_N, r: int = SCRYPT_R, p: int = SCRYPT_P) -> str:
     salt = os.urandom(16)
-    h = _scrypt(password, salt, n, r, p)
+    try:
+        h = _scrypt(password, salt, n, r, p)
+    except UnicodeEncodeError:
+        raise ValueError("password contains characters that cannot be encoded")
     return "scrypt$%d$%d$%d$%s$%s" % (n, r, p, salt.hex(), h.hex())
 
 
@@ -69,6 +72,10 @@ def check_policy(new: str, old: Optional[str] = None, name: Optional[str] = None
     """Problems with a candidate password (empty list = acceptable)."""
     out: List[str] = []
     new = new or ""
+    try:
+        new.encode("utf-8")
+    except UnicodeEncodeError:
+        return ["password contains characters that cannot be encoded (lone surrogates)"]
     if len(new) < MIN_LEN:
         out.append("password must be at least %d characters" % MIN_LEN)
     if len(new) > MAX_LEN:

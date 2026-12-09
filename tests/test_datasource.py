@@ -577,5 +577,43 @@ class ManagerFetch(Base):
         self.assertEqual(m._pol["H"].unhealthy_after, 2)
 
 
+class SlowBody(unittest.TestCase):
+    def test_a_dripping_peer_is_cut_off_by_a_total_deadline(self):
+        import http.server
+        import threading
+        import time as _t
+        import requests
+        from alm import datasource as ds
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "400")
+                self.end_headers()
+                for _ in range(400):
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    _t.sleep(0.05)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        old = ds.BODY_MIN_S
+        ds.BODY_MIN_S = 0.5
+        try:
+            t0 = _t.time()
+            st, obj, err = ds._http_json(requests.Session(), "http://127.0.0.1:%d/x" % srv.server_address[1], {}, (1, 0.4))
+            self.assertLess(_t.time() - t0, 5)                 # the body alone would take 20 s
+            self.assertIsNone(st)
+            self.assertIn("too slow", err)
+        finally:
+            ds.BODY_MIN_S = old
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

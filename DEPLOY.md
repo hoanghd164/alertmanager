@@ -63,7 +63,7 @@ Repo private: trên máy đích dùng deploy key hoặc token ở credential hel
 apt update && apt install -y git python3-venv
 [ ! -e "$H/app" ] && git clone "$REPO" "$H/app"       # code = a git checkout, so updates are `git pull` (see "Cập nhật code")
 git -C "$H/app" log --oneline -1                      # must equal the commit you pushed
-runuser -u alm -- python3 -m venv "$H/venv"
+(cd / && runuser -u alm -- python3 -m venv "$H/venv")
 runuser -u alm -- "$H/venv/bin/pip" install -r "$H/app/requirements.txt" waitress     # waitress: optional production WSGI server for the web console
 runuser -u alm -- "$H/venv/bin/python" -c 'import flask, requests, yaml, ruamel.yaml; print("deps ok")'
 ls "$H" "$H/app/bin"
@@ -169,7 +169,7 @@ Bản đầy đủ `alm config check` (thăm dò Telegram `getMe` và từng Pro
 cat > /etc/systemd/system/alm-supervisor.service <<EOF
 [Unit]
 Description=alm alert engine supervisor
-After=network-online.target
+After=network-online.target time-sync.target
 Wants=network-online.target
 
 [Service]
@@ -204,7 +204,7 @@ EOF
 cat > /etc/systemd/system/alm-web.service <<EOF
 [Unit]
 Description=alm web console
-After=network-online.target
+After=network-online.target time-sync.target
 
 [Service]
 Type=simple
@@ -212,7 +212,7 @@ User=alm
 Group=alm
 Environment=ALM_HOME=$H
 WorkingDirectory=$H/app
-ExecStart=$H/app/bin/alm web --host 10.10.16.17 --port 8780
+ExecStart=$H/app/bin/alm web --host 127.0.0.1 --port 8780
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -352,7 +352,7 @@ Từ máy khác: `http://10.10.99.248:8780`. Muốn chỉ vài máy được và
 
 ```bash
 systemctl restart alm-supervisor; sleep 45; alm status                   # engine back, state kept (no duplicate "New" alerts)
-pkill -f "alm engine run -p $N"; sleep 20; alm status                   # supervisor restarts the engine (backoff 5 s)
+pkill -f "alm -p $N engine run"; sleep 20; alm status                   # supervisor restarts the engine (backoff 5 s)
 journalctl -u alm-supervisor -n 20 --no-pager
 ```
 
@@ -390,6 +390,8 @@ cat > /etc/cron.d/alm-backup <<EOF
 EOF
 alm db backup && ls -l "$H/db/backup"
 ```
+
+Lưu ý: cron trên chỉ sao lưu project mặc định (thêm một dòng `alm db backup -p <tên>` cho mỗi project khác); `db/backup/` không tự xoá bản cũ (dọn tay hoặc thêm `find "$H/db/backup" -mtime +14 -delete`). Cấu hình (settings, notify, rule) KHÔNG nằm trong DB: lấy bằng nút **Export config (.tar.gz)** ở Settings → Maintenance (file chứa bot token, giữ kín; không gồm DB, user, token API) và nạp lại bằng **Restore config from file**.
 
 Kèm sao lưu `$H/config/` (chứa token, giữ quyền 600). `db/backup/` không tự xoay vòng: dọn file cũ bằng tay.
 
@@ -432,7 +434,7 @@ Chỉ restart khi code đổi (`.py`, web). Sửa config thì không cần pull 
 runuser -u alm -- "$H/venv/bin/pip" install -r "$H/app/requirements.txt" waitress
 ```
 
-Muốn lùi phiên bản: `git -C "$H/app" log --oneline -5`, `git -C "$H/app" checkout <commit>`, restart. Quay lại bản mới: `git -C "$H/app" checkout main && git -C "$H/app" pull`. `git pull` báo xung đột nghĩa là ai đó sửa tay file trong `$H/app`: không sửa code trực tiếp trên máy đích.
+Muốn lùi phiên bản: `git -C "$H/app" log --oneline -5`, `git -C "$H/app" checkout <commit>`, restart. Nếu bản mới đã nâng schema DB (log engine báo `database schema N is newer than this program`), phải khôi phục bản `alm db backup` chụp TRƯỚC khi nâng (xem docs/12 §5) — vì vậy luôn chạy `alm db backup` trước khi pull. Quay lại bản mới: `git -C "$H/app" checkout main && git -C "$H/app" pull`. `git pull` báo xung đột nghĩa là ai đó sửa tay file trong `$H/app`: không sửa code trực tiếp trên máy đích.
 
 ## Dừng khẩn cấp
 

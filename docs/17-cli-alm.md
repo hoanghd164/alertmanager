@@ -455,6 +455,10 @@ warn  child      G1     n1      20     inhibited  2027-01-15 15:01  -           
 4 alert(s)
 ```
 
+### `alm alert ack ID --reason LÝ_DO [--for 24h] [--by TÊN]` / `alm alert unack ID`
+
+Đánh dấu **đã biết** (acknowledge) một alert đang mở: nó rời danh sách Alerts/Firing (xem ở chip **Acknowledged**) cho tới khi hồi phục, hết `--for`, hoặc `unack`. Chỉ là dấu hiển thị: **không đổi việc gửi tin** (muốn dừng tin dùng `silence`). Ack gắn với một đợt (episode) của series: sau khi alert đóng rồi mở lại, đó là alert mới và không còn ack. Ack lưu trong bảng `acks` của DB (không có trong file config nên không nằm trong Export config).
+
 ### `alm alert reset ID [--yes]`
 
 Quên **một** alert (hàng trạng thái của series), giữ rule và baseline; dry-run mặc định, cần `--yes` mới xếp hàng. Engine thực hiện ở vòng lặp kế tiếp, không gửi tin

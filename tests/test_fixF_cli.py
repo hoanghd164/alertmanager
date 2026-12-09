@@ -97,6 +97,12 @@ class Scalars(CliEnv):
         self.assertIn("title=10:30 (str)", out)
         self.assertIn("note:", out)
 
+    def test_set_flags_are_hoisted_before_the_positionals(self):
+        from alm import cli
+        self.assertEqual(cli._hoist_set_flags(["rule", "set", "disk", "--str", "title=7", "x=1"]), ["rule", "set", "--str", "disk", "title=7", "x=1"])
+        self.assertEqual(cli._hoist_set_flags(["rule", "set", "disk", "a=1", "--unset", "b"]), ["rule", "set", "--unset", "b", "disk", "a=1"])
+        self.assertEqual(cli._hoist_set_flags(["alert", "ls", "--str"]), ["alert", "ls", "--str"])
+
     def test_config_unset_unknown_key_is_not_found_and_writes_nothing(self):
         path = os.path.join(self.pdir, "main.yml")
         with open(path) as fh:

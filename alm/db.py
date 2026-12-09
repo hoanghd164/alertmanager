@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS endpoint_stats(
   switches INT DEFAULT 0, lat_sum REAL DEFAULT 0, lat_n INT DEFAULT 0, PRIMARY KEY(grp, ep, day));
 CREATE TABLE IF NOT EXISTS silences(
   id TEXT PRIMARY KEY, rule TEXT, match TEXT, until REAL, reason TEXT, created_by TEXT, created REAL, hits INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS acks(
+  id TEXT PRIMARY KEY, since REAL, reason TEXT, created_by TEXT, created REAL, until REAL,
+  rule_id TEXT, grp TEXT, skey TEXT, sev TEXT);
 CREATE TABLE IF NOT EXISTS control(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, args TEXT, status TEXT, result TEXT, done_ts REAL);
 CREATE TABLE IF NOT EXISTS loops(
@@ -114,7 +117,16 @@ class Db(object):
             d = os.path.dirname(os.path.abspath(path))
             os.makedirs(d, exist_ok=True)
             self.conn = sqlite3.connect(path, check_same_thread=False, timeout=5, isolation_level=None)
-            self.conn.execute("PRAGMA journal_mode=WAL")
+            for attempt in range(50):               # switching to WAL ignores the busy timeout while another connection opens the same file
+                try:
+                    self.conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as e:
+                    if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                        raise
+                    if attempt == 49:
+                        raise
+                    time.sleep(0.1)
             self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.row_factory = sqlite3.Row
@@ -128,6 +140,10 @@ class Db(object):
             if ver > SCHEMA_VERSION:
                 raise RuntimeError("database schema %d is newer than this program (%d)" % (ver, SCHEMA_VERSION))
             self.conn.executescript(SCHEMA)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(acks)")}
+            for c in ("rule_id", "grp", "skey", "sev"):                 # an acks table created by an earlier build of this feature
+                if c not in cols:
+                    self.conn.execute("ALTER TABLE acks ADD COLUMN %s TEXT" % c)
             for target, fn in sorted(_MIGRATIONS, key=lambda m: m[0]):
                 if target <= ver:
                     continue
@@ -228,6 +244,8 @@ class Db(object):
             if ups:
                 c.executemany(sql, ups)
         self._tx(run)
+        if dels:
+            self.prune_acks()                                          # a forgotten series cannot stay acknowledged
 
     def delete_series_where(self, rule_id=None, older_than_ts=None, state=None, dry=False):
         """Used by `state prune` / `state reset`. Returns the rows (as dicts) that matched / were deleted."""
@@ -376,6 +394,46 @@ class Db(object):
     def add_silence(self, sid, rule, match, until, reason, by, now=None):
         self.x("INSERT OR REPLACE INTO silences(id, rule, match, until, reason, created_by, created, hits) VALUES(?,?,?,?,?,?,?,COALESCE((SELECT hits FROM silences WHERE id=?),0))",
                (sid, rule, json.dumps(match or {}), until, reason, by, now or time.time(), sid))
+
+    def create_silence(self, rule, match, until, reason, by, now=None):
+        """Insert a NEW silence under a fresh `s-N` id. The plain INSERT makes the primary key the arbiter: two processes that
+        pick the same number cannot overwrite each other, the loser takes the next number."""
+        i = self.q1("SELECT COUNT(*) FROM silences")[0] + 1
+        for _ in range(1000):
+            sid = "s-%d" % i
+            try:
+                self.x("INSERT INTO silences(id, rule, match, until, reason, created_by, created, hits) VALUES(?,?,?,?,?,?,?,0)",
+                       (sid, rule, json.dumps(match or {}), until, reason, by, now or time.time()))
+                return sid
+            except sqlite3.IntegrityError:
+                i += 1
+        raise RuntimeError("no free silence id")
+
+    # ------------------------------------------------------------ acknowledgements (a display mark only: the engine ignores them)
+    def acks(self):
+        try:
+            return [dict(r) for r in self.q("SELECT * FROM acks")]
+        except sqlite3.OperationalError:                      # a read-only open of a database the new code has not upgraded yet
+            return []
+
+    def put_ack(self, aid, since, reason, by, until=0.0, now=None, rule_id="", grp="", skey="", sev=""):
+        self.x("INSERT OR REPLACE INTO acks(id, since, reason, created_by, created, until, rule_id, grp, skey, sev) VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (aid, float(since or 0), reason, by, now or time.time(), float(until or 0), rule_id, grp, skey, sev))
+
+    def delete_ack(self, aid):
+        with self._lock:
+            return self.conn.execute("DELETE FROM acks WHERE id=?", (aid,)).rowcount
+
+    def prune_acks(self):
+        """Forget acks whose episode is over (series gone / closed / reopened with another `since`) or that expired."""
+        with self._lock:
+            try:                                                  # joins on the series primary key (rule_id, grp, skey): no scan
+                return self.conn.execute(
+                    "DELETE FROM acks WHERE (until>0 AND until<?) OR NOT EXISTS (SELECT 1 FROM series s WHERE "
+                    "s.rule_id=acks.rule_id AND s.grp=acks.grp AND s.skey=acks.skey AND s.state!='closed' AND ABS(s.since-acks.since)<0.001)",
+                    (time.time(),)).rowcount
+            except sqlite3.OperationalError:
+                return 0
 
     def delete_silence(self, sid):
         with self._lock:

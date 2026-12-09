@@ -574,6 +574,99 @@ class Routes(Base):
         self.assertEqual(self._post_raw(self.admin, "/api/config/import?apply=1", bad).status_code, 400)
         self.assertEqual(rd(os.path.join(pd, "main.yml")), before)
 
+    def test_review_fixes_proxy_mask_csrf_viewer_lint_symlink_export(self):
+        import io
+        import os
+        import tarfile
+        import yaml
+        # 1. editing a bot with an authenticated proxy must keep the stored proxy password
+        self.ok(self.admin.post("/api/notify/bot", json={"id": "px", "bot_token": "999999:ZZZZZZZZZZZZZZZZZZZZZZZZ-secret3",
+                                                         "proxy": "http://puser:psecret99@10.9.9.9:3128"}), 201)
+        masked = self.ok(self.admin.get("/api/notify"))["channels"]["px"]["proxy"]
+        self.assertIn(":***@", masked)
+        self.ok(self.admin.put("/api/notify/bot/px", json={"id": "px", "proxy": masked}))
+        nc = yaml.safe_load(open(os.path.join(self.env.pdir, "notify.yml")))
+        self.assertEqual(nc["channels"]["px"]["proxy"], "http://puser:psecret99@10.9.9.9:3128")
+        # 2. a non-ASCII CSRF header is a 403, not a 500
+        r = self.admin.c.open("/api/logout", method="POST", json={}, headers={"X-ALM-CSRF": "caf\xe9", "Origin": "http://localhost"})
+        self.assertEqual(r.status_code, 403)
+        # 3. a viewer may lint (read only)
+        v = self.viewer()
+        self.assertNotEqual(v.post("/api/rules/lint", json={"rule": {"id": "x", "query": "up"}}).status_code, 403)
+        # 4. a symlinked rule file is exported by content
+        rd_ = os.path.join(self.env.pdir, "rules")
+        name = sorted(os.listdir(rd_))[0]
+        real = os.path.join(self.env.pdir, "real-" + name)
+        os.rename(os.path.join(rd_, name), real)
+        os.symlink(real, os.path.join(rd_, name))
+        with tarfile.open(fileobj=io.BytesIO(self.admin.get("/api/config/export").data), mode="r:gz") as tf:
+            self.assertTrue(any(n.endswith("/rules/" + name) for n in tf.getnames()))
+
+    def test_fresh_project_without_database_has_no_5xx_pages(self):
+        self.ok(self.admin.post("/api/projects", json={"name": "Fresh1"}), 201)
+        for u in ("/api/status", "/api/health", "/api/overview", "/api/alerts", "/api/rules", "/api/notify", "/api/settings", "/api/db",
+                  "/api/state/orphans", "/api/endpoints", "/api/silences", "/api/logs", "/api/events", "/api/users", "/api/projects"):
+            r = self.admin.get(u + ("&" if "?" in u else "?") + "project=Fresh1")
+            self.assertLess(r.status_code, 500, "%s -> %s %s" % (u, r.status_code, r.get_data(as_text=True)[:200]))
+        d = self.ok(self.admin.get("/api/db?project=Fresh1"))
+        self.assertIs(d["exists"], False)
+        chk = self.ok(self.admin.get("/api/config/check?network=0&project=Fresh1"))
+        self.assertEqual([c["status"] for c in chk if c["name"] == "state db"], ["WARN"])      # no database yet is a warning, not a failure
+
+    def test_acknowledge_hides_until_recovery_and_never_touches_sending(self):
+        lst = self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))
+        self.assertGreaterEqual(lst["total"], 1)
+        aid = lst["items"][0]["id"]
+        enc = aid.replace("~", "%7E")
+        n0 = self.ok(self.admin.get("/api/status"))["alerts"]["firing"]
+        self.assertEqual(self.admin.post("/api/alerts/%s/ack" % enc, json={"reason": ""}).status_code, 400)       # a reason is required
+        self.assertEqual(self.viewer().post("/api/alerts/%s/ack" % enc, json={"reason": "x"}).status_code, 403)
+        self.ok(self.admin.post("/api/alerts/%s/ack" % enc, json={"reason": "node removed, target not yet deleted"}))
+        shown = self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))
+        self.assertNotIn(aid, [x["id"] for x in shown["items"]])                     # hidden from the working list
+        self.assertEqual(shown["total"], lst["total"] - 1)
+        self.assertEqual(shown["counts"]["extra"]["acked"], 1)
+        self.assertEqual(self.ok(self.admin.get("/api/status"))["alerts"]["firing"], n0 - 1)
+        got = self.ok(self.admin.get("/api/alerts?state=acked"))
+        self.assertEqual([x["id"] for x in got["items"]], [aid])
+        self.assertEqual(got["items"][0]["ack"]["reason"], "node removed, target not yet deleted")
+        self.assertEqual(self.ok(self.admin.get("/api/alerts/%s" % enc))["ack"]["by"], "admin")
+        # a NEW episode of the same series (different `since`) is not acknowledged
+        rule, skey, grp = aid.split("~", 2)
+        self.env.db.x("UPDATE series SET since=since+100 WHERE rule_id=? AND skey=? AND grp=?", (rule, skey, grp))
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?state=acked"))["total"], 0)
+        self.env.db.x("UPDATE series SET since=since-100 WHERE rule_id=? AND skey=? AND grp=?", (rule, skey, grp))
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?state=acked"))["total"], 1)
+        # un-acknowledge brings it back
+        self.ok(self.admin.delete("/api/alerts/%s/ack" % enc))
+        self.assertEqual(self.admin.delete("/api/alerts/%s/ack" % enc).status_code, 404)
+        self.assertIn(aid, [x["id"] for x in self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))["items"]])
+        # bulk + an expiry in the past is refused
+        self.assertEqual(self.admin.post("/api/alerts/%s/ack" % enc, json={"reason": "x", "until": "-1h"}).status_code, 400)
+        r = self.ok(self.admin.post("/api/alerts/ack", json={"ids": [aid, "nope~x~y"], "reason": "bulk"}))
+        self.assertEqual(r["acked"], 1)
+        self.assertEqual(len(r["failed"]), 1)
+        # the bulk call validates reason/until before writing anything
+        self.ok(self.admin.delete("/api/alerts/%s/ack" % enc))
+        self.assertEqual(self.admin.post("/api/alerts/ack", json={"ids": [aid, "reason~x"], "reason": ["a"]}).status_code, 400)
+        self.assertEqual(self.admin.post("/api/alerts/ack", json={"ids": [aid], "reason": "x", "until": "-1h"}).status_code, 400)
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?state=acked"))["total"], 0)
+        # an acknowledged alert that gets WORSE comes back to the working list
+        low = [x for x in self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))["items"] if x["severity"] in ("info", "warning")]
+        if low:
+            x = low[0]
+            self.ok(self.admin.post("/api/alerts/%s/ack" % x["id"].replace("~", "%7E"), json={"reason": "known"}))
+            r_, sk, gr = x["id"].split("~", 2)
+            self.env.db.x("UPDATE series SET sev='critical' WHERE rule_id=? AND skey=? AND grp=?", (r_, sk, gr))
+            self.assertIn(x["id"], [y["id"] for y in self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))["items"]])
+
+    def test_settings_bounds_and_group_names(self):
+        for patch in ({"interval": 99999999999999999999}, {"msg": {"telegram_workers": 99999999999999999999}}, {"telegram_proxies": {"port": 99999}},
+                      {"telegram_proxies": {"ipaddr": "zz zz"}}):
+            self.assertEqual(self.admin.put("/api/settings", json={"patch": patch}).status_code, 400, patch)
+        r = self.admin.post("/api/endpoints/groups", json={"name": "bad/name<x>", "endpoints": ["127.0.0.1:9"]})
+        self.assertEqual(r.status_code, 400)
+
     def test_last_project_cannot_be_deleted(self):
         self.ok(self.admin.post("/api/projects/p/disable"))
         r = self.admin.delete("/api/projects/p")

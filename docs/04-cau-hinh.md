@@ -47,13 +47,15 @@ khởi động engine.
 
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
+| `query_api.enable` | `false` | cho phép client có token chạy PromQL chỉ-đọc qua `/api/ext/*` (xem [11 §9](11-giao-dien-web.md)); tắt = mọi token bị từ chối | có |
+| `query_api.rate_per_min` | `60` | số request/phút/token; `0` = không giới hạn | có |
 | `msg.send_msg` | `true` | công tắc tổng cho **cảnh báo**; `false` = vẫn render, ghi nhận, **không gửi**. Tin `[TEST]` (CLI `notify test`, nút Send test) vẫn gửi thật | có |
 | `msg.show_group` | `true` | `false` = tin cảnh báo không có dòng `Datasource_group:`. Chỉ đổi nội dung tin, không đổi routing hay bộ lọc `groups` của rule | có |
 | `msg.form_msg` | `markdown` | `markdown` (khối ```` ``` ````), `html` (`<pre>` + escape), `text` (không parse_mode) | có |
-| `msg.queue_max_size` | `1000` | hàng đợi đầy thì tin mới bị **bỏ** (đếm `dropped`) | có |
+| `msg.queue_max_size` | `1000` | hàng đợi đầy thì **loại tin ưu tiên thấp cũ nhất** (reminder, improving, flapping, info) để lấy chỗ; tin mới chỉ bị **bỏ** (đếm `dropped`) khi chính nó ưu tiên thấp hoặc không còn gì để loại (xem [08 §6](08-chong-spam.md)) | có |
 | `msg.queue_max_age_seconds` | `900` | tin nằm trong queue quá lâu thì bị bỏ khi tới lượt (đếm `dropped`) | có |
 | `msg.telegram_workers` | `8` | số luồng gửi | **restart** |
-| `msg.per_chat_rate` | `20` | tin/phút/chat (token bucket, dung lượng tối đa = giá trị này, tối thiểu 1). Phải ≥ 0.01, không tắt được | có |
+| `msg.per_chat_rate` | `20` | tin/phút/chat (token bucket, dung lượng burst = `min(giá trị này, 10)`, tối thiểu 1). Phải ≥ 0.01, không tắt được | có |
 | `telegram_proxies.enable` | `false` | dùng proxy cho receiver có `proxy: default` | có |
 | `telegram_proxies.ipaddr` / `.port` | `x` / `3128` | proxy HTTP `http://ipaddr:port` | có |
 | `telegram_api_base` | `https://api.telegram.org` | base URL Bot API (test trỏ vào server giả) | có |
@@ -115,7 +117,7 @@ Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn �
 ### `rule_defaults`
 
 Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `groups`, `on_absent`, `notify`, `contacts`,
-`runbook`, `hide_labels` (và `drop_labels` cũ, chỉ còn là bí danh của `hide_labels`), `rename_labels`, `band_change`, `max_series`, `hysteresis`, `message`,
+`runbook`, `hide_labels` (và `drop_labels` cũ, chỉ còn là bí danh của `hide_labels`), `show_labels`, `rename_labels`, `band_change`, `max_series`, `hysteresis`, `message`,
 `resolved_message`. Khoá khác trong `rule_defaults` bị lint cảnh báo.
 
 | Khoá | Mặc định | Ghi chú |
@@ -214,7 +216,7 @@ lặng** (không resolved).
 
 | Thông báo | Nguyên nhân |
 |---|---|
-| `default.interval must be a number (got '30s')` | `interval` là number, không nhận duration |
+| `default.interval must be a finite number (got '30s')` | `interval` là number, không nhận duration |
 | `default.logging.rotate must be one of size, daily, none` | giá trị khác `size`/`daily`/`none` (code hiện chấp nhận cả `daily`) |
 | `default.logging.levels must be a list of debug\|info\|warning\|error\|critical` | `levels` không phải danh sách, hoặc có tên không hợp lệ |
 | `rule 'x': no notify target` | rule bật mà thiếu `notify` và `rule_defaults.notify` rỗng |

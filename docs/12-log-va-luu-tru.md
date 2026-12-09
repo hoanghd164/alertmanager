@@ -108,6 +108,7 @@ Khôi phục (cần dừng engine):
 # dừng engine / supervisor của project trước
 rm -f db/vng.sqlite-wal db/vng.sqlite-shm
 cp /backup/vng-2026-12-05.sqlite db/vng.sqlite
+chown alm:alm db/vng.sqlite && chmod 600 db/vng.sqlite     # bản sao lưu do root chép ra thuộc root:root, user chạy engine phải đọc được
 # khởi động lại engine
 ```
 

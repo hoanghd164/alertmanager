@@ -89,6 +89,18 @@ class SupTests(unittest.TestCase):
             waits.append(round(self.t[0] - t0))
         self.assertEqual(waits, [5, 10, 20, 40, 60, 60, 60])
 
+    def test_wall_clock_step_back_does_not_freeze_the_restart(self):
+        mono = [50.0]
+        self.sup.mono = lambda: mono[0]                              # timers run on the monotonic clock, the wall clock may jump
+        self.write_registry({"a": True})
+        self.sup.step()
+        self.alive("a")[0].rc = 1
+        self.sup.step()                                              # exit noticed, restart due in 5 s (monotonic)
+        self.t[0] -= 3600                                            # NTP steps the wall clock back an hour
+        mono[0] += 6
+        self.sup.step()
+        self.assertTrue(self.alive("a"))
+
     def test_backoff_resets_after_stable_run(self):
         self.write_registry({"a": True})
         for _ in range(3):

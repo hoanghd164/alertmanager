@@ -42,7 +42,8 @@ def split_text(text: str, limit: int, measure: Optional[Callable[[str], int]] = 
             cur.append(line)
     if cur:
         chunks.append("\n".join(cur))
-    return chunks or [""]
+    kept = [c for c in chunks if c.strip()]                 # a run of blank lines must not become a message Telegram rejects as empty
+    return kept or chunks[:1] or [""]
 
 
 class Channel(object):

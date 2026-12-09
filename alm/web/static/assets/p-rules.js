@@ -6,10 +6,12 @@
   var zero = function (v) { return v === 0 || v === '0' || v == null ? '' : String(v); };
 
   /* ---------------- list ---------------- */
+  /* the editor modal node is shared and wire() runs on every redraw: replace the previous handler instead of stacking another one */
+  function bindOnce(node, key, fn) { if (node[key]) node.removeEventListener('click', node[key]); node[key] = fn; node.addEventListener('click', fn); }
   function chipsHtml() {
     var n = function (f) { return LIST.filter(f).length; };
     return [['all', 'All', LIST.length], ['on', 'Enabled', n(function (r) { return r.enable; })], ['off', 'Disabled', n(function (r) { return !r.enable; })], ['levels', 'Levels', n(function (r) { return r.kind === 'levels'; })],
-      ['states', 'States', n(function (r) { return r.kind === 'states'; })], ['bad', 'Problems', n(function (r) { return r.lint.length || r.failing; })]]
+      ['state', 'States', n(function (r) { return r.kind === 'state'; })], ['bad', 'Problems', n(function (r) { return r.lint.length || r.failing; })]]
       .map(function (c) { return '<button class="chip ' + (F === c[0] ? 'on' : '') + '" data-f="' + c[0] + '">' + esc(T(c[1])) + ' <span class="n">' + num(c[2]) + '</span></button>'; }).join('') + catChips();
   }
   /* suggested categories: the first word of the rule id (net-rx-drop -> net, ceph-osd-down -> ceph), so nothing has to be typed or remembered */
@@ -346,7 +348,7 @@
           function (e) { out.textContent = '✘ ' + e.message; });
       };
       var dbtn = mm.querySelector('[data-detect]'); if (dbtn) dbtn.onclick = function () { detect(); };
-      mm.addEventListener('click', function (e) {                       // labels in the Test query result: exclude / keep a value in the query text
+      bindOnce(mm, '_h1', function (e) {                                // labels in the Test query result: exclude / keep a value in the query text
         if (ro) return;
         var p = e.target.closest('[data-lbl]'), o = e.target.closest('[data-mop]');
         if (p) { TQSEL = { k: p.dataset.lbl, v: p.dataset.val }; showTq(); return; }
@@ -359,7 +361,7 @@
           lintSoon(); previewSoon(); mm.querySelector('[data-testq]').click();        // run the new query right away
         }, function (er) { toast((er && er.message) || String(er), 'err'); showTq(); });
       });
-      mm.addEventListener('click', function (e) {                       // chips of detected labels: toggle the name in the comma list
+      bindOnce(mm, '_h2', function (e) {                                // chips of detected labels: toggle the name in the comma list
         var c = e.target.closest('[data-pk]'); if (!c || ro) return;
         var k = c.dataset.pk, cur = splitList(m[k]), n = c.dataset.v, i = cur.indexOf(n);
         if (i < 0) cur.push(n); else cur.splice(i, 1);
@@ -424,7 +426,8 @@
       var g = document.getElementById('simgo'); if (!g) return;
       g.onclick = function () {
         simTxt = document.getElementById('simv').value; g.disabled = true;
-        API.post('/api/rules/simulate', { rule: toDict(m, base), values: simTxt, interval: 30 }).then(function (res) { simHtml = simTable(res); document.getElementById('simout').innerHTML = simHtml; hydrate(document.getElementById('simout')); g.disabled = false; }, function () { g.disabled = false; });
+        API.post('/api/rules/simulate', { rule: toDict(m, base), values: simTxt, interval: 30 }).then(function (res) { simHtml = simTable(res); document.getElementById('simout').innerHTML = simHtml; hydrate(document.getElementById('simout')); g.disabled = false; })
+          .catch(function () { g.disabled = false; simHtml = ''; var so = document.getElementById('simout'); if (so) so.innerHTML = ''; });      /* a failed run must not leave the previous table looking current */
       };
     }
     draw(); lint();

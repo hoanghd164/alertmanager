@@ -17,6 +17,8 @@ Các lớp chống spam, theo thứ tự một mẫu đi qua. Mỗi lớp nói r
 | pacing theo chat | burst tin vào một chat | tin có thể nằm trong queue | `msg.per_chat_rate` |
 | TTL + trần queue | tin quá cũ / hàng đợi tràn | **mất tin** | `msg.queue_max_*` |
 
+Lưu ý: với `up_only`, khi band hạ xuống engine chỉ ghi nhận im lặng; **tin nhắc lại (`repeat`) sau đó nêu band hiện tại** (thấp hơn mức đã báo lúc đầu), nên alert báo `critical` rồi reminder ghi `warning` là đúng thiết kế (phản ánh mức hiện tại, không phải lỗi).
+
 ## 1. Gộp tin (digest)
 
 Cuối mỗi tick, `Notifier.flush()` nhóm các tin theo khoá **(rule id, loại event, severity, receiver)**. Nhóm có

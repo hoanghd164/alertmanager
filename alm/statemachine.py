@@ -279,6 +279,8 @@ def step(rule, entry, value, ctx, labels, grp, skey):
             long_prev = e.closed_at and e.since and (e.closed_at - e.since) > st.flap_window
             long_prev = long_prev and e.flap_until <= now      # an active flap mute is never cancelled by the decay
             flaps = e.flaps + 1 if ((now - e.closed_at) <= st.flap_window and not long_prev) else 0
+            if e.flap_until > now:             # inside an active mute the count must stay: flaps=0 here would send a plain alert
+                flaps = max(flaps, e.flaps)    # and drop the deferred Resolved the muted episode still owes
             flap_until = e.flap_until
         had_deferred = bool(e.pending_resolved)
         carry = e.pending_resolved

@@ -118,3 +118,18 @@ Also found by the lab e2e run (not by unit tests): `alm web` crashed at start (U
 - Review N1-N7: 1 medium (editor web collapse notify map -> string làm mất merge rule_defaults) + vài low -> đã sửa (P1-P2). Fuzz writer: comment cuối file giữ đúng chỗ (P3), repair rule khi main.yml hỏng (P4), bare cred chỉ che dưới key kiểu endpoint/proxy (P5), live tail DST (P6), merge-key override null + warning (P7).
 - Không làm: P8 (file trộn nhiều kiểu thụt lề: ghi docs/04). Còn biết: anchor không dùng và trailing spaces bị bỏ khi ghi lại; `note: |` có thể thành `|-` ở rule cuối không có newline (dữ liệu tương đương).
 - 811 test pass; smoke Chrome headless 10 trang console: 0 lỗi JS.
+
+## 2026-12-09 review A-Z (4 independent reviewers + lab 248)
+Open, NOT fixed (decide later): parse_rule is not strict (enable:"no", for:true, max_series:1.5, bad:"0", depends_on:"abc" are coerced; ID_RE only in _check_rule_dict); /api/ext responses show the Prometheus endpoint address; import cannot restore external/ (shared/) files, only reports them; import_files commit then remove is not atomic and the engine does not take the project flock; login IP lock is shared behind a reverse proxy without trust_proxy; sessions have no absolute lifetime; supervisor hung-engine threshold max(120s, 5*interval) can kill a legitimately long tick; _alert_reset drops an owed Resolved; deleting a project leaves db/<name>.sqlite (re-creating the name inherits state).
+
+### Still open after the 2026-12-09 session (all low unless noted)
+- Rules deleted from rules/*.yml: db/<name>.sqlite stays after project delete (re-creating the same name inherits state).
+- Login IP lock shared behind a reverse proxy without trust_proxy; sessions have no absolute lifetime.
+- import cannot restore external/ (shared/) files (reported as skipped); import_files commit-then-remove is not atomic and the engine does not take the project flock.
+- /api/ext responses show internal Prometheus addresses (by design for alm-query).
+- A critical can wait behind an older reminder of the same rule+chat (ordering rule), up to the backoff.
+- Forward wall-clock step >120 s at boot can make the supervisor restart a healthy engine once (heartbeat uses wall time).
+- VACUUM may hold the write lock longer than busy_timeout on a big DB.
+- .web_secret lives next to the default project's DB (changing default project logs everyone out).
+- Acknowledge feature for alerts: offered, user has not decided.
+- Not browser-tested: Telegram real, Prometheus real, nginx/HTTPS, the 16-group real data volume.

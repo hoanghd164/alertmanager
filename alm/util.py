@@ -31,6 +31,19 @@ def parse_duration(v, default=0):
     return int(float(m.group(1)) * _UNIT[m.group(2).lower() or "s"])
 
 
+_NEVER_WORDS = ("", "0", "off", "none", "no", "never", "false")
+
+
+def parse_age(v):
+    """A duration that means "older than this": never/off/none/0 are refused (they read as "do not prune" but would mean zero seconds)."""
+    if v is None or isinstance(v, bool) or str(v).strip().lower() in _NEVER_WORDS:
+        raise ValueError("bad age %r: give a real duration such as 24h or 90d" % (v,))
+    n = parse_duration(v)
+    if n <= 0:
+        raise ValueError("bad age %r: must be longer than zero" % (v,))
+    return n
+
+
 def fmt_duration(sec):
     sec = int(sec or 0)
     if sec < 60:
@@ -164,11 +177,11 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
 
 def mask_secret(s):
     s = str(s or "")
-    return s[:6] + "..." + s[-4:] if len(s) > 14 else "***"
+    return s[:6] + "..." + s[-4:] if len(s) >= 30 else "***"          # a short secret would leak most of itself
 
 
 _TOKEN_RE = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{10,}")
-_URL_CRED_RE = re.compile(r"(://[^/\s:@]+:)[^@\s/]+@")   # scheme://user:pass@host
+_URL_CRED_RE = re.compile(r"(://[^/\s:@]+:)(?!\d+[/?#])\S*@")   # scheme://user:pass@host (the password may hold @ or /: mask up to the LAST @)
 _SECRETS = set()                 # exact secrets seen at runtime (tokens that do not match the regex)
 
 

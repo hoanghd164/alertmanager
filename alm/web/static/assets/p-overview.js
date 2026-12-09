@@ -19,6 +19,7 @@
   }
   function alertsPanel() {
     return API.get('/api/alerts', params()).then(function (r) {
+      if (!r.items.length && r.total > 0 && st.page > 1) { st.page = Math.ceil(r.total / PER); return alertsPanel(); }
       document.getElementById('cnt').textContent = T('{n} alerts', { n: r.total });
       document.getElementById('pager').innerHTML = pager(r.total, st.page, PER); hydrate(document.getElementById('pager'));
       return alertsTable(r.items);

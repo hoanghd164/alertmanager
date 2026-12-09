@@ -15,6 +15,7 @@ Layout
 from __future__ import annotations
 
 import math
+import socket
 import threading
 import time
 from collections import deque
@@ -424,14 +425,67 @@ def _base(addr):
 def _http_json(sess, url, params, timeout):
     """-> (status|None, obj|None, err|None). Never raises."""
     try:
-        r = sess.get(url, params=params, timeout=timeout)
+        r = sess.get(url, params=params, timeout=timeout, stream=True)
+    except TypeError:                                         # a test double without stream support
+        try:
+            r = sess.get(url, params=params, timeout=timeout)
+        except Exception as e:
+            return None, None, _errstr(e)
     except Exception as e:
         return None, None, _errstr(e)
     try:
-        obj = _loads(r.content)
+        body = _read_bounded(r, timeout)
+    except _SlowBody as e:
+        return None, None, str(e)
+    except Exception as e:
+        return None, None, _errstr(e)
+    try:
+        obj = _loads(body)
     except Exception:
         obj = None
     return r.status_code, obj, None
+
+
+BODY_MIN_S = 30.0                                        # a body may take at least this long once the headers are in (4 x the read timeout if larger)
+
+
+class _SlowBody(Exception):
+    pass
+
+
+def _read_bounded(r, timeout):
+    """The body of `r`, read with a TOTAL deadline: requests' timeout is per socket read, so a peer that sends one byte every
+    half second would otherwise hold the loop for minutes. A watchdog shuts the socket down when the deadline passes."""
+    raw = getattr(r, "raw", None)
+    sock = getattr(getattr(raw, "connection", None), "sock", None)
+    if sock is None:                                         # urllib3 2.x detaches it: http.client keeps it under _fp.fp.raw._sock
+        sock = getattr(getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        return r.content                                     # a test double, or the body is already in memory
+    rt = timeout[1] if isinstance(timeout, (tuple, list)) else timeout
+    limit = max(4.0 * float(rt or 0), BODY_MIN_S)
+    fired = []
+
+    def cut():
+        fired.append(1)
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    timer = threading.Timer(limit, cut)
+    timer.daemon = True
+    timer.start()
+    try:
+        data = r.content
+    except Exception:
+        if fired:
+            raise _SlowBody("response body too slow (more than %ds in total)" % limit)
+        raise
+    finally:
+        timer.cancel()
+    if fired:
+        raise _SlowBody("response body too slow (more than %ds in total)" % limit)
+    return data
 
 
 def _parse_series(data, max_series):

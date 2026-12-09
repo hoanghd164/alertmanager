@@ -334,7 +334,7 @@ class Engine(object):
 
     # ------------------------------------------------------------------ silences
     def _silences(self, now):
-        if now - self._sil_loaded >= 5:
+        if now - self._sil_loaded >= 5 or now < self._sil_loaded:        # a backward clock step must not freeze the cache
             self._sil_loaded = now
             out = []
             try:
@@ -387,8 +387,9 @@ class Engine(object):
     def _probe(self, t0):
         """Probe due endpoints. With the real clock this runs in a worker thread so a slow replica never delays rule evaluation;
         tests (fake clock) run it inline."""
-        force, self._force_probe = self._force_probe, False
+        force = self._force_probe
         if not self.async_probe:
+            self._force_probe = False
             try:
                 self.ds.probe_all(t0, force=force)
             except Exception:
@@ -396,7 +397,8 @@ class Engine(object):
             return
         th = self._probe_thread
         if th is not None and th.is_alive():
-            return
+            return                                # a forced probe stays queued (_force_probe is kept) for the next tick
+        self._force_probe = False
 
         def run():
             try:
@@ -772,6 +774,12 @@ class Engine(object):
         groups = set(self.project.datasources.keys())
         for k in [k for k in self.rule_fail_n if k[0] not in ids or k[1] not in groups]:
             del self.rule_fail_n[k]
+        now = self.clock.now()
+        stale = max(300.0, 10.0 * float(getattr(self, "interval", 30) or 30))
+        for k in [k for k in self.rule_capped if k[0] not in ids or k[1] not in groups or now - self.rule_capped[k] > stale]:
+            del self.rule_capped[k]                       # removed/disabled rule, moved groups regex: not evaluated any more, so nothing refreshes it
+        for rid in [r for r in self.rule_times if r not in ids]:
+            del self.rule_times[rid]
         agg: Dict[str, int] = {}
         for (rid, _g), n in self.rule_fail_n.items():
             if n > agg.get(rid, 0):

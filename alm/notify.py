@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import math
 import re
 import threading
 from collections import deque
@@ -29,6 +30,8 @@ def fmt_value(v) -> str:
     try:
         f = float(v)
     except (TypeError, ValueError):
+        return str(v)
+    if not math.isfinite(f):
         return str(v)
     if f == int(f) and abs(f) < 1e15:
         return str(int(f))
@@ -66,7 +69,7 @@ def render_template(tpl: str, event, rule) -> str:
         if k == "endpoint":
             return str(vars_.get("endpoint", ""))
         if k.startswith("labels."):
-            return str((getattr(event, "labels", None) or {}).get(k[7:], ""))
+            return " ".join(str((getattr(event, "labels", None) or {}).get(k[7:], "")).split("\n"))     # a label value must not forge extra message lines
         return ""
     return _PH.sub(sub, str(tpl))
 
@@ -186,14 +189,14 @@ class Notifier(object):
     @staticmethod
     def _labels_str(labels: Dict[str, str], rename=None) -> str:
         rename = rename or {}
-        return ", ".join("%s=%s" % (rename.get(k, k), labels[k]) for k in sorted(labels)) if labels else "-"
+        return ", ".join("%s=%s" % (rename.get(k, k), str(labels[k]).replace("\r", " ").replace("\n", " ")) for k in sorted(labels)) if labels else "-"
 
     @staticmethod
     def _shown(ev, rule) -> Dict[str, str]:
         """Labels printed in the message: everything except the rule's hide_labels (templates still see all labels)."""
-        hide = set(getattr(rule, "hide_labels", None) or ())
+        hide = {str(x).strip().lower() for x in (getattr(rule, "hide_labels", None) or ())}
         lab = ev.labels or {}
-        return {k: v for k, v in lab.items() if k not in hide} if hide else lab
+        return {k: v for k, v in lab.items() if str(k).lower() not in hide} if hide else lab
 
     def _header(self, ev, rule) -> str:
         v = ev.vars or {}
@@ -239,7 +242,8 @@ class Notifier(object):
 
     def render(self, ev, rule) -> str:
         title = getattr(rule, "title", "") or getattr(rule, "id", "") or ev.rule_id
-        title = render_template(title, ev, rule) or title          # {{ labels.x }} / {{ value }} ... work in the title too
+        rendered = render_template(title, ev, rule)
+        title = rendered if rendered.strip() or "{{" not in title else (getattr(rule, "id", "") or ev.rule_id)      # an all-empty title template falls back to the rule id, not to raw braces
         lines = ["---- %s ----" % title]
         hidden = {str(x).strip().lower() for x in (getattr(rule, "hide_labels", None) or ())}
         if self.show_group and "datasource_group" not in hidden:          # not a label: a fixed line, so hide_labels knows it by name too
@@ -374,6 +378,13 @@ class Notifier(object):
     def _low_priority(item: Item) -> bool:
         return item.kind in ("reminder", "improving", "flapping") or (item.severity == "info" and item.kind != "resolved")
 
+    @classmethod
+    def _prio(cls, item: Item) -> int:
+        """0 = Resolved and critical/error, 1 = the rest, 2 = low priority. Delivery and eviction prefer the smaller number."""
+        if cls._low_priority(item):
+            return 2
+        return 0 if (item.kind == "resolved" or item.severity in ("critical", "error")) else 1
+
     def _enqueue(self, item: Item) -> None:
         if self.sink:
             try:
@@ -395,12 +406,14 @@ class Notifier(object):
             if len(self._queue) >= self.queue_max:
                 victim = next((q for q in self._queue if self._low_priority(q)), None)   # oldest low-priority item first
                 if victim is None:
-                    if self._low_priority(item):
+                    if self._low_priority(item) or not self._queue:
                         drop_incoming = True
-                    elif self._queue:
-                        victim = self._queue[0]                                        # else the oldest item
-                    else:
-                        drop_incoming = True
+                    else:                                                              # the oldest item of the lowest priority, never a more important one
+                        worst = max(self._prio(q) for q in self._queue)
+                        if self._prio(item) > worst:
+                            drop_incoming = True
+                        else:
+                            victim = next(q for q in self._queue if self._prio(q) == worst)
                 if victim is not None:
                     self._queue.remove(victim)
                     evicted = victim
@@ -520,7 +533,7 @@ class Notifier(object):
         paced: set = set()
         waits: List[float] = []
         i = 0
-        while i < len(self._queue):
+        while i < len(self._queue):                      # expire first, so the priority pass below sees only live items
             it = self._queue[i]
             if now - it.ts > self.max_age:
                 del self._queue[i]
@@ -529,17 +542,27 @@ class Notifier(object):
                 self._record(it.receiver, False, "dropped: older than %ds" % self.max_age, it)
                 self._to_forget.append(it)
                 continue
+            i += 1
+        order = sorted(range(len(self._queue)), key=lambda j: (self._prio(self._queue[j]), j))     # important first; stable inside a priority
+        first_of: Dict[Tuple[Tuple[str, str], str], int] = {}
+        for j, q in enumerate(self._queue):
+            first_of.setdefault((self._bucket_key(q), q.rule_id), j)
+            if q.retry_at > now:                         # a chat in backoff (flood wait, 5xx) is closed to EVERY priority, not only to later items
+                blocked.add(self._bucket_key(q))
+                waits.append(q.retry_at - now)
+        for i in order:
+            it = self._queue[i]
             key = self._bucket_key(it)
+            if it.rule_id and first_of[(key, it.rule_id)] != i:
+                continue                               # never overtake an older message of the same rule in the same chat (a Resolved must not pass its alert)
             if it.retry_at > now:                      # waiting for its backoff: later items of the same chat wait too (order)
                 blocked.add(key)
                 waits.append(it.retry_at - now)
-                i += 1
                 continue
             if key in blocked:
                 if key in paced and not it.deferred:
                     it.deferred = True
                     self._rate_limited += 1
-                i += 1
                 continue
             if self.per_chat_rate > 0:
                 tokens = self._bucket_state(key, now)
@@ -550,7 +573,6 @@ class Notifier(object):
                     if not it.deferred:
                         it.deferred = True
                         self._rate_limited += 1
-                    i += 1
                     continue
                 it.charged = self._chunks_needed(it)
                 self._buckets[key] = (tokens - it.charged, now)       # one token per chunk (may go negative: pays back later)

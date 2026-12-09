@@ -9,9 +9,9 @@
       if (!rows.length) return '<div class="empty"><div class="big">🔔</div>' + T('No silences here.') + '</div>';
       var admin = isAdmin();
       return table([T('Id'), T('Rule'), T('Labels'), T('Until'), T('Reason'), [T('Muted'), 'num'], T('By')].concat(admin ? [[T('Actions'), 'act']] : []), rows.map(function (s) {
-        var c = ['<span class="mono">' + esc(s.id) + '</span>', '<span class="mono">' + esc(s.rule) + '</span>', '<span class="mono">' + esc(matchToText(s.match) || '—') + '</span>',
+        var c = ['<span class="mono" style="white-space:nowrap">' + esc(s.id) + '</span>', '<span class="mono">' + esc(s.rule) + '</span>', '<span class="mono">' + esc(matchToText(s.match) || '—') + '</span>',
           s.active ? esc(fmtTs(s.until)) + '<div class="muted" style="font-size:11.5px">' + T('{d} left', { d: esc(fmtDur(s.remaining_s)) }) + '</div>' : '<span class="badge b-gray">' + T('expired') + '</span>',
-          esc(s.reason), num(s.hits), esc(s.created_by)];
+          '<div style="max-width:320px;white-space:normal;word-break:break-word">' + esc(s.reason) + '</div>', num(s.hits), esc(s.created_by)];
         if (admin) c.push(rowMenu((s.active ? [[T('Expire now'), 'exp', '', 'clock']] : []).concat([[T('Edit'), 'edit', '', 'rule'], [T('Delete'), 'del', 'del', 'x']])));
         return { a: 'data-id="' + esc(s.id) + '"', c: c };
       }));

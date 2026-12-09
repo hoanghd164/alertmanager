@@ -64,7 +64,7 @@ JSON vào/ra, mọi route dưới `/api`. Lỗi luôn là `{"error":{"code","mes
 - Mọi `/api/*` (trừ `POST /api/login`) cần phiên. Cookie `alm_session` ký (Flask secure cookie), `HttpOnly`, `SameSite=Lax`, `Secure` khi `web.cookie_secure` hoặc (`web.trust_proxy` và request HTTPS qua proxy). Khoá ký 32 byte lưu ở `<thư mục DB>/.web_secret` (0600, tạo atomic dưới flock; file rỗng/cụt được tạo lại -> mọi phiên cũ mất hiệu lực).
 - Phiên hết hạn sau 12 giờ không hoạt động (`last` được gia hạn mỗi request). Logout đặt `sid` vào set REVOKED trong RAM (restart web quên, nhưng hạn 12 h vẫn áp dụng). Đổi mật khẩu / khoá / xoá user làm phiên cũ mất hiệu lực (phiên giữ fingerprint của pw_hash; `service.session_user` kiểm mỗi request).
 - Mutation = method khác GET/HEAD/OPTIONS: bắt buộc (1) `Content-Type: application/json` (mimetype), nếu không 415; (2) `Origin` (nếu có) cùng host với request (`Origin: null` bị từ chối) nếu không 403 "cross-origin request refused"; (3) header `X-ALM-CSRF` bằng `csrf` token của phiên (lấy từ `/api/me` hoặc response của login/password), so sánh `hmac.compare_digest`, nếu không 403. Kiểm (1)(2) chạy cả với /api/login.
-- Vai trò: `viewer` chỉ GET; mutation trả 403 `read-only account`, trừ `SELF_SERVICE` = `/api/password`, `/api/logout`. `admin` làm tất cả. Quản lý user KHÔNG có trên web (chỉ `GET /api/users` liệt kê).
+- Vai trò: `viewer` chỉ GET; mutation trả 403 `read-only account`, trừ `SELF_SERVICE` = `/api/password`, `/api/logout`, `/api/rules/check-yaml`, `/api/rules/lint` (chỉ validate, không ghi). `admin` làm tất cả. Quản lý user KHÔNG có trên web (chỉ `GET /api/users` liệt kê).
 - Throttle login: xem service `authenticate` (cặp user+ip, user, ip). Sau khi login: `auth.THROTTLE.pop_spray()` ghi audit "possible password spraying".
 - Header mọi response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP `default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`; `Cache-Control: no-store` cho `/api/*`, `no-cache` cho file tĩnh.
 - Audit: mọi mutation thành công ghi event `audit` (`"<user> <METHOD> <path> project=<p>"`), KHÔNG ghi body. Route đọc-chỉ (lint/simulate/test/probe/preview) đặt `audited=False`; send-test và notify-test tự ghi audit riêng (send-test chỉ khi không preview).
@@ -161,6 +161,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | GET /api/config/export | admin; trả `.tar.gz` (main.yml, notify.yml, rules, projects.yml không có web.auth, MANIFEST; không DB), audited | `config_export` |
 | POST /api/config/import | body = raw tar.gz (Content-Type application/octet-stream, ≤1MB), admin; xem trước trừ khi `?apply=1` | `config_import` -> `config.import_files` |
 | POST /api/config/reset | admin; `{apply?: bool, confirm: "RESET"}` (không apply = xem trước) | `config_reset` -> `config.import_files` |
+| POST /api/alerts/<id>/ack ; DELETE /api/alerts/<id>/ack ; POST /api/alerts/ack | `{reason (bắt buộc), until?}`; bulk `{ids, reason, until?}`; admin, audited; chỉ là dấu hiển thị (bảng `acks`), `state=acked` liệt kê, mặc định ẩn khỏi All/Firing/Pending/No data | `alert_ack` / `alert_unack` |
 | POST /api/db/vacuum | `{}` | `db_vacuum` |
 
 ### Tĩnh
@@ -172,7 +173,7 @@ Cờ chung `-p/--project`, `-c/--config-dir`, `--json`, `--no-color`, `-v`. Exit
 ## Query API chỉ đọc (2026-12-08)
 - `alm/queryapi.py` (token + tham số), `service.query_*`, `app.ext_guard`: `/api/ext/{groups,query,query_range,series}` chỉ GET, Bearer token, bật bằng `query_api.enable` (mặc định false).
 - Token: bảng `meta` key `query_api_tokens` (chỉ sha256), bắt buộc có hạn <= 720h; quản lý bằng session admin: `GET/POST /api/query-tokens`, `DELETE /api/query-tokens/<id>`.
-- `/api/ext/` không đọc cookie session; token không dùng được ở route khác. Rate limit 60/phút/token nằm trong RAM của process web.
+- `/api/ext/` không đọc cookie session; token không dùng được ở route khác. Rate limit theo setting `query_api.rate_per_min` (mặc định 60/phút/token, 0 = không giới hạn), đếm trong RAM của process web.
 
 ## Chênh lệch giữa bản thiết kế cũ của file này và code (đã sửa 2026-12-07)
 - Route mới so với bản cũ: `/api/targets/host`, `/api/rules/<id>/send-test`, `/api/rules/import`, `/api/notify/check`, `/api/settings/console`, `/api/db/backup`, `/api/db/vacuum`, `/api/endpoints/groups/<g>/endpoints/<addr>/maintenance`.
@@ -180,3 +181,6 @@ Cờ chung `-p/--project`, `-c/--config-dir`, `--json`, `--no-color`, `-v`. Exit
 - Throttle login không còn "per user AND per ip": là cặp (user,ip) + ip; per-user chỉ cảnh báo.
 - `/api/endpoints/history?since=` nhận `24h|7d|epoch|ISO` (từng chỉ nhận số -> lỗi "since must be a number").
 - Cổng mặc định của `alm web` là 8080 (DEPLOY.md đặt 8780 trong systemd unit).
+
+### Route bổ sung (chưa có trong bảng trên)
+- `POST /api/rules/check-yaml` (viewer được; validate YAML dán vào), `POST /api/rules/add-matcher` (thêm matcher nhãn vào mọi selector PromQL), `POST /api/rules/test-query` (chạy query thật, trả hàng mẫu/thời gian), `POST /api/alerts/<id>/query` (query của một alert, `run:true` để chạy), `GET /api/rules/samples`, `GET /api/config/export` (tar.gz cấu hình, admin), `POST /api/config/import` (raw tar.gz, xem trước trừ khi `?apply=1`), `POST /api/config/reset`.

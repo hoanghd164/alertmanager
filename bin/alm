@@ -1,7 +1,12 @@
 #!/bin/sh
 # Launcher: runs `python -m alm` from the code directory. ALM_HOME (config/db/log/venv) defaults to the code directory;
 # with a git checkout in $ALM_HOME/app, set ALM_HOME=$ALM_HOME and the venv at $ALM_HOME/venv is used.
-here="$(cd "$(dirname "$0")/.." && pwd)"
+src="$0"
+while [ -h "$src" ]; do                       # installed as a symlink (/usr/local/bin/alm): follow it to the real file
+  link="$(readlink "$src")"
+  case "$link" in /*) src="$link" ;; *) src="$(dirname "$src")/$link" ;; esac
+done
+here="$(cd "$(dirname "$src")/.." && pwd)"
 ALM_HOME="${ALM_HOME:-$here}"
 export ALM_HOME
 PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"

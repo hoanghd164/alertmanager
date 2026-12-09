@@ -172,7 +172,7 @@
         '<div class="danger-zone"><b>' + T('Danger zone') + '</b><div class="muted" style="margin:4px 0 10px">' + T('Forget alert state. Open alerts are dropped without Resolved; the next loop re-evaluates from scratch (first-run rules apply again).') + '</div><div class="row" style="flex-wrap:wrap"><select class="select" id="rr"><option value="">' + T('Every rule') + '</option>' + rules.map(function (r) { return '<option>' + esc(r.id) + '</option>'; }).join('') + '</select><button class="btn danger" id="reset">' + T('Reset state…') + '</button></div>' +
         '<div class="muted" style="margin:14px 0 10px">' + T('Restore the default configuration of this project: default settings, no datasources, empty notify, one disabled “up” rule, empty engine log and alert state. Old files are kept in .backup.') + '</div><div class="row"><button class="btn danger" id="cfgdef">' + T('Restore default config…') + '</button></div></div>' : '') + '</div>';
   }
-  function parseDur(s) { var m = /^\s*(\d+)\s*([smhdw]?)\s*$/.exec(s); return m ? Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]]) : null; }
+  function parseDur(s) { var m = /^\s*(\d+)\s*([smhdw])\s*$/.exec(s); return m ? Number(m[1]) * ({ s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]]) : null; }
 
   /* No project folder (all deleted by hand, or a fresh install): every project-bound call fails, so show ONLY the Projects card to
      create one; the chosen project is then selected and its settings page loads. */

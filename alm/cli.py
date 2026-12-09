@@ -23,7 +23,7 @@ import yaml
 from . import __version__, cli_write, paths, service
 from . import config as cfgmod
 from .service import Context, ServiceError
-from .util import fmt_duration, fmt_ts, parse_duration
+from .util import fmt_duration, fmt_ts, parse_age, parse_duration
 
 EXIT_OK, EXIT_WARN, EXIT_ERR, EXIT_USAGE = 0, 1, 2, 3
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -209,6 +209,13 @@ def build_parser():
     x.add_argument("--severity")
     x.add_argument("--limit", type=int, default=500)
     x = P(a, "show", "one alert with its timeline")
+    x.add_argument("id")
+    x = P(a, "ack", "mark one alert as known: it leaves the working lists until it recovers or --for passes (sending is not changed)")
+    x.add_argument("id")
+    x.add_argument("--reason", required=True)
+    x.add_argument("--for", dest="for_", help="duration, e.g. 24h (default: until it recovers)")
+    x.add_argument("--by")
+    x = P(a, "unack", "remove the acknowledgement of one alert")
     x.add_argument("id")
     x = P(a, "reset", "forget one alert (keeps the rule); if still bad it alerts again after `for` - a way to test alerting (dry run unless --yes)")
     x.add_argument("id")
@@ -399,7 +406,7 @@ def _read_password(args, name):
 
 def _dur_arg(v, what):
     try:
-        return parse_duration(v, 0)
+        return parse_age(v)
     except ValueError as e:
         raise UsageError("%s: %s" % (what, e))
 
@@ -606,7 +613,7 @@ def _backups_of(pd, bk, rel):
 
 _SECRET_KEY = re.compile(r"(?<![A-Za-z0-9])(?:tokens?|passwords?|passwd|secrets?|api[_-]?keys?|passphrase)(?![A-Za-z0-9])", re.I)
 _KV = re.compile(r"""(?<![\w.-])([\w.-]+)(["']?[ \t]*[:=][ \t]*)""")
-_URL_CREDS = re.compile(r"(://[^/:@\s]+:)([^@/\s]+)@")
+_URL_CREDS = re.compile(r"(://[^/:@\s]+:)(?!\d+[/?#])(\S*)@")
 _COMMENT = re.compile(r"\s+#")
 
 
@@ -1020,6 +1027,15 @@ def cmd_alert(args, ctx, o):
         for e in a["timeline"]:
             o.p("    " + event_line(o, e))
         return EXIT_OK
+    if args.sub == "ack":
+        by = args.by or os.environ.get("USER") or os.environ.get("USERNAME") or "cli"
+        res = service.alert_ack(ctx, args.id, args.reason, by, until=("+" + args.for_) if args.for_ else None)
+        o.dump(res) if o.json else o.p("alert %s acknowledged%s" % (res["id"], (" until %s" % fmt_ts(res["until"])) if res["until"] else " until it recovers"))
+        return EXIT_OK
+    if args.sub == "unack":
+        res = service.alert_unack(ctx, args.id)
+        o.dump(res) if o.json else o.p("acknowledgement of %s removed" % res["id"])
+        return EXIT_OK
     if args.sub == "reset":
         res = service.alert_reset(ctx, args.id, dry=not args.yes)
         if o.json:
@@ -1033,7 +1049,7 @@ def cmd_alert(args, ctx, o):
             o.p("alert %s queued for reset: the engine forgets it on its next loop%s" % (res["id"], again)
                 + ("" if res.get("engine_alive") else "  (engine not running: it runs when the engine starts)"))
         return EXIT_OK
-    raise UsageError("alert: choose list, show or reset")
+    raise UsageError("alert: choose list, show, ack, unack or reset")
 
 
 # ======================================================================================
@@ -1380,6 +1396,12 @@ def cmd_user(args, ctx, o):
         return EXIT_OK
     if sub in ("del", "delete"):
         if not args.yes:
+            us = service.users(ctx)
+            me = next((x for x in us if x["name"] == args.name), None)
+            if me is None:
+                raise service.ServiceError("not_found", "user '%s' not found" % args.name)
+            if me["role"] == "admin" and sum(1 for x in us if x["role"] == "admin") <= 1:
+                raise service.ServiceError("conflict", "'%s' is the last administrator and cannot be deleted" % args.name)
             o.p("DRY RUN - user %s would be deleted. Re-run with --yes." % args.name)
             return EXIT_OK
         service.user_delete(ctx, args.name)
@@ -1534,8 +1556,28 @@ COMMANDS: Dict[str, Callable] = {
 NO_CTX = ("version", "supervisor", "web")
 
 
+def _hoist_set_flags(argv):
+    """Python < 3.12 argparse ends a `nargs="*"` positional at the first option, so `rule set ID --str title=7` lost `title=7`
+    (the Ubuntu 22.04 python is 3.10). Move --str / --unset KEY right behind `set` so they never split the positionals."""
+    for i in range(1, len(argv)):
+        if argv[i] == "set" and argv[i - 1] in ("rule", "config"):
+            head, rest, hoisted, j = argv[:i + 1], argv[i + 1:], [], 0
+            keep = []
+            while j < len(rest):
+                if rest[j] == "--str":
+                    hoisted.append("--str")
+                elif rest[j] == "--unset" and j + 1 < len(rest):
+                    hoisted += ["--unset", rest[j + 1]]
+                    j += 1
+                else:
+                    keep.append(rest[j])
+                j += 1
+            return head + hoisted + keep
+    return argv
+
+
 def main(argv: Optional[Sequence[str]] = None, ctx_factory: Optional[Callable[[Any], Context]] = None) -> int:
-    argv = _rewrite_aliases(list(sys.argv[1:] if argv is None else argv))
+    argv = _hoist_set_flags(_rewrite_aliases(list(sys.argv[1:] if argv is None else argv)))
     ap = build_parser()
     try:
         args = ap.parse_args(argv)

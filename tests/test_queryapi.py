@@ -128,5 +128,14 @@ class StaticTokenCopy(unittest.TestCase):
         self.assertIn("copyText(r.token)", js)
 
 
+class DurationArgs(unittest.TestCase):
+    def test_step_and_since_take_durations(self):
+        from alm import queryapi
+        r = queryapi.build_request("query_range", {"query": "up", "since": "10m", "step": "60s"}, 1_800_000_000.0)
+        self.assertEqual(r["params"]["step"], 60.0)
+        with self.assertRaises(queryapi.QueryApiError):
+            queryapi.build_request("query_range", {"query": "up", "step": "abc"}, 1_800_000_000.0)
+
+
 if __name__ == "__main__":
     unittest.main()

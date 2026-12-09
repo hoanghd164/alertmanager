@@ -179,7 +179,7 @@ class TelegramChannel(Channel):
                     last = SendResult(False, "HTTP 429: %s" % (desc or "Too Many Requests"), retry_after=ra,
                                       retryable=True, rate_limited=limited)
                     log.warning("telegram 429 for %s, retry_after=%ss (try %d/%d)", name, ra, attempt, MAX_TRIES)
-                    if max_wait is not None and ra > max_wait:
+                    if (max_wait is not None and ra > max_wait) or ra > RETRY_AFTER_CAP:         # sleeping a shorter time and retrying only re-triggers the flood wait
                         last.detail += " (retry_after %ss)" % ra
                         return last
                     wait = min(ra, RETRY_AFTER_CAP)           # only the inline sleep is capped; callers schedule with retry_after

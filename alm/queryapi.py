@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Any, Dict, List
 
+from .util import parse_duration
+
 TOKEN_PREFIX = "almq_"
 META_KEY = "query_api_tokens"
 MAX_TOKENS = 20
@@ -135,12 +137,22 @@ def _num(v, what, default, lo, hi) -> float:
     if v in (None, ""):
         return default
     try:
-        x = float(v)
+        if isinstance(v, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*[smhdw]\s*", v):      # "60s", "5m": the same durations the rest of alm takes
+            x = float(parse_duration(v.strip()))
+        else:
+            x = float(v)
     except (TypeError, ValueError):
-        raise QueryApiError("invalid", "%s must be a number" % what)
+        raise QueryApiError("invalid", "%s must be a number or a duration like 60s" % what)
     if not math.isfinite(x) or not lo <= x <= hi:
         raise QueryApiError("invalid", "%s must be between %g and %g" % (what, lo, hi))
     return x
+
+
+def _when(v, what, default, lo, hi, now) -> float:
+    """An epoch, or a duration meaning "that long ago" (start=1h, time=5m)."""
+    if isinstance(v, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*[smhdw]\s*", v):
+        v = now - float(parse_duration(v.strip()))
+    return _num(v, what, default, lo, hi)
 
 
 def build_request(kind, args, now) -> Dict[str, Any]:
@@ -148,11 +160,11 @@ def build_request(kind, args, now) -> Dict[str, Any]:
     if kind == "query":
         params = {"query": _text(args.get("query"), "query")}
         if args.get("time") not in (None, ""):
-            params["time"] = _num(args.get("time"), "time", now, 0, now + 86400)
+            params["time"] = _when(args.get("time"), "time", now, 0, now + 86400, now)
         return {"path": "/api/v1/query", "params": params}
     if kind in ("query_range", "series"):
-        end = _num(args.get("end"), "end", now, 0, now + 86400)
-        start = _num(args.get("start"), "start", end - 3600, 0, end)
+        end = _when(args.get("end"), "end", now, 0, now + 86400, now)
+        start = _when(args.get("start"), "start", end - 3600, 0, end, now)
         if end - start > MAX_RANGE_S:
             raise QueryApiError("invalid", "the time range is longer than %d days" % (MAX_RANGE_S // 86400))
         if kind == "series":

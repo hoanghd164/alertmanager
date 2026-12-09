@@ -291,6 +291,20 @@ class RuleCmds(CliEnv):
 
 
 class AlertCmds(CliEnv):
+    def test_ack_and_unack(self):
+        self.make_alerts()
+        rc, d, _ = self.j("alert", "list", "--severity", "critical")
+        aid = d["items"][0]["id"]
+        self.assertNotEqual(self.run_cli("alert", "ack", aid)[0], 0)                      # --reason is required
+        rc, out, _ = self.run_cli("alert", "ack", aid, "--reason", "known, node removed", "--for", "24h")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("acknowledged until", out)
+        rc, d2, _ = self.j("alert", "list", "--severity", "critical")
+        self.assertNotIn(aid, [x["id"] for x in d2["items"]])
+        rc, out, _ = self.run_cli("alert", "unack", aid)
+        self.assertEqual(rc, 0)
+        self.assertNotEqual(self.run_cli("alert", "unack", aid)[0], 0)
+
     def test_reset_is_a_dry_run_unless_yes(self):
         self.make_alerts()
         rc, d, _ = self.j("alert", "list", "--severity", "critical")

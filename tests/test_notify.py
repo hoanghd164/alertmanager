@@ -292,13 +292,45 @@ class TestDelivery(Base):
         st = n.stats()
         self.assertEqual((st["sent"], st["failed"], st["rate_limited"]), (1, 0, 1))
 
-    def test_429_capped_at_60(self):
+    def test_429_longer_than_the_inline_cap_is_not_retried_inline(self):
         n = self.mk(net=True)
         self.fake.script = [("429", 500), "ok"]
         t0 = self.clock.now()
         n.submit_text("hi", ["ops-a"])
         n.drain_once()
-        self.assertEqual(self.clock.now() - t0, 60)
+        self.assertEqual(self.clock.now() - t0, 0)                 # no sleep, no second POST inside the flood-wait window
+        self.assertEqual(len(self.fake.sends()), 1)
+
+    def test_429_within_the_cap_sleeps_inline(self):
+        n = self.mk(net=True)
+        self.fake.script = [("429", 45), "ok"]
+        t0 = self.clock.now()
+        n.submit_text("hi", ["ops-a"])
+        n.drain_once()
+        self.assertEqual(self.clock.now() - t0, 45)
+
+    def test_full_queue_never_evicts_a_critical_for_a_warning(self):
+        n = self.mk(net=True)
+        n.queue_max = 2
+        from alm.notify import Item
+        mk = lambda t, sev, r: Item(receiver="ops-a", text=t, ts=self.clock.now(), kind="alert", rule_id=r, severity=sev)
+        for it in (mk("crit", "critical", "r1"), mk("warn1", "warning", "r2"), mk("warn2", "warning", "r3")):
+            n._enqueue(it)
+        self.assertEqual(sorted(q.text for q in n._queue), ["crit", "warn2"])      # the older warning went, the critical stayed
+
+    def test_critical_goes_before_warnings_but_never_before_its_own_alert(self):
+        n = self.mk(net=True)
+        n.per_chat_rate = 0
+        from alm.notify import Item
+        a = Item(receiver="ops-a", text="w1", ts=self.clock.now(), kind="alert", rule_id="r1", severity="warning")
+        b = Item(receiver="ops-a", text="c", ts=self.clock.now(), kind="alert", rule_id="r2", severity="critical")
+        c = Item(receiver="ops-a", text="r1 resolved", ts=self.clock.now(), kind="resolved", rule_id="r1", severity="warning")
+        with n._cond:
+            n._queue.extend([a, c, b])
+            first = n._take_next(self.clock.now())[0]
+            n._busy.clear()
+            second = n._take_next(self.clock.now())[0]
+        self.assertEqual((first.text, second.text), ("c", "w1"))   # critical first; the Resolved of r1 waits behind r1's own alert
 
     def test_400_not_retried_description_kept(self):
         n = self.mk(net=True)

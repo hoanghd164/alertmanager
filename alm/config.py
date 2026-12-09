@@ -305,6 +305,9 @@ def _pdur(v, default=0):
 
 
 def _dur(v, what, errs, default=0):
+    if v is True:                               # `false` is how a YAML 1.1 loader reads `off`; `true` is never a duration
+        errs.append("%s: must be a duration such as 30s or 2m (got true)" % what)
+        return default
     try:
         n = _pdur(v, default)
     except ValueError as e:
@@ -312,6 +315,9 @@ def _dur(v, what, errs, default=0):
         return default
     if n < 0:
         errs.append("%s: duration must not be negative" % what)
+        return default
+    if n > 3650 * 86400:
+        errs.append("%s: duration is longer than 10 years" % what)
         return default
     return n
 
@@ -324,7 +330,7 @@ def _str_list(v, what, errs):
     if isinstance(v, (list, tuple)):
         out = []
         for x in v:
-            if isinstance(x, (dict, list)) or x is None:
+            if isinstance(x, (dict, list, bool)) or x is None:
                 errs.append("%s: items must be strings (got %r)" % (what, x))
             else:
                 out.append(str(x))
@@ -686,11 +692,7 @@ def _parse_bool(v, what, errs, default=True):
         return default
     if isinstance(v, bool):
         return v
-    if str(v).lower() in ("true", "yes", "on", "1"):
-        return True
-    if str(v).lower() in ("false", "no", "off", "0"):
-        return False
-    errs.append("%s: must be true or false (got %r)" % (what, v))
+    errs.append("%s: must be true or false (got %r)" % (what, v))          # strict: "no", "false" (strings) and 0/1 are not booleans
     return default
 
 
@@ -833,6 +835,8 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
     ms = merged.get("max_series")
     if ms is not None:
         try:
+            if isinstance(ms, bool) or (isinstance(ms, float) and ms != int(ms)):
+                raise ValueError
             ms = int(ms)
             if ms < 1:
                 raise ValueError
@@ -1220,6 +1224,8 @@ def _validate_settings(s, errs):
             errs.append("main.yml: %s must be %s (got %r)" % (label, "an integer" if integer else "a finite number", v))
         elif lo is not None and v < lo:
             errs.append("main.yml: %s must be >= %s (got %r)" % (label, lo, v))
+        elif v > 1e9:                                           # 1e20 s loops, 1e20 workers: never meant
+            errs.append("main.yml: %s must be <= 1000000000 (got %r)" % (label, v))
 
     def boolean(path):
         v = get(path)
@@ -1272,6 +1278,12 @@ def _validate_settings(s, errs):
     num("msg.per_chat_rate", 0.01)
     boolean("telegram_proxies.enable")
     num("telegram_proxies.port", 1, True)
+    pxv = get("telegram_proxies.port")
+    if isinstance(pxv, (int, float)) and not isinstance(pxv, bool) and pxv > 65535:
+        errs.append("main.yml: default.telegram_proxies.port must be <= 65535 (got %r)" % (pxv,))
+    pxh = get("telegram_proxies.ipaddr")
+    if isinstance(pxh, str) and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\]", pxh):
+        errs.append("main.yml: default.telegram_proxies.ipaddr must be a host name or an IP address (got %r)" % (pxh,))
     v = get("telegram_api_base")
     if v is not None and not (isinstance(v, str) and re.match(r"^https?://\S+$", v)):
         errs.append("main.yml: default.telegram_api_base must be an http(s) URL (got %r)" % (v,))
@@ -2866,8 +2878,9 @@ def import_files(project_dir, files, dry=True) -> Dict[str, Any]:
         raise ConfigError(["the archive has no main.yml"])
     for rel in files:
         parts = rel.split("/")
-        if (os.path.isabs(rel) or ".." in parts or len(parts) > 3 or any(not p or p.startswith(".") for p in parts)
-                or not re.search(r"\.ya?ml$", rel)):
+        last = len(parts) - 1
+        if (os.path.isabs(rel) or len(parts) > 3 or not all(FILE_RE.fullmatch(p) if i == last else re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}", p)
+                                                            for i, p in enumerate(parts))):
             raise ConfigError(["refused file name %r" % rel])
     scratch = os.path.join(os.path.dirname(pd), ".imp-%d-%s" % (os.getpid(), hashlib.sha1(os.urandom(8)).hexdigest()[:8]))
     try:
@@ -2904,6 +2917,12 @@ def import_files(project_dir, files, dry=True) -> Dict[str, Any]:
             return out
         overlay = {os.path.join(pd, *rel.split("/")): files[rel] for rel in added + changed}
         _commit(pd, overlay, True)
+        nf = os.path.join(pd, "notify.yml")
+        if os.path.isfile(nf):                   # _commit keeps the mode of an existing file: bot tokens must not stay world-readable
+            try:
+                os.chmod(nf, os.stat(nf).st_mode & 0o700)
+            except OSError:
+                pass
         for rel in removed:
             p = os.path.join(pd, *rel.split("/"))
             _backup_file(pd, p)

@@ -938,6 +938,15 @@ class LiveCalls(Env):
         self.assertEqual((r["rule_ok"], r["rows"][0]["severity"], r["series_count"]), (False, "", 16))
         self.assertEqual(self.db.q1("SELECT COUNT(*) FROM series")[0], 0)
 
+    def test_promql_add_matcher_keywords_are_case_insensitive_and_trailing_comma(self):
+        add = lambda q: s.promql_add_matcher(q, "cluster", "!=", "v")["query"]
+        self.assertEqual(add("sum(x) BY (job)"), 'sum(x{cluster!="v"}) BY (job)')
+        self.assertEqual(add("a AND b"), 'a{cluster!="v"} AND b{cluster!="v"}')
+        self.assertEqual(add("x OFFSET 5m"), 'x{cluster!="v"} OFFSET 5m')
+        self.assertEqual(add("x > Inf"), 'x{cluster!="v"} > Inf')
+        self.assertEqual(add('x{a="1",}'), 'x{a="1", cluster!="v"}')
+        self.assertEqual(s.promql_add_matcher("x", "l", "=", "a\nb")["query"], 'x{l="a\\nb"}')
+
     def test_promql_add_matcher(self):
         add = lambda q, op="!=", v="C1", lab="cluster": s.promql_add_matcher(q, lab, op, v)
         r = add("100 * (node_bonding_slaves - node_bonding_active) / node_bonding_slaves")

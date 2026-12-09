@@ -13,7 +13,7 @@
     return String(m == null ? '' : m);
   };
   window.textToMatch = function (t) {
-    var out = {}; String(t || '').split(',').forEach(function (p) { var i = p.indexOf('='); if (i > 0) out[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
+    var out = {}; String(t || '').split(/,\s*(?=[A-Za-z_]\w*=)/).forEach(function (p) {          /* a comma inside a value (a,b / {1,3}) does not start a new pair */ var i = p.indexOf('='); if (i > 0) out[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
     return out;
   };
   window.alertsTable = function (items) {
@@ -82,19 +82,40 @@
         } });
     }, function (e) { toast(e.message || String(e), 'err'); });
   };
+  /* acknowledge alerts (ids = alert ids): a display mark, the engine keeps sending as before; `done` runs after success */
+  window.ackForm = function (ids, done) {
+    formModal({ title: T('Acknowledge {n} alert(s)', { n: ids.length }), values: { until: '', reason: '' },
+      banner: T('Marks them as known: they leave the Alerts and Firing lists (see Acknowledged) until they recover or the time you choose. Sending is not changed; use Silence to stop messages.'),
+      fields: [{ k: 'until', label: T('Until'), nohelp: true, type: 'select', options: [['', T('Until it recovers')], ['+1h', T('1 hour')], ['+24h', T('24 hours')], ['+168h', T('7 days')]] },
+        { k: 'reason', label: T('Reason'), nohelp: true, req: true, span: 4, hint: T('Shown to everyone who sees this alert.') }],
+      okLabel: T('Acknowledge'), onSave: function (v) {
+        var body = { reason: v.reason }; if (v.until) body.until = v.until;
+        var req = ids.length === 1 ? API.post('/api/alerts/' + API.enc(ids[0]) + '/ack', body) : API.post('/api/alerts/ack', Object.assign({ ids: ids }, body));
+        return act(req, T('Acknowledged'), function (r) {
+          closeAll(); if (r && r.failed && r.failed.length) toast(T('{n} could not be acknowledged', { n: num(r.failed.length) }), 'err');
+          document.dispatchEvent(new CustomEvent('alm:alerts-changed')); if (done) done();
+        });
+      } });
+  };
   window.openAlert = function (id) {
     openDrawer({ title: T('Alert'), details: skeleton(6, 1) });
     API.get('/api/alerts/' + API.enc(id)).then(function (a) {
       var d = '<div>' + alertBadge(a) + '</div><dl class="kv"><dt>' + T('Rule') + '</dt><dd>' + esc(a.rule) + '</dd><dt>' + T('Group') + '</dt><dd>' + esc(a.group) + '</dd><dt>' + T('Labels') + '</dt><dd>' + labelsHtml(a.labels, 12) +
         '</dd><dt>' + T('Value') + '</dt><dd><b>' + esc(fmtVal(a.value)) + '</b></dd><dt>' + T('State') + '</dt><dd>' + esc(a.state) + (a.band != null ? ' · ' + esc(a.band) : '') + '</dd><dt>' + T('Since') + '</dt><dd>' + esc(fmtTs(a.since)) +
         '</dd><dt>' + T('Notified') + '</dt><dd>' + esc(fmtTs(a.notified_at)) + '</dd><dt>' + T('Receivers') + '</dt><dd>' + esc((a.receivers || []).join(', ') || '—') + '</dd>' +
-        (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') + '</dl>';
-      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dquery">' + icon('zap') + ' ' + T('Show query') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
+        (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') +
+        (a.ack ? '<dt>' + T('Acknowledged') + '</dt><dd>' + esc(a.ack.by) + ' · ' + esc(fmtTs(a.ack.ts)) + (a.ack.until ? ' · ' + T('until {t}', { t: esc(fmtTs(a.ack.until)) }) : '') + '<div class="muted">' + esc(a.ack.reason) + '</div></dd>' : '') + '</dl>';
+      if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dack">' + icon('check') + ' ' + (a.ack ? T('Remove acknowledgement') : T('Acknowledge…')) + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dquery">' + icon('zap') + ' ' + T('Show query') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
       d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
         cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h', 'alm alert reset ' + a.id + ' --yes']);
       var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
       var b = document.getElementById('dsil');
       if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
+      var ab = document.getElementById('dack');
+      if (ab) ab.onclick = function () {
+        if (a.ack) act(API.del('/api/alerts/' + API.enc(a.id) + '/ack'), T('Acknowledgement removed'), function () { closeAll(); document.dispatchEvent(new CustomEvent('alm:alerts-changed')); });
+        else ackForm([a.id], closeAll);
+      };
       var tb = document.getElementById('dtest'); if (tb) tb.onclick = function () { alertSendTest(a); };
       var qb = document.getElementById('dquery'); if (qb) qb.onclick = function () { alertQuery(a); };
       var rb = document.getElementById('dreset');
@@ -122,9 +143,9 @@
         var el = m.querySelector('#pv'); if (!el) return; var my = ++seq;
         API.post('/api/silences/preview', { rule: v.rule, match: textToMatch(v.match) }, { quiet: true }).then(function (r) { if (my === seq) el.textContent = T('matches {n} series right now', { n: (r && r.matches) || 0 }); }, function () { if (my === seq) el.textContent = '?'; });
       }, 350),
-      fields: [{ k: 'rule', label: T('Rule (regex)'), mono: true, req: true, hint: T('<span class="mono">.*</span> = every rule') },
+      fields: [{ k: 'rule', label: T('Rule (regex)'), mono: true, req: true, validate: function (v) { try { new RegExp(v || ''); return ''; } catch (e) { return T('not a valid regex'); } }, hint: T('<span class="mono">.*</span> = every rule') },
         { k: 'match', label: T('Labels (label=regex, comma separated)'), mono: true, span: 2, ph: 'hostname=ceph-hcm05-.*, group_name=CEPH-HCM05',
-          validate: function (v) { return v && v.split(',').some(function (p) { return !/^\s*\w+=.+$/.test(p); }) ? T('use label=regex') : ''; } },
+          validate: function (v) { if (!v) return ''; var ps = v.split(/,\s*(?=[A-Za-z_]\w*=)/); if (ps.some(function (p) { return !/^\s*\w+=.+$/.test(p); })) return T('use label=regex'); return ps.some(function (p) { try { new RegExp(p.slice(p.indexOf('=') + 1).trim()); return false; } catch (e) { return true; } }) ? T('not a valid regex') : ''; } },
         { k: 'until', label: T('Until'), nohelp: true, mono: true, req: true, ph: 'YYYY-MM-DD HH:MM', validate: function (v) { var t = parseLocalInput(v); return t === null ? 'YYYY-MM-DD HH:MM' : t < Date.now() / 1000 && !(ed && v === v0.until) ? T('must be in the future') : ''; } },
         { k: 'reason', label: T('Reason'), span: 4, req: true, hint: T('Shown in the log and to whoever sees the muted alert.') }],
       onSave: function (v) {

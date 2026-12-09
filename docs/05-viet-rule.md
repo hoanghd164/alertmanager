@@ -17,7 +17,7 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 |---|---|---|---|
 | `id` | có | | định danh ổn định, `[a-z0-9][a-z0-9-]{1,40}`; duy nhất trong project. State gắn với `id`, đổi `title` không mất state, **đổi `id` = rule mới** (state cũ bị xoá im lặng, baseline cũ bị dọn) |
 | `title` | | `id` | tên hiện trong tin |
-| `enable` | | `true` | `false` = engine bỏ qua; không lint notify cho rule tắt |
+| `enable` | | `true` | `false` = engine bỏ qua; không lint notify cho rule tắt. Phải là boolean thật (`"no"`, `0` bị từ chối); `for`/`repeat`/`every` không nhận `true` và không quá 10 năm |
 | `query` | có | | PromQL; mỗi series trả về là một entry |
 | `when` | | `>=` | `>=`, `>`, `<`, `<=` (chỉ `levels`) |
 | `levels` | một trong hai | | `{ngưỡng: severity}` |
@@ -40,10 +40,10 @@ Mọi ví dụ trong tài liệu này được test tự động (`tests/test_do
 | `send_resolved` | | `true` | `false` = không gửi tin Resolved (alert vẫn đóng, vẫn ghi lịch sử). Dùng cho sự kiện một lần như failover. Web: công tắc **Gửi tin Resolved** trong form rule |
 | `hide_labels` | | `[]` | label chỉ ẩn khỏi tin nhắn (không đổi định danh series, an toàn). `drop_labels` cũ vẫn đọc được nhưng chỉ còn là bí danh của key này, kèm cảnh báo lint |
 | `show_labels` | | `[]` | label in thành **dòng riêng** của tin theo thứ tự khai báo, ví dụ `[path, cn]` cho `Path: /etc/...` và `Cn: *.x.tech`; series không có label đó thì bỏ qua; label đã in riêng không lặp lại ở dòng `Labels:` |
-| `rename_labels` | | `{}` | **chưa có tác dụng** (đọc vào, engine không dùng; xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)) |
+| `rename_labels` | | `{}` | đổi tên khoá trên dòng `Labels:` của tin nhắn (`{nhãn_cũ: nhãn_mới}`) |
 | `overrides` | | | ngưỡng khác theo label, §5 (chỉ levels) |
 | `band_change` | | `notify_band_change` | `up_only`/`improving`/`both` |
-| `max_series` | | | **chưa có tác dụng** (engine dùng `datasource_policy.max_series` chung) |
+| `max_series` | | | giới hạn số series của rule trong mỗi vòng (cắt bớt, ghi `rule_capped`; series bị cắt không bị coi là biến mất); defaultable |
 
 Khoá lạ: lint cảnh báo "unknown key (typo? it is ignored)". `levels` và `states` cùng lúc: lỗi.
 Giá trị mặc định lấy từ `rule_defaults` của `main.yml` ([04](04-cau-hinh.md)).
@@ -325,9 +325,8 @@ rules:
 | `{{ rule }}` | `id` rule |
 | `{{ group }}` | tên datasource group |
 
-Placeholder lạ: ra chuỗi rỗng (lint cảnh báo). Lưu ý: lint còn chấp nhận `title`, `severity`, `duration`, `flaps`,
-`band`, `endpoint` là tên "hợp lệ" nhưng **bộ render hiện không thay giá trị cho chúng** (ra rỗng) — xem
-[14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại).
+Placeholder lạ: ra chuỗi rỗng (lint cảnh báo). Lưu ý: bộ render có thay giá trị cho `title`, `severity`, `band`, `duration`, `flaps`; riêng `endpoint` hiện
+ra rỗng — xem [14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại).
 
 Không khai `message`: dùng tên state, hoặc `<value> <unit>`. Tin `nodata`, `flap_muted` dùng câu cố định.
 Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
@@ -355,7 +354,7 @@ Mẫu thật: [10 §5](10-notify.md#5-mẫu-tin-thật).
 - Định danh series = mọi label **trừ** `__name__` và nhãn replica Prometheus HA (`prometheus`, `prometheus_replica`, `__replica__`),
   để đổi leader giữa các replica không làm đổi `skey`. Nhiều series chỉ khác nhau ở các nhãn replica gộp thành một và giữ mẫu "tệ nhất"
   (levels `>=`: giá trị lớn nhất; `<`: nhỏ nhất). Với rule `states`, hiện giữ giá trị **lớn nhất**, có thể che state xấu ([14 §7](14-van-hanh.md#7-hạn-chế-đã-biết-của-code-hiện-tại)).
-- `rename_labels`, `max_series` theo rule: đọc và kiểm tra cú pháp nhưng chưa có tác dụng.
+- `rename_labels` và `max_series` theo rule có tác dụng (xem bảng khoá ở trên).
 
 ## 12. `band_change`
 

@@ -9,7 +9,7 @@
   function holdSpec(rows) {                                 // parent simulation rows -> hold spec for the child
     var parts = [];
     rows.forEach(function (r) {
-      var s = String(r.state).toLowerCase(), h = s.indexOf('firing') >= 0 ? 'inhibited' : s.indexOf('pending') === 0 ? 'parent_pending' : '';
+      var s = String(r.state).toLowerCase(), h = (s.indexOf('firing') >= 0 || s.indexOf('recover') === 0 || s.indexOf('absent') === 0) ? 'inhibited' : s.indexOf('pending') === 0 ? 'parent_pending' : '';
       if (h) parts.push(r.loop + ':' + h);
     });
     return parts.join(',');

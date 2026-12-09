@@ -29,7 +29,7 @@ LOG = logging.getLogger("alm.supervisor")
 BACKOFF_MIN = 5.0
 BACKOFF_MAX = 60.0
 STABLE_AFTER = 120.0
-KILL_AFTER = 15.0
+KILL_AFTER = 25.0                     # an engine may finish its tick and flush the notifier (about 12 s) before SIGKILL; systemd waits 30 s
 HUNG_MIN = 120.0
 START_GRACE = 90.0
 TICK = 1.0
@@ -46,6 +46,7 @@ class Child(object):
         self.name = name
         self.proc: Optional[subprocess.Popen] = None
         self.started = 0.0
+        self.started_mono = 0.0
         self.restarts = 0
         self.backoff = BACKOFF_MIN
         self.next_start = 0.0
@@ -73,12 +74,14 @@ def default_spawn(name, base, config_dir):
 
 class Supervisor(object):
     def __init__(self, base=None, config_dir=None, spawn: Optional[Callable] = None, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, hb_reader: Optional[Callable] = None):
+                 sleep: Callable[[float], None] = time.sleep, hb_reader: Optional[Callable] = None,
+                 mono: Optional[Callable[[], float]] = None):
         self.base = paths.base(base)
         self.config_dir = config_dir
         self.pfile = paths.projects_file(self.base, config_dir)
         self.spawn = spawn or (lambda name: default_spawn(name, self.base, self.config_dir))
         self.clock, self.sleep = clock, sleep
+        self.mono = mono or (time.monotonic if clock is time.time else clock)      # tests pass one fake clock for both
         self.hb_reader = hb_reader or self._read_heartbeat
         self.children: Dict[str, Child] = {}
         self.stopping = False
@@ -155,6 +158,7 @@ class Supervisor(object):
     # ---- one supervision step (testable without real time)
     def step(self) -> None:
         now = self.clock()
+        mono = self.mono()                 # timers (backoff, kill, heartbeat checks) use the monotonic clock: an NTP step must not freeze them
         want = self.wanted()
         for name in want:
             self.children.setdefault(name, Child(name))
@@ -164,11 +168,11 @@ class Supervisor(object):
             if name not in want:
                 ch.absent_reads += 1
                 if not ch.absent_since:
-                    ch.absent_since = now
-                if now - ch.absent_since < STOP_CONFIRM_SECONDS and ch.proc is not None and ch.proc.poll() is None:
+                    ch.absent_since = mono
+                if mono - ch.absent_since < STOP_CONFIRM_SECONDS and ch.proc is not None and ch.proc.poll() is None:
                     continue                               # one odd read (empty/truncated file) never stops an engine
-                self._terminate(ch, now)
-                if ch.proc is not None and ch.proc.poll() is None and ch.killing_since and now - ch.killing_since > KILL_AFTER:
+                self._terminate(ch, mono)
+                if ch.proc is not None and ch.proc.poll() is None and ch.killing_since and mono - ch.killing_since > KILL_AFTER:
                     self._kill(ch)
                 if ch.proc is None or ch.proc.poll() is not None:
                     del self.children[name]
@@ -179,7 +183,7 @@ class Supervisor(object):
                 if rc is not None:
                     ch.last_exit = rc
                     ch.proc = None
-                    ran = now - ch.started
+                    ran = mono - ch.started_mono
                     if ran >= STABLE_AFTER:
                         ch.backoff = BACKOFF_MIN
                     wait = ch.backoff
@@ -193,12 +197,12 @@ class Supervisor(object):
                     else:
                         ch.locked_logged = False
                         LOG.warning("engine %s exited with %s after %ds; restart in %ds", name, rc, ran, wait)
-                    ch.next_start = now + wait
+                    ch.next_start = mono + wait
                 elif ch.killing_since:
-                    if now - ch.killing_since > KILL_AFTER:
+                    if mono - ch.killing_since > KILL_AFTER:
                         self._kill(ch)
-                elif now - ch.started > START_GRACE and now >= ch.next_hb_check:
-                    ch.next_hb_check = now + HB_CHECK_EVERY
+                elif mono - ch.started_mono > START_GRACE and mono >= ch.next_hb_check:
+                    ch.next_hb_check = mono + HB_CHECK_EVERY
                     hb = self.hb_reader(name)
                     if hb is UNKNOWN:
                         # The reader itself failed (permissions on DB/-shm/-wal, a persistent lock ...): that says nothing about
@@ -213,25 +217,26 @@ class Supervisor(object):
                         ch.hb_unknown = None
                         self._last_hb_err.pop(name, None)
                         ch.last_good_hb = now
-                        if hb is not None and now - hb[0] < ch.started:
+                        if hb is not None and hb[0] > mono - ch.started_mono:
                             hb = None                      # heartbeat of a previous run: says nothing about this one
                         if hb is not None:
                             if hb[0] > max(HUNG_MIN, 5 * hb[1]):
                                 LOG.error("engine %s looks hung (heartbeat %ds old); restarting", name, hb[0])
-                                self._terminate(ch, now)
-                        elif now - ch.started > START_DEADLINE:
+                                self._terminate(ch, mono)
+                        elif mono - ch.started_mono > START_DEADLINE:
                             LOG.error("engine %s wrote no heartbeat within %ds of starting; restarting", name, START_DEADLINE)
-                            self._terminate(ch, now)
-            if ch.proc is None and not self.stopping and now >= ch.next_start:
+                            self._terminate(ch, mono)
+            if ch.proc is None and not self.stopping and mono >= ch.next_start:
                 try:
                     ch.proc = self.spawn(name)
                     ch.started = now
-                    ch.next_hb_check = now
+                    ch.next_hb_check = mono
                     ch.restarts += 1
                     ch.killing_since = 0.0
+                    ch.started_mono = mono
                     LOG.info("engine %s started (pid %s)", name, getattr(ch.proc, "pid", "?"))
                 except Exception as e:
-                    ch.next_start = now + ch.backoff
+                    ch.next_start = mono + ch.backoff
                     ch.backoff = min(ch.backoff * 2, BACKOFF_MAX)
                     LOG.error("cannot start engine %s: %s", name, e)
         self.write_heartbeat(now)
@@ -270,11 +275,11 @@ class Supervisor(object):
     def stop_all(self):
         """SIGTERM to every child, SIGKILL after KILL_AFTER seconds."""
         self.stopping = True
-        t0 = self.clock()
+        t0 = self.mono()
         for ch in self.children.values():
             self._terminate(ch, t0)
         while any(c.proc is not None and c.proc.poll() is None for c in self.children.values()):
-            if self.clock() - t0 > KILL_AFTER:
+            if self.mono() - t0 > KILL_AFTER:
                 for c in self.children.values():
                     if c.proc is not None and c.proc.poll() is None:
                         LOG.error("engine %s did not stop in %ds; killing", c.name, KILL_AFTER)

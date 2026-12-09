@@ -149,11 +149,11 @@ var ICONS = {
   };
   window.yamlBlock = function (t) { return '<div class="code">' + esc(t) + '</div>'; };
   var SEV = { critical: ['b-crit', T('Critical')], error: ['b-crit', T('Error')], warning: ['b-warn', T('Warning')], nodata: ['b-nodata', T('No data')], pending: ['b-info', T('Pending')],
-    firing: ['b-crit', T('Firing')], inhibited: ['b-gray', T('Inhibited')], silenced: ['b-gray', T('Silenced')], info: ['b-info', T('Info')], quiet: ['b-gray', T('Quiet')], closed: ['b-gray', T('Closed')], ok: ['b-ok', T('OK')] };
+    firing: ['b-crit', T('Firing')], inhibited: ['b-gray', T('Inhibited')], silenced: ['b-gray', T('Silenced')], info: ['b-info', T('Info')], quiet: ['b-gray', T('Quiet')], closed: ['b-gray', T('Closed')], acked: ['b-gray', T('Acknowledged')], ok: ['b-ok', T('OK')] };
   window.badge = function (kind, label) { var s = SEV[kind] || ['b-gray', kind]; return '<span class="badge ' + s[0] + '">' + esc(label || s[1]) + '</span>'; };
   /* badge describing an alert item as returned by /api/alerts */
   window.alertBadge = function (a) {
-    if (a.held_by) return badge('inhibited'); if (a.quiet) return badge('silenced');
+    if (a.ack) return badge('acked'); if (a.held_by) return badge('inhibited'); if (a.quiet) return badge('silenced');
     if (a.state === 'nodata') return badge('nodata'); if (a.state === 'pending') return badge('pending');
     return badge(a.severity === 'critical' || a.severity === 'error' ? 'critical' : a.severity === 'warning' ? 'warning' : 'info');
   };

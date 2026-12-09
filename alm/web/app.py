@@ -43,7 +43,7 @@ STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "
 REVOKED = {}          # session ids ended by logout -> expiry (in memory; a web restart forgets them, the 12 h idle limit still applies)
 MUST_CHANGE_OK = ("/api/me", "/api/password", "/api/logout")
 # mutations any logged-in user may call (own account)
-SELF_SERVICE = ("/api/password", "/api/logout", "/api/rules/check-yaml")    # check-yaml only validates, never writes
+SELF_SERVICE = ("/api/password", "/api/logout", "/api/rules/check-yaml", "/api/rules/lint")    # these only validate, never write
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -501,7 +501,7 @@ def create_app(base=None, config_dir=None):
             return err_response("unavailable", "authentication backend unavailable", 503)
         if mutation:
             tok = request.headers.get("X-ALM-CSRF", "")
-            if not tok or not hmac.compare_digest(tok, str(session.get("csrf") or "")):
+            if not tok or not hmac.compare_digest(tok.encode("utf-8", "replace"), str(session.get("csrf") or "").encode("utf-8")):
                 return err_response("forbidden", "missing or invalid CSRF token", 403)
         if g.user["must_change"] and p not in MUST_CHANGE_OK:
             return err_response("must_change_password", "password change required", 403)
@@ -681,6 +681,35 @@ def create_app(base=None, config_dir=None):
     def r_alert_reset(ctx, alert_id):
         """Forget one tracked alert (keeps the rule and its baseline); the engine does it on its next loop. Admin; audited."""
         return service.alert_reset(ctx, alert_id, dry=bfield(body(), "dry"))
+
+    @api("/api/alerts/<alert_id>/ack", ("POST",))
+    def r_alert_ack(ctx, alert_id):
+        """Mark an alert as known (hidden from the working lists until it recovers or `until`). Admin; audited. Never changes sending."""
+        d = body()
+        return service.alert_ack(ctx, alert_id, d.get("reason"), g.user["name"], until=d.get("until"))
+
+    @api("/api/alerts/<alert_id>/ack", ("DELETE",))
+    def r_alert_unack(ctx, alert_id):
+        return service.alert_unack(ctx, alert_id)
+
+    @api("/api/alerts/ack", ("POST",))
+    def r_alerts_ack(ctx):
+        """Acknowledge several alerts with one reason: {ids: [...], reason, until?}. Per-id failures are reported, not fatal."""
+        d = body()
+        ids = d.get("ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 500 or not all(isinstance(x, str) for x in ids):
+            raise ApiError("invalid", "ids must be a list of 1..500 alert ids", 400)
+        service._ack_reason(d.get("reason"))                       # validated ONCE, before anything is written (a 400 means nothing changed)
+        service._ack_until(d.get("until"), ctx.now())
+        ctx.db_rw().prune_acks()
+        done, failed = [], []
+        for i in ids:
+            try:
+                service.alert_ack(ctx, i, d.get("reason"), g.user["name"], until=d.get("until"), prune=False)
+                done.append(i)
+            except ServiceError as e:
+                failed.append({"id": i, "error": e.message})
+        return {"acked": len(done), "failed": failed}
 
     @api("/api/events")
     def r_events(ctx):
