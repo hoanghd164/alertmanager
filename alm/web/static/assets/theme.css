@@ -129,6 +129,11 @@ button.pill { cursor: pointer; } button.pill:hover, a.pill:hover { background: v
 table.t { width: 100%; border-collapse: separate; border-spacing: 0; }
 table.t th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 700; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 table.t td { padding: 13px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.thsort { border: 0; background: transparent; padding: 0; cursor: pointer; font: inherit; color: inherit; text-transform: inherit; letter-spacing: inherit; display: inline-flex; align-items: center; gap: 5px; }
+.thsort .arr { font-size: 10px; opacity: .45; } .thsort:hover, .thsort.on { color: var(--primary); } .thsort.on .arr { opacity: 1; }
+.facets { display: flex; flex-direction: column; gap: 8px; } .facets:empty { display: none; }
+.facet { display: flex; gap: 10px; align-items: baseline; } .facet > .lbl { flex: none; width: 76px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.select.m-only { display: none; } @media (max-width: 760px) { .select.m-only { display: block; } }
 table.t tbody tr { cursor: pointer; transition: background .12s; } table.t tbody tr:hover { background: var(--card-2); }
 table.t tbody tr:last-child td { border-bottom: 0; }
 table.t td.num, table.t th.num { text-align: right; }

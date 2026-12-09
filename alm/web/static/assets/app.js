@@ -124,9 +124,13 @@ var ICONS = {
   };
 
   /* ---------------- tables / pagers / badges ---------------- */
-  /* heads: [label | [label, 'num'|'act']] ; rows: [{a: 'data-id="x"', s: 'opacity:.6', c: [html cells]}] (cells are trusted HTML) */
+  /* heads: [label | [label, 'num'|'act', sortKey, 'asc'|'desc'|'']] ; rows: [{a: 'data-id="x"', s: 'opacity:.6', c: [html cells]}] (cells are trusted HTML) */
   window.table = function (heads, rows) {
-    var h = heads.map(function (x) { var l = Array.isArray(x) ? x[0] : x, c = Array.isArray(x) ? x[1] : ''; return '<th class="' + c + '">' + (l ? esc(l) : '') + '</th>'; }).join('');
+    var h = heads.map(function (x) {
+      var l = Array.isArray(x) ? x[0] : x, c = Array.isArray(x) ? x[1] : '', k = Array.isArray(x) ? x[2] : '', d = Array.isArray(x) ? x[3] : '';
+      if (!k) return '<th class="' + c + '">' + (l ? esc(l) : '') + '</th>';
+      return '<th class="' + c + '" aria-sort="' + (d === 'asc' ? 'ascending' : d === 'desc' ? 'descending' : 'none') + '"><button type="button" class="thsort' + (d ? ' on' : '') + '" data-sort="' + esc(k) + '" title="' + esc(T('Sort by this column')) + '">' + esc(l) + ' <span class="arr">' + (d === 'asc' ? '▲' : d === 'desc' ? '▼' : '↕') + '</span></button></th>';
+    }).join('');
     var b = rows.map(function (r) {
       return '<tr ' + (r.a || '') + (r.s ? ' style="' + esc(r.s) + '"' : '') + '>' + r.c.map(function (cell, i) {
         var x = heads[i], l = Array.isArray(x) ? x[0] : x, c = Array.isArray(x) ? x[1] : '';

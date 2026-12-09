@@ -661,7 +661,7 @@ def create_app(base=None, config_dir=None):
     def r_alerts(ctx):
         return service.alerts(ctx, state=sparam("state"), severity=sparam("severity"), rule=sparam("rule"),
                               group=sparam("group"), q=sparam("q"), limit=iparam("limit", 200, 1, 500),
-                              offset=iparam("offset", 0, 0, 1000000))
+                              offset=iparam("offset", 0, 0, 1000000), cat=sparam("cat"), sort=sparam("sort"), direction=sparam("dir"))
 
     @api("/api/alerts/silence", ("POST",))
     def r_alert_silence(ctx):

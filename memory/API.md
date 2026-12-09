@@ -95,7 +95,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | GET /api/status | - | `service.status` |
 | GET /api/health | - | `service.health` (viewer: redacted) |
 | GET /api/overview | - | `{status, health, events(15), endpoints, loops[{ts,dur,firing}] (40 gần nhất), switches (7 ngày, 10)}` (viewer: redacted) |
-| GET /api/alerts | `state, severity, rule, group, q, limit(1..500, def 200), offset(0..1e6)` | `{total,counts,items}` |
+| GET /api/alerts | `state, severity, rule, group, q, cat (first word of rule id), sort(severity\|rule\|group\|value\|since), dir(asc\|desc), limit(1..500, def 200), offset(0..1e6)` | `{total,counts,facets{cat,group},items}` (facet = counted with every other filter) |
 | GET /api/alerts/<id> | id `rule~skey~group` (số nguyên được ép int) | alert + timeline; 404 |
 | GET /api/events | `limit(1..1000, def 100), kind, rule, group, before_id` | list sự kiện (viewer: redacted) |
 | GET /api/rules | - | list rule + lint + counts |

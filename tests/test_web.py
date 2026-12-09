@@ -336,6 +336,26 @@ class Routes(Base):
         self.assertEqual(self.admin.get("/api/alerts/x~y~z").status_code, 404)
         self.assertEqual(self.admin.get("/api/alerts/garbage").status_code, 400)
 
+    def test_alerts_sort_and_quick_filters(self):
+        base = self.ok(self.admin.get("/api/alerts?limit=500"))
+        n = base["total"]
+        self.assertEqual(sum(base["facets"]["cat"].values()), n)
+        self.assertEqual(sum(base["facets"]["group"].values()), n)
+        for key, field in (("rule", "rule"), ("group", "group")):
+            for d in ("asc", "desc"):
+                got = [x[field].lower() for x in self.ok(self.admin.get("/api/alerts?limit=500&sort=%s&dir=%s" % (key, d)))["items"]]
+                self.assertEqual(got, sorted(got, reverse=d == "desc"), (key, d))
+        for key in ("severity", "value", "since"):
+            self.assertEqual(self.ok(self.admin.get("/api/alerts?limit=500&sort=%s&dir=desc" % key))["total"], n)
+        for c, count in base["facets"]["cat"].items():
+            got = self.ok(self.admin.get("/api/alerts?limit=500&cat=%s" % c))
+            self.assertEqual(got["total"], count)
+            self.assertTrue(all(x["rule"].split("-")[0] == c for x in got["items"]))
+            self.assertEqual(got["facets"]["cat"], base["facets"]["cat"])       # a list does not narrow itself
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?cat=nope"))["total"], 0)
+        self.assertEqual(self.admin.get("/api/alerts?sort=labels").status_code, 400)
+        self.assertEqual(self.admin.get("/api/alerts?sort=rule&dir=up").status_code, 400)
+
     def test_events_and_logs(self):
         self.assertIsInstance(self.ok(self.admin.get("/api/events?limit=5")), list)
         self.assertEqual(self.admin.get("/api/logs?source=etc-passwd").status_code, 400)

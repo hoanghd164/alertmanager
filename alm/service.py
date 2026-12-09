@@ -562,8 +562,37 @@ def _alert_item(row, project, held, ack=None) -> Dict[str, Any]:
 # alerts / events
 # ======================================================================================
 
-def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=200, offset=0) -> Dict[str, Any]:
-    """state: firing|pending|nodata|closed|quiet|silenced|inhibited|all (default: everything except closed)."""
+ALERT_SORTS = ("severity", "rule", "group", "value", "since")
+
+
+def rule_category(rule_id: str) -> str:
+    """The first word of a rule id (net-rx-drop -> net): the same suggestion the Rules page offers."""
+    return str(rule_id).split("-")[0]
+
+
+def _sort_alerts(rows, key: str, descending: bool):
+    """Stable sort on top of the default order (so ties keep worst-first); rows without the value go last in both directions."""
+    def num(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if f == f else None
+    get = {"severity": lambda r: SEVERITIES.index(r["sev"]) if r["sev"] in SEVERITIES else None,
+           "rule": lambda r: r["rule_id"].lower(), "group": lambda r: r["grp"].lower(),
+           "value": lambda r: num(r["value"]), "since": lambda r: num(r["since"])}[key]
+    keyed = [(get(r), r) for r in rows]
+    have = sorted((p for p in keyed if p[0] is not None), key=lambda p: p[0], reverse=descending)
+    return [r for _, r in have] + [r for k, r in keyed if k is None]
+
+
+def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=200, offset=0, cat=None, sort=None, direction=None) -> Dict[str, Any]:
+    """state: firing|pending|nodata|closed|quiet|silenced|inhibited|all (default: everything except closed).
+    cat: first word of the rule id. sort: one of ALERT_SORTS (default: worst first, then newest); direction: asc|desc."""
+    if sort and sort not in ALERT_SORTS:
+        raise ServiceError("invalid", "sort must be one of: %s" % ", ".join(ALERT_SORTS))
+    if direction and direction not in ("asc", "desc"):
+        raise ServiceError("invalid", "dir must be asc or desc")
     db = ctx.try_db_ro()
     rows = _all_series(db) if db is not None else []
     project = ctx.project_or_none()
@@ -620,19 +649,33 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
         sel = [r for r in sel if r["sev"] == severity]
     if rule:
         sel = [r for r in sel if r["rule_id"] == rule]
-    if group:
-        sel = [r for r in sel if r["grp"] == group]
     if q:
         ql = str(q).lower()
         sel = [r for r in sel if ql in r["rule_id"].lower() or ql in titles.get(r["rule_id"], r["rule_id"]).lower() or ql in r["grp"].lower()
                or any(ql in str(k).lower() or ql in str(v).lower() for k, v in r["labels"].items())]
+    # quick-filter buttons: each list is counted with every OTHER filter applied, so a count is what a click would show
+    cats: Dict[str, int] = {}
+    groups: Dict[str, int] = {}
+    for r in sel:
+        c = rule_category(r["rule_id"])
+        if not group or r["grp"] == group:
+            cats[c] = cats.get(c, 0) + 1
+        if not cat or c == cat:
+            groups[r["grp"]] = groups.get(r["grp"], 0) + 1
+    if group:
+        sel = [r for r in sel if r["grp"] == group]
+    if cat:
+        sel = [r for r in sel if rule_category(r["rule_id"]) == cat]
     rank = {"firing": 0, "pending": 1, "nodata": 2, "closed": 3}
     sev_rank = {sv: i for i, sv in enumerate(reversed(SEVERITIES))}
     sel = sorted(sel, key=lambda r: (rank.get(r["state"], 9), sev_rank.get(r["sev"], 9), -(r["since"] or 0), r["rule_id"], r["grp"]))
+    if sort:
+        sel = _sort_alerts(sel, sort, direction == "desc")
     total = len(sel)
     limit = max(1, min(int(limit), 5000))
     offset = max(0, int(offset))
-    return {"total": total, "counts": counts, "items": [_alert_item(r, project, held, acks.get((r["rule_id"], r["grp"], r["skey"]))) for r in sel[offset:offset + limit]]}
+    return {"total": total, "counts": counts, "facets": {"cat": cats, "group": groups},
+            "items": [_alert_item(r, project, held, acks.get((r["rule_id"], r["grp"], r["skey"]))) for r in sel[offset:offset + limit]]}
 
 
 def _event_row(r) -> Dict[str, Any]:
