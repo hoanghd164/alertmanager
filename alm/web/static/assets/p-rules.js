@@ -32,13 +32,13 @@
     var rows = visible(); document.getElementById('cnt').textContent = T('{n} rules', { n: rows.length });
     if (!rows.length) return '<div class="empty"><div class="big">🗂️</div>' + T('No rules match.') + (isAdmin() ? ' <a href="#" id="emptynew">' + T('Create one') + '</a>' : '') + '</div>';
     var admin = isAdmin();
-    return table([admin ? '' : T('On'), T('Rule'), T('Type'), T('Query'), T('Groups'), T('Every / for'), T('State')].concat([[T('Actions'), 'act']]), rows.map(function (r) {
+    return table([admin ? '' : T('On'), T('Rule'), T('Type'), T('Query'), T('Groups'), T('Every / for / repeat'), T('State')].concat([[T('Actions'), 'act']]), rows.map(function (r) {
       var state = r.failing ? '<span class="badge b-warn">' + T('query failing') + '</span>' : r.firing ? '<span class="badge b-crit">' + T('{n} firing', { n: num(r.firing) }) + '</span>' : r.pending ? '<span class="badge b-info">' + T('{n} pending', { n: num(r.pending) }) + '</span>' : r.lint.length ? '<span class="badge b-warn">' + T('lint') + '</span>' : r.enable ? '<span class="badge b-ok">' + T('ok') + '</span>' : '<span class="badge b-gray">' + T('disabled') + '</span>';
       return { a: 'data-id="' + esc(r.id) + '"', s: r.enable ? '' : 'opacity:.6', c: [
         admin ? '<button class="switch ' + (r.enable ? 'on' : '') + '" data-sw="' + esc(r.id) + '" title="' + esc(T('Enable / disable')) + '" aria-label="' + esc(T('Enable / disable')) + '"></button>' : (r.enable ? '✔' : '—'),
         '<b>' + esc(r.title) + '</b><div class="muted mono" style="font-size:12px">' + esc(r.id) + (r.depends_on.length ? ' · ⛓ ' + esc(r.depends_on.join(',')) : '') + '</div>',
         '<span class="badge b-gray">' + esc(r.kind) + '</span>', '<span class="mono" style="display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(r.query) + '</span>',
-        '<span class="mono">' + esc(r.groups) + '</span>', esc(r.every + ' / ' + r['for']), state,
+        '<span class="mono">' + esc(r.groups) + '</span>', '<span style="white-space:nowrap">' + esc(r.every + ' / ' + r['for'] + ' / ' + (r.repeat || T('off'))) + '</span>', state,
         rowMenu([[T('Edit'), 'edit', '', 'rule'], [T('Simulate'), 'sim', '', 'zap']].concat(admin ? [[T('Send test…'), 'stest', '', 'send'], [T('Duplicate'), 'dup', '', 'copy'], [T('Delete'), 'del', 'del', 'x']] : []))] };
     }));
   }

@@ -901,6 +901,7 @@ def rules(ctx) -> List[Dict[str, Any]]:
         c = counts.get(r.id, {})
         out.append({"id": r.id, "title": r.title, "enable": r.enable, "kind": _rule_kind(r), "query": r.query, "groups": r.groups,
                     "every": fmt_duration(r.every_s), "every_s": r.every_s, "for": fmt_duration(r.for_s), "for_s": r.for_s,
+                    "repeat": fmt_duration(r.repeat_s) if r.repeat_s else "", "repeat_s": r.repeat_s,       # "" = no reminders
                     "file": r.file, "line": r.line, "firing": c.get("firing", 0), "pending": c.get("pending", 0),
                     "nodata": c.get("nodata", 0), "lint": lm.get(r.id, []), "depends_on": list(r.depends_on),
                     "failing": int(failing.get(r.id, 0)), "has_state": r.id in counts})

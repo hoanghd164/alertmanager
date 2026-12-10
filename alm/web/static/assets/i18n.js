@@ -221,7 +221,7 @@
 "Error": "Lỗi",
 "Error toast": "Toast lỗi",
 "Every": "Mỗi",
-"Every / for": "Mỗi / trong",
+"Every / for / repeat": "Mỗi / trong / nhắc lại",
 "Every cluster and Prometheus replica watched": "Mọi cluster và replica Prometheus đều được theo dõi",
 "Every rule": "Mọi rule",
 "Every series the engine tracks, with its state": "Mọi series engine đang theo dõi, kèm trạng thái",
