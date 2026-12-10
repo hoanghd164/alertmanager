@@ -257,6 +257,7 @@ var ICONS = {
       '<div class="main"><header class="top"><button class="iconbtn hamb" id="hamb" aria-label="Menu">' + icon('menu') + '</button>' +
       '<div class="grow"><h1>' + esc(cfg.title || '') + '</h1><div class="sub">' + esc(cfg.sub || '') + '</div></div>' +
       '<label class="search">' + icon('search') + '<input placeholder="' + esc(T('Search alerts…  ( / )')) + '" id="gsearch"><span class="pill" style="padding:1px 6px">/</span></label>' +
+      '<div class="bellwrap"><button class="iconbtn" id="bellbtn" title="' + esc(T('New alerts')) + '" aria-label="' + esc(T('New alerts')) + '" aria-expanded="false">' + icon('bell') + '<em class="bellnum" id="bellnum" hidden></em></button><div class="bellpanel" id="bellpanel" hidden></div></div>' +
       '<button class="iconbtn" id="langbtn" title="' + esc(T('Language')) + '" style="font-weight:700;font-size:12px">' + esc(window.I18N.lang.toUpperCase()) + '</button>' +
       '<button class="iconbtn" id="themebtn" title="' + esc(T('Theme')) + '"></button>' +
       '<button class="iconbtn" id="panelbtn" title="' + esc(T('Details / Docs / Live')) + '">' + icon('panel') + '</button></header></div>';
@@ -292,12 +293,72 @@ var ICONS = {
       if (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { e.preventDefault(); document.getElementById('gsearch').focus(); }
       if (e.key === 'Escape' && !document.querySelector('.hx.open')) closeAll();   /* an open help popover takes the first Escape (see closeQ): typed form data survives one press */
     });
+    startBell();
     // engine status in the sidebar card + firing count in the nav
     API.get('/api/status', null, { quiet: true }).then(function (s) {
       var eng = s.engine || {}, el = document.getElementById('engstat');
       el.innerHTML = '<span class="live"><i></i></span> <span>' + esc(eng.alive ? T('engine up {d} · loop {i}s', { d: fmtDur(eng.up_s), i: eng.interval || '?' }) : T('engine not running')) + '</span>';
       var n = (s.alerts && s.alerts.firing) || 0, c = document.getElementById('navcount'); if (c && n) { c.textContent = n; c.hidden = false; }
     }, function () { document.getElementById('engstat').innerHTML = '<span>' + T('status unavailable') + '</span>'; });
+  }
+
+  /* ---------------- notification bell ---------------- */
+  var BELL = { items: [], ids: {}, unread: 0, last: 0, newest: null };
+  var KIND_TEXT = { alert: 'New alert', band_up: 'Got worse', nodata: 'No data', flapping: 'Flapping', ds_group_down: 'Datasource group down' };
+  window.bellUnread = function (id) { return Object.prototype.hasOwnProperty.call(BELL.ids, id); };
+  function bellPaint(d, announce) {
+    BELL.items = d.items || []; BELL.unread = d.unread || 0; BELL.last = d.last || 0; BELL.ids = {};
+    (d.ids || []).forEach(function (i) { BELL.ids[i] = 1; });
+    var n = document.getElementById('bellnum'); n.hidden = !BELL.unread; n.textContent = BELL.unread > 99 ? '99+' : BELL.unread;
+    document.title = (BELL.unread ? '(' + (BELL.unread > 99 ? '99+' : BELL.unread) + ') ' : '') + document.title.replace(/^\(\d+\+?\) /, '');
+    var top = BELL.items.length ? BELL.items[0].event : 0;
+    if (announce && BELL.newest !== null && top > BELL.newest) {
+      var fresh = BELL.items.filter(function (a) { return a.event > BELL.newest; });
+      toast(T('{n} new alerts', { n: fresh.length }) + ' · ' + (fresh[0].rule || fresh[0].title) + ' · ' + fresh[0].group, 'err');
+    }
+    BELL.newest = Math.max(BELL.newest || 0, top);
+    if (!document.getElementById('bellpanel').hidden) bellList();
+    document.dispatchEvent(new CustomEvent('alm:bell'));
+  }
+  function bellList() {
+    var p = document.getElementById('bellpanel'), keep = p.querySelector('.bl'), pos = keep ? keep.scrollTop : 0;
+    p.innerHTML = '<div class="bellhead"><b>' + T('New alerts') + '</b><span class="badge b-gray">' + num(BELL.unread) + '</span><span class="grow"></span>' +
+      '<button class="btn sm" id="bellall"' + (BELL.unread ? '' : ' disabled') + '>' + icon('check') + ' ' + T('Mark all read') + '</button></div><div class="bl">' +
+      (BELL.items.length ? BELL.items.map(function (a, i) {
+        var lab = Object.keys(a.labels || {}).filter(function (k) { return /^(instance|host|hostname|device|osd|pool|name)$/.test(k); }).map(function (k) { return a.labels[k]; }).join(' · ');
+        return '<button type="button" class="bi sev-' + esc(a.severity || 'info') + '" data-i="' + i + '"><span class="bt"><b>' + esc(a.rule || a.title) + '</b><time>' + esc(fmtTs(a.ts, true)) + '</time></span>' +
+          '<span class="bs">' + esc(T(KIND_TEXT[a.kind] || a.kind)) + (a.severity ? ' · ' + esc(a.severity) : '') + ' · ' + esc(a.group) + (a.state === 'closed' ? ' · ✅ ' + esc(T('recovered')) : '') + '</span>' +
+          (lab ? '<span class="bs mono">' + esc(lab) + '</span>' : '') + '</button>';
+      }).join('') + (BELL.unread > BELL.items.length ? '<div class="empty">' + T('and {n} more', { n: num(BELL.unread - BELL.items.length) }) + '</div>' : '')
+        : '<div class="empty"><div class="big">🔔</div>' + T('Nothing new.') + '</div>') + '</div>';
+    hydrate(p); p.querySelector('.bl').scrollTop = pos;
+  }
+  function bellLoad() { return API.get('/api/bell', null, { quiet: true }).then(function (d) { bellPaint(d, true); }, function () { /* next poll */ }); }
+  function bellMark(body) { return API.post('/api/bell/read', body).then(function (d) { bellPaint(d, false); }, function () { /* toasted */ }); }
+  /* opening an alert from anywhere (table, drawer) counts as reading it */
+  window.bellSeen = function (id) {
+    var a = BELL.items.filter(function (x) { return x.id === id; })[0];
+    if (window.bellUnread(id)) bellMark({ id: id, event: a ? a.event : BELL.last });
+  };
+  function startBell() {
+    var btn = document.getElementById('bellbtn'), p = document.getElementById('bellpanel');
+    var show = function (on) { p.hidden = !on; btn.setAttribute('aria-expanded', on ? 'true' : 'false'); if (on) { bellList(); bellLoad(); } };
+    btn.onclick = function () { show(p.hidden); };
+    document.addEventListener('click', function (e) { if (!p.hidden && e.target.isConnected && !e.target.closest('.bellwrap')) show(false); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') show(false); });
+    p.onclick = function (e) {
+      if (e.target.closest('#bellall')) { bellMark({ all: true, upto: BELL.last }); return; }
+      var b = e.target.closest('[data-i]'); if (!b) return;
+      var a = BELL.items[+b.dataset.i];
+      var mark = function () { return bellMark({ id: a.id, event: a.event }); };
+      if (a.ds) { mark().then(function () { location.href = 'endpoints.html'; }); return; }
+      if (a.state === 'closed' || !window.openAlert) { mark(); return; }       // recovered: nothing left to open, the entry just goes away
+      show(false);
+      window.openAlert(a.id);                                                   // marks it read
+    };
+    bellLoad();
+    setInterval(function () { if (!document.hidden) bellLoad(); }, 20000);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) bellLoad(); });
   }
 
   var EV_ICON = { alert: '🔴', band_up: '🔥', band_down: '🟡', resolved: '✅', nodata: '❓', reminder: '🔔', flapping: '♻️', silenced: '🔇', inhibited: '⛔', audit: '📝', config_error: '❌' };

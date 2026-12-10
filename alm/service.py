@@ -685,6 +685,87 @@ def _event_row(r) -> Dict[str, Any]:
     return d
 
 
+# ---------------------------------------------------------------- notification bell (per user, display only)
+BELL_KINDS = ("alert", "band_up", "nodata", "flapping", "ds_group_down")
+BELL_SCAN = 3000                 # newest events looked at
+BELL_FIRST_S = 86400             # a user who never marked anything sees the last 24 h as unread
+BELL_SEEN_MAX = 2000
+
+
+def _bell_state(ctx, db, user) -> Tuple[int, Dict[str, int], int]:
+    """(everything up to this event id is read, {alert id: read up to event id}, newest event id)"""
+    last = int(db.q1("SELECT COALESCE(MAX(id),0) FROM events")[0])
+    st = _jl(db.get_meta("bell:%s" % user), {})
+    if "upto" in st:
+        upto = min(int(st["upto"]), last)              # never beyond the newest id (a recreated database starts again at 1)
+    else:
+        upto = int(db.q1("SELECT COALESCE(MAX(id),0) FROM events WHERE ts < ?", (ctx.now() - BELL_FIRST_S,))[0])
+    return upto, dict(st.get("seen") or {}), last
+
+
+def bell(ctx, user, limit=50) -> Dict[str, Any]:
+    """Alerts that are new for this user: one entry per alert (its latest event). Silenced, baseline-quiet and acknowledged ones never ring."""
+    db = ctx.try_db_ro()
+    if db is None:
+        return {"unread": 0, "items": [], "last": 0}
+    upto, seen, last = _bell_state(ctx, db, user)
+    marks = ",".join("?" * (len(BELL_KINDS) + 1))
+    rows = db.q("SELECT id,ts,kind,rule_id,grp,skey,severity,title,labels,value,receivers FROM events WHERE id>? AND kind IN (%s) "
+                "ORDER BY id DESC LIMIT ?" % marks, [upto] + list(BELL_KINDS) + ["silenced", BELL_SCAN])
+    found: Dict[str, Dict[str, Any]] = {}
+    muted = None
+    for r in reversed([dict(x) for x in rows]):
+        key = (r["rule_id"], r["grp"], r["skey"])
+        if r["kind"] == "silenced":                    # the engine writes it right before the event it muted
+            muted = (r["id"] + 1, key)
+            continue
+        if muted == (r["id"], key):
+            continue
+        if r["kind"] in ("alert", "band_up", "flapping") and not _jl(r["receivers"], []):
+            continue                                   # tracked silently (baseline / up_only)
+        ds = r["kind"] == "ds_group_down"
+        aid = "ds~~%s" % r["grp"] if ds else alert_id(*key)
+        if r["id"] <= int(seen.get(aid, 0)):
+            continue
+        found[aid] = {"id": aid, "event": r["id"], "ts": r["ts"], "kind": r["kind"], "rule": r["rule_id"], "group": r["grp"],
+                      "severity": r["severity"], "title": r["title"], "labels": _jl(r["labels"], {}), "value": r["value"], "key": key, "ds": ds}
+    if found:
+        acks = _live_acks(db, ctx.now())
+        state = {(s["rule_id"], s["grp"], s["skey"]): s["state"] for s in _all_series(db)}
+        for aid, it in list(found.items()):
+            key = it.pop("key")
+            if key in acks:
+                del found[aid]
+                continue
+            it["state"] = "" if it["ds"] else state.get(key, "closed")       # gone from the state table = recovered
+    items = sorted(found.values(), key=lambda x: -x["event"])
+    return {"unread": len(items), "items": items[:max(1, min(int(limit), 500))], "ids": [x["id"] for x in items], "last": last}
+
+
+def bell_read(ctx, user, alert=None, event=None, upto=None) -> None:
+    """Mark one alert (up to `event`) or everything up to `upto` as read for this user."""
+    def num(v, what):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise _err("invalid", "%s must be a non-negative event id" % what)
+        return v
+    if alert is None:
+        num(upto, "upto")
+    else:
+        num(event, "event")
+        if not isinstance(alert, str) or not alert or len(alert) > 2000:
+            raise _err("invalid", "id must be an alert id")
+    db = ctx.db_rw()
+    cur, seen, last = _bell_state(ctx, db, user)
+    if alert is None:
+        cur = max(cur, min(upto, last))
+    else:
+        seen[alert] = max(int(seen.get(alert, 0)), min(event, last))
+    seen = {k: v for k, v in seen.items() if v > cur}
+    if len(seen) > BELL_SEEN_MAX:
+        seen = dict(sorted(seen.items(), key=lambda kv: kv[1])[-BELL_SEEN_MAX:])
+    db.set_meta("bell:%s" % user, json.dumps({"upto": cur, "seen": seen}))
+
+
 def events(ctx, limit=100, kind=None, rule=None, group=None, before_id=None, since=None) -> List[Dict[str, Any]]:
     db = ctx.try_db_ro()
     if db is None:

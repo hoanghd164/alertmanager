@@ -133,6 +133,17 @@ table.t td { padding: 13px 12px; border-bottom: 1px solid var(--line); vertical-
 .thsort .arr { font-size: 10px; opacity: .45; } .thsort:hover, .thsort.on { color: var(--primary); } .thsort.on .arr { opacity: 1; }
 .facets { display: flex; flex-direction: column; gap: 8px; } .facets:empty { display: none; }
 .facet { display: flex; gap: 10px; align-items: baseline; } .facet > .lbl { flex: none; width: 76px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.bellwrap { position: relative; flex: none; }
+.bellnum { position: absolute; top: -5px; right: -6px; min-width: 19px; padding: 0 5px; border-radius: 99px; background: var(--crit); color: #fff; font-size: 11px; font-style: normal; font-weight: 700; line-height: 19px; }
+.bellpanel { position: absolute; right: 0; top: calc(100% + 8px); width: min(380px, calc(100vw - 24px)); background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 18px 50px rgba(3,16,48,.28); z-index: 60; overflow: hidden; }
+.bellpanel[hidden], .bellnum[hidden] { display: none; }
+.bellhead { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.bellpanel .bl { max-height: min(480px, 70vh); overflow-y: auto; }
+.bi { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; background: transparent; border: 0; border-left: 3px solid var(--primary); border-bottom: 1px solid var(--line); padding: 9px 13px; cursor: pointer; color: var(--text); font: inherit; }
+.bi:hover { background: var(--card-2); } .bi.sev-critical, .bi.sev-error { border-left-color: var(--crit); } .bi.sev-warning { border-left-color: #f79009; }
+.bi .bt { display: flex; justify-content: space-between; gap: 10px; } .bi time, .bi .bs { color: var(--muted); font-size: 12px; } .bi time { white-space: nowrap; } .bi .bs { overflow-wrap: anywhere; }
+.newtag { display: inline-block; background: var(--crit); color: #fff; border-radius: 6px; font-size: 10px; font-weight: 800; padding: 0 6px; vertical-align: middle; }
+@media (max-width: 760px) { .bellpanel { position: fixed; left: 12px; right: 12px; top: 64px; width: auto; } }
 .select.m-only { display: none; } @media (max-width: 760px) { .select.m-only { display: block; } }
 table.t tbody tr { cursor: pointer; transition: background .12s; } table.t tbody tr:hover { background: var(--card-2); }
 table.t tbody tr:last-child td { border-bottom: 0; }

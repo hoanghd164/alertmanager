@@ -43,7 +43,8 @@ STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "
 REVOKED = {}          # session ids ended by logout -> expiry (in memory; a web restart forgets them, the 12 h idle limit still applies)
 MUST_CHANGE_OK = ("/api/me", "/api/password", "/api/logout")
 # mutations any logged-in user may call (own account)
-SELF_SERVICE = ("/api/password", "/api/logout", "/api/rules/check-yaml", "/api/rules/lint")    # these only validate, never write
+SELF_SERVICE = ("/api/password", "/api/logout", "/api/rules/check-yaml", "/api/rules/lint",    # these only validate, never write
+                "/api/bell/read")                                                              # own read marks
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -662,6 +663,20 @@ def create_app(base=None, config_dir=None):
         return service.alerts(ctx, state=sparam("state"), severity=sparam("severity"), rule=sparam("rule"),
                               group=sparam("group"), q=sparam("q"), limit=iparam("limit", 200, 1, 500),
                               offset=iparam("offset", 0, 0, 1000000), cat=sparam("cat"), sort=sparam("sort"), direction=sparam("dir"))
+
+    @api("/api/bell")
+    def r_bell(ctx):
+        return service.bell(ctx, g.user["name"], limit=iparam("limit", 50, 1, 500))
+
+    @api("/api/bell/read", ("POST",), audited=False)
+    def r_bell_read(ctx):
+        """Own read marks only: {all: true, upto} or {id, event}. Any logged-in user."""
+        d = body()
+        if bfield(d, "all"):
+            service.bell_read(ctx, g.user["name"], upto=d.get("upto"))
+        else:
+            service.bell_read(ctx, g.user["name"], alert=d.get("id") or "", event=d.get("event"))
+        return service.bell(ctx, g.user["name"])
 
     @api("/api/alerts/silence", ("POST",))
     def r_alert_silence(ctx):

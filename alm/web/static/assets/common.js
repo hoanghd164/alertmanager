@@ -98,6 +98,7 @@
       } });
   };
   window.openAlert = function (id) {
+    if (window.bellSeen) window.bellSeen(id);
     openDrawer({ title: T('Alert'), details: skeleton(6, 1) });
     API.get('/api/alerts/' + API.enc(id)).then(function (a) {
       var d = '<div>' + alertBadge(a) + '</div><dl class="kv"><dt>' + T('Rule') + '</dt><dd>' + esc(a.rule) + '</dd><dt>' + T('Group') + '</dt><dd>' + esc(a.group) + '</dd><dt>' + T('Labels') + '</dt><dd>' + labelsHtml(a.labels, 12) +

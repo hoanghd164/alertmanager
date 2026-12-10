@@ -37,7 +37,7 @@
       var admin = isAdmin();
       var heads = (admin ? [['', 'sel-col']] : []).concat([head(T('Severity'), '', 'severity'), head(T('Rule'), '', 'rule'), head(T('Group'), '', 'group'), T('Series'), head(T('Value'), 'num', 'value'), head(T('Since'), '', 'since'), T('Receivers')]);
       return table(heads, r.items.map(function (a) {
-        var cells = [alertBadge(a), '<b>' + esc(a.rule) + '</b><div class="muted" style="font-size:12px">' + esc(a.title) + '</div>', esc(a.group), labelsHtml(a.labels, 3), '<b>' + esc(fmtVal(a.value)) + '</b>',
+        var cells = [alertBadge(a), '<b>' + esc(a.rule) + '</b>' + (window.bellUnread(a.id) ? ' <span class="newtag">' + T('NEW') + '</span>' : '') + '<div class="muted" style="font-size:12px">' + esc(a.title) + '</div>', esc(a.group), labelsHtml(a.labels, 3), '<b>' + esc(fmtVal(a.value)) + '</b>',
           '<span class="muted">' + esc(fmtTs(a.since)) + '</span>', (a.receivers || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') || '<span class="muted">—</span>'];
         if (admin) cells.unshift('<input type="checkbox" class="cb" data-sel="' + esc(a.id) + '" ' + (st.sel[a.id] ? 'checked' : '') + ' aria-label="' + esc(T('Select')) + '">');
         return { a: 'data-id="' + esc(a.id) + '"', c: cells };
@@ -118,6 +118,13 @@
         } });
     };
     setInterval(function () { if (!document.hidden && !document.querySelector('.modal.on')) go(); }, 30000);
+    /* the NEW tags follow the bell: redraw the tags only, without reloading the list */
+    document.addEventListener('alm:bell', function () {
+      document.querySelectorAll('#tbl tr[data-id]').forEach(function (tr) {
+        var tag = tr.querySelector('.newtag'), on = window.bellUnread(tr.dataset.id), b = tr.querySelector('td b');
+        if (!on && tag) tag.remove(); else if (on && !tag && b) b.insertAdjacentHTML('afterend', ' <span class="newtag">' + T('NEW') + '</span>');
+      });
+    });
     /* an alert was reset from its drawer: re-read the list now and again after one engine loop (the engine applies it on its next loop) */
     document.addEventListener('alm:alerts-changed', function () { go(); setTimeout(go, 35000); });
   } });

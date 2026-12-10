@@ -356,6 +356,40 @@ class Routes(Base):
         self.assertEqual(self.admin.get("/api/alerts?sort=labels").status_code, 400)
         self.assertEqual(self.admin.get("/api/alerts?sort=rule&dir=up").status_code, 400)
 
+    def test_bell_is_per_user_and_clears_only_when_read(self):
+        aid = self.ok(self.admin.get("/api/alerts?state=firing&limit=1"))["items"][0]["id"]
+        rule, skey, grp = aid.split("~", 2)
+        db, now = self.env.db, self.env.clock.now()
+
+        def ev(kind, sk, receivers='["ops"]', message=""):
+            db.add_events([(now, kind, rule, grp, sk, "critical", "t", message, "{}", 1.0, receivers)])
+        base = self.ok(self.admin.get("/api/bell"))
+        self.ok(self.admin.post("/api/bell/read", json={"all": True, "upto": base["last"]}))
+        self.assertEqual(self.ok(self.admin.get("/api/bell"))["unread"], 0)
+        ev("alert", skey)
+        ev("silenced", "muted-one", message="alert muted by x")
+        ev("alert", "muted-one")                                          # silenced: never rings
+        ev("alert", "baseline-one", receivers="[]")                       # tracked silently
+        ev("resolved", "other")
+        ev("alert", "second")
+        got = self.ok(self.admin.get("/api/bell"))
+        self.assertEqual(got["unread"], 2)
+        self.assertEqual([x["state"] for x in got["items"]], ["closed", "firing"])      # newest first; no series = recovered
+        one = got["items"][1]
+        left = self.ok(self.admin.post("/api/bell/read", json={"id": one["id"], "event": one["event"]}))
+        self.assertEqual(left["unread"], 1)
+        ev("band_up", skey)                                               # the read one got worse: rings again
+        got = self.ok(self.admin.get("/api/bell"))
+        self.assertEqual(got["unread"], 2)
+        self.assertEqual(got["items"][0]["kind"], "band_up")
+        v = self.viewer()                                                 # own marks; a viewer may mark read
+        self.assertGreaterEqual(self.ok(v.get("/api/bell"))["unread"], 2)
+        self.ok(v.post("/api/bell/read", json={"all": True, "upto": got["last"]}))
+        self.assertEqual(self.ok(v.get("/api/bell"))["unread"], 0)
+        self.assertEqual(self.ok(self.admin.get("/api/bell"))["unread"], 2)
+        for bad in ({"all": True}, {"all": True, "upto": -1}, {"id": "", "event": 1}, {"id": aid, "event": "1"}):
+            self.assertEqual(self.admin.post("/api/bell/read", json=bad).status_code, 400, bad)
+
     def test_events_and_logs(self):
         self.assertIsInstance(self.ok(self.admin.get("/api/events?limit=5")), list)
         self.assertEqual(self.admin.get("/api/logs?source=etc-passwd").status_code, 400)
