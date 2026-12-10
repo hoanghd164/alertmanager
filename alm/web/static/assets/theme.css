@@ -250,7 +250,7 @@ mark { background: #ffe58a; color: #000; border-radius: 3px; padding: 0 1px; }
 .modal { max-height: calc(100vh - 32px); overflow: auto; }
 .modal.wide { width: min(1080px, calc(100vw - 32px)); }
 .rowact { display: inline-flex; gap: 6px; } .rowact .iconbtn.del:hover { color: var(--crit); border-color: var(--crit); }
-td.act, th.act, table.t th.act { text-align: right; white-space: nowrap; }  /* `table.t th` sets left: the header needs the stronger selector */
+td.act, th.act { text-align: left; white-space: nowrap; }      /* header and buttons line up on the left, like every other column */
 .split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .erow { display: grid; gap: 8px; align-items: center; margin-bottom: 8px; } .erow input, .erow select { height: 36px; }
 .lint { display: flex; flex-direction: column; gap: 8px; } .lint .it { display: flex; gap: 8px; font-size: 13px; padding: 8px 10px; border-radius: 9px; }
