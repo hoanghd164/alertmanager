@@ -324,7 +324,8 @@
             : T('The level changed at {v} because the rule was edited at {t} ({c}).', info);
         }
       });
-      var m = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(d.rule) + (labs ? ' \u00b7 ' + esc(labs) : '') + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+      var m = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(d.rule) + (labs ? ' \u00b7 ' + esc(labs) : '') + '</h3>' +
+        (d.need ? '<a class="btn sm" style="margin-right:8px" href="rules.html?edit=' + API.enc(d.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a>' : '') + '<button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
         '<div class="muted">' + T('Group') + ' ' + esc(d.group) + (d.for_s ? ' \u00b7 every ' + esc(fmtDur(d.every_s)) + ' \u00b7 for ' + esc(fmtDur(d.for_s)) : '') + '</div>' +
         (d.episodes.length > 1 ? '<div style="margin-top:10px"><select class="select" id="tlep" aria-label="' + esc(T('Episode')) + '">' + d.episodes.map(function (e) { return '<option value="' + e + '"' + (Math.abs(e - d.episode) < 0.001 ? ' selected' : '') + '>' + T('Episode from {t}', { t: esc(fmtTs(e)) }) + '</option>'; }).join('') + '</select></div>' : '') +
         '<div class="tl-kpis">' + kpi(T('Started'), fmtTs(d.episode) + (first ? ' \u00b7 ' + val(d, first.value) : '')) + (peak !== null ? kpi(T('Worst'), val(d, peak)) : '') +
