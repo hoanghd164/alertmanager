@@ -86,6 +86,7 @@
 "New alerts": "Alert mới",
 "Mark all read": "Đánh dấu đã đọc hết",
 "Mark {n} read": "Đọc {n} mục này",
+"Unresolved": "Chưa hồi phục",
 "New alert": "Alert mới",
 "Got worse": "Nặng hơn",
 "Datasource group down": "Mất cả group datasource",

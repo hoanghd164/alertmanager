@@ -687,7 +687,7 @@ def _event_row(r) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- notification bell (per user, display only)
 BELL_KINDS = ("alert", "band_up", "nodata", "flapping", "ds_group_down", "resolved")
-BELL_SHOW = ("all", "critical", "warning", "info", "nodata", "resolved")
+BELL_SHOW = ("all", "active", "critical", "warning", "info", "nodata", "resolved")
 BELL_SCAN = 3000                 # newest events looked at
 BELL_FIRST_S = 86400             # a user who never marked anything sees the last 24 h as unread
 BELL_SEEN_MAX = 2000
@@ -702,6 +702,15 @@ def _bell_state(ctx, db, user) -> Tuple[int, Dict[str, int], int]:
     else:
         upto = int(db.q1("SELECT COALESCE(MAX(id),0) FROM events WHERE ts < ?", (ctx.now() - BELL_FIRST_S,))[0])
     return upto, dict(st.get("seen") or {}), last
+
+
+def _bell_match(item, show) -> bool:
+    """`active` = still a problem: no Resolved entry and the series has not recovered."""
+    if show == "all":
+        return True
+    if show == "active":
+        return item["category"] != "resolved" and item["state"] != "closed"
+    return item["category"] == show
 
 
 def _bell_category(item) -> str:
@@ -768,7 +777,8 @@ def bell(ctx, user, limit=50, show=None) -> Dict[str, Any]:
     counts: Dict[str, int] = {}
     for it in items:
         counts[it["category"]] = counts.get(it["category"], 0) + 1
-    sel = items if show == "all" else [x for x in items if x["category"] == show]
+    counts["active"] = sum(1 for x in items if _bell_match(x, "active"))
+    sel = [x for x in items if _bell_match(x, show)]
     return {"unread": len(items), "items": sel[:max(1, min(int(limit), 500))], "ids": [x["id"] for x in items], "last": last,
             "counts": counts, "matched": len(sel)}
 
@@ -792,7 +802,7 @@ def bell_read(ctx, user, alert=None, event=None, upto=None, show=None) -> None:
         cur = max(cur, min(upto, last))
     elif alert is None:                                # one category: the others stay unread
         for it in _bell_entries(ctx, db, user)[0]:
-            if it["category"] == show and it["event"] <= upto:
+            if _bell_match(it, show) and it["event"] <= upto:
                 seen[it["id"]] = it["event"]
     else:
         seen[alert] = max(int(seen.get(alert, 0)), min(event, last))

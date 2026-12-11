@@ -305,7 +305,7 @@ var ICONS = {
   /* ---------------- notification bell ---------------- */
   var BELL = { items: [], ids: {}, unread: 0, last: 0, newest: null, show: 'all', counts: {}, matched: 0 };      // show: not remembered, every page opens on All
   var KIND_TEXT = { alert: 'New alert', band_up: 'Got worse', nodata: 'No data', flapping: 'Flapping', ds_group_down: 'Datasource group down', resolved: 'Resolved' };
-  var SHOWS = [['all', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['info', 'Info'], ['nodata', 'No data'], ['resolved', 'Resolved']];
+  var SHOWS = [['all', 'All'], ['active', 'Unresolved'], ['critical', 'Critical'], ['warning', 'Warning'], ['info', 'Info'], ['nodata', 'No data'], ['resolved', 'Resolved']];
   var BELL_REQ = 0;      // only the newest answer is painted: a slow poll must not undo a click
   window.bellUnread = function (id) { return Object.prototype.hasOwnProperty.call(BELL.ids, id); };
   function bellPaint(d, announce) {
@@ -327,7 +327,7 @@ var ICONS = {
     var p = document.getElementById('bellpanel'), keep = p.querySelector('.bl'), pos = keep ? keep.scrollTop : 0;
     p.innerHTML = '<div class="bellhead"><b>' + T('New alerts') + '</b><span class="badge b-gray">' + num(BELL.unread) + '</span><span class="grow"></span>' +
       '<button class="btn sm" id="bellall"' + (BELL.matched ? '' : ' disabled') + '>' + icon('check') + ' ' + (BELL.show === 'all' ? T('Mark all read') : T('Mark {n} read', { n: num(BELL.matched) })) + '</button></div>' +
-      '<div class="chips bellshow">' + SHOWS.filter(function (s) { return s[0] === 'all' || s[0] === 'resolved' || s[0] === BELL.show || BELL.counts[s[0]]; }).map(function (s) {
+      '<div class="chips bellshow">' + SHOWS.filter(function (s) { return s[0] === 'all' || s[0] === 'active' || s[0] === 'resolved' ||s[0] === BELL.show || BELL.counts[s[0]]; }).map(function (s) {
         return '<button type="button" class="chip sm ' + (BELL.show === s[0] ? 'on' : '') + '" data-show="' + s[0] + '">' + esc(T(s[1])) + ' <span class="n">' + num(s[0] === 'all' ? BELL.unread : BELL.counts[s[0]] || 0) + '</span></button>';
       }).join('') + '</div><div class="bl">' +
       (BELL.items.length ? BELL.items.map(function (a, i) {

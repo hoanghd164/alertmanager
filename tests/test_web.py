@@ -376,7 +376,9 @@ class Routes(Base):
         self.assertEqual(got["unread"], 3)
         self.assertEqual([x["category"] for x in got["items"]], ["critical", "resolved", "critical"])      # newest first
         self.assertEqual([x["state"] for x in got["items"]], ["closed", "closed", "firing"])              # no series = recovered
-        self.assertEqual(got["counts"], {"critical": 2, "resolved": 1})
+        self.assertEqual(got["counts"], {"critical": 2, "resolved": 1, "active": 1})
+        act = self.ok(self.admin.get("/api/bell?show=active"))             # not the Resolved entry, not the recovered one
+        self.assertEqual([(x["kind"], x["state"]) for x in act["items"]], [("alert", "firing")])
         res = self.ok(self.admin.get("/api/bell?show=resolved"))
         self.assertEqual((res["unread"], res["matched"], [x["kind"] for x in res["items"]]), (3, 1, ["resolved"]))
         self.assertEqual(self.admin.get("/api/bell?show=everything").status_code, 400)
