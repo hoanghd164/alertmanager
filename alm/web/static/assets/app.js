@@ -367,7 +367,8 @@ var ICONS = {
       var a = BELL.items[+b.dataset.i];
       var mark = function () { return bellMark({ id: a.id, event: a.event }); };
       if (a.ds) { mark().then(function () { location.href = 'endpoints.html'; }); return; }
-      if (a.state === 'closed' || !window.openAlert) { mark(); return; }       // recovered: nothing left to open, the entry just goes away
+      if (a.state === 'closed' && window.openTimeline) { mark(); show(false); window.openTimeline(a.id); return; }     // recovered: its timeline is kept for a while
+      if (!window.openAlert) { mark(); return; }
       show(false);
       window.openAlert(a.id);                                                   // marks it read
     };

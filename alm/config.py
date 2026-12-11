@@ -100,6 +100,8 @@ def default_settings() -> Dict[str, Any]:
         "interval": 30,
         # on the first evaluation of (rule, group) existing alerts are recorded silently when true
         "startup": {"silence_existing": True},
+        # how long the step-by-step timeline of an alert is kept after it resolved (0 = delete right away, up to 90d)
+        "timeline_keep": "7d",
         # which band changes of an open alert are announced: up_only | improving | both
         "notify_band_change": "up_only",
         # flapping protection: reopen counting window, reopens before muting, mute duration (seconds)
@@ -1262,6 +1264,13 @@ def _validate_settings(s, errs):
             s[sect] = {}
     num("interval", 1)
     boolean("startup.silence_existing")
+    keep = get("timeline_keep")
+    if keep is not None:
+        try:
+            if isinstance(keep, bool) or not 0 <= _pdur(keep, 0) <= 90 * 86400:
+                raise ValueError("must be between 0 and 90d")
+        except ValueError as e:
+            errs.append("main.yml: default.timeline_keep: %s" % e)
     enum("notify_band_change", BAND_MODES)
     for k in ("window_seconds", "max_reopens", "mute_seconds"):
         num("flapping." + k, 0, True)

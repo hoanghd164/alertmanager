@@ -399,6 +399,49 @@ class Routes(Base):
         for bad in ({"all": True}, {"all": True, "upto": -1}, {"id": "", "event": 1}, {"id": aid, "event": "1"}):
             self.assertEqual(self.admin.post("/api/bell/read", json=bad).status_code, 400, bad)
 
+    def test_alert_timeline_records_confirmed_and_ignored_steps(self):
+        host = "tl-host"
+        def feed(value, loops):
+            self.env.ds.data[("G1", "disk_used")] = [({"host": host, "job": "n"}, value)] if value is not None else []
+            self.env.tick(loops)
+        feed(85.0, 8)                                           # crosses 70 and stays: pending, then firing (rule: 70 warning, 90 critical)
+        aid = [x["id"] for x in self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))["items"] if x["labels"].get("host") == host][0]
+        url = "/api/alerts/%s/timeline" % aid.replace("~", "%7E")
+        feed(95.0, 1)                                           # a higher level that does not last
+        feed(85.0, 2)
+        feed(10.0, 1)                                           # looks recovered, but not for long enough
+        feed(85.0, 2)
+        d = self.ok(self.admin.get(url))
+        kinds = [s["kind"] for s in d["steps"]]
+        self.assertEqual((d["open"], d["full"], kinds[:2]), (True, True, ["start", "fired"]))
+        for k in ("try", "try_cancel", "recovering", "recover_cancel"):
+            self.assertIn(k, kinds)
+        self.assertEqual([s["msg"] for s in d["steps"] if s["kind"] in ("try_cancel", "recover_cancel")], ["", ""])
+        self.assertEqual(d["levels"][0]["value"], 70.0)
+        self.assertGreaterEqual(d["sent"], 1)
+        self.assertEqual(self.viewer().get(url).status_code, 200)
+        v = self.ok(self.admin.get(url.replace("/timeline", "/values")))                # no real Prometheus here: an error, never a 5xx
+        self.assertEqual(v["points"], [])
+        answer = {"data": {"result": [{"metric": {"host": "other"}, "values": [[1, "1"]]},
+                                      {"metric": {"host": host}, "values": [[10, "71.5"], [40, "NaN"], [70, "96"]]}]}, "error": None}
+        with mock.patch.object(service, "query_api_run", return_value=answer) as run:
+            v = self.ok(self.admin.get(url.replace("/timeline", "/values")))
+        self.assertEqual(v["points"], [[10.0, 71.5], [70.0, 96.0]])                    # only this series, only finite values
+        args = run.call_args[0][2]
+        self.assertIn('host="%s"' % host, args["query"])
+        self.assertEqual((run.call_args[0][1], args["group"]), ("query_range", "G1"))
+        feed(10.0, 12)                                          # resolved
+        d = self.ok(self.admin.get(url))
+        self.assertEqual((d["open"], d["state"], d["steps"][-1]["kind"]), (False, "resolved", "resolved"))
+        self.env.db.prune_traces(self.env.clock.now() + 8 * 86400, 7 * 86400)            # older than timeline_keep
+        self.assertEqual(self.env.db.traces(*self._split(aid)), [])
+        self.assertEqual(self.admin.get("/api/alerts/x~y~z/timeline").status_code, 404)
+
+    @staticmethod
+    def _split(aid):
+        rule, skey, grp = aid.split("~", 2)
+        return rule, grp, skey
+
     def test_events_and_logs(self):
         self.assertIsInstance(self.ok(self.admin.get("/api/events?limit=5")), list)
         self.assertEqual(self.admin.get("/api/logs?source=etc-passwd").status_code, 400)

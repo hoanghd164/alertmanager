@@ -917,6 +917,114 @@ def alert(ctx, id) -> Dict[str, Any]:
     return out
 
 
+# ---------------------------------------------------------------- the timeline of one alert (recorded by the engine, alm/trace.py)
+_EVENT_AS_TRACE = {"alert": "fired", "band_up": "level", "band_down": "level", "improving": "level", "nodata": "nodata", "resolved": "resolved",
+                   "reminder": "notice", "flapping": "fired"}
+
+
+def _timeline_source(ctx, id, episode):
+    """(rule_id, grp, skey, series row or None, labels, trace rows, episodes newest first, chosen episode)"""
+    rule_id, grp, skey = split_alert_id(id)
+    db = ctx.db_ro()
+    r = db.q1("SELECT * FROM series WHERE rule_id=? AND grp=? AND skey=?", (rule_id, grp, skey))
+    row = dict(r) if r else None
+    rows = db.traces(rule_id, grp, skey)
+    labels = _jl(row["labels"], {}) if row else None
+    if labels is None:
+        e = db.q1("SELECT labels FROM events WHERE rule_id=? AND grp=? AND skey=? AND labels IS NOT NULL ORDER BY id DESC LIMIT 1", (rule_id, grp, skey))
+        labels = _jl(e["labels"], {}) if e else {}
+    open_since = row["since"] if row and row["state"] in ("firing", "nodata") else None
+    episodes = {x["episode"] for x in rows}
+    if open_since is not None:
+        episodes.add(open_since)
+    episodes = sorted(episodes, reverse=True)
+    if not episodes:
+        raise _err("not_found", "no timeline for alert %s (not firing, or older than timeline_keep)" % id)
+    chosen = episodes[0]
+    if episode not in (None, ""):
+        try:
+            want = float(episode)
+        except (TypeError, ValueError):
+            raise _err("invalid", "episode must be a number")
+        chosen = next((x for x in episodes if abs(x - want) < 0.001), None)
+        if chosen is None:
+            raise _err("not_found", "episode not found")
+    return rule_id, grp, skey, row, labels, rows, episodes, chosen
+
+
+def alert_timeline(ctx, id, episode=None) -> Dict[str, Any]:
+    """Steps of one episode, oldest first. An episode that predates the recording is rebuilt from the events table (confirmed steps only)."""
+    rule_id, grp, skey, row, labels, rows, episodes, chosen = _timeline_source(ctx, id, episode)
+    mine = [x for x in rows if abs(x["episode"] - chosen) < 0.001]
+    steps = [{k: x[k] for k in ("ts", "kind", "value", "band", "sev", "n", "need", "msg")} for x in mine]
+    full = any(x["kind"] == "start" for x in mine)
+    if not full:                                          # opened before this version (or trimmed): fill in from the events
+        newer = min([x for x in episodes if x > chosen], default=None)
+        have = min([s["ts"] for s in steps], default=None)
+        end = have if have is not None else newer
+        old = ctx.db_ro().q("SELECT ts,kind,value,severity,receivers FROM events WHERE rule_id=? AND grp=? AND skey=? AND ts>=? ORDER BY id LIMIT 500",
+                            (rule_id, grp, skey, chosen - 1))
+        past = [{"ts": e["ts"], "kind": _EVENT_AS_TRACE[e["kind"]], "value": e["value"], "band": "", "sev": e["severity"] or "", "n": 0, "need": 0,
+                 "msg": e["kind"] if _jl(e["receivers"], []) and e["kind"] != "band_down" else ""}
+                for e in old if e["kind"] in _EVENT_AS_TRACE and (end is None or e["ts"] < end - 0.5)]
+        steps = past + steps
+    project = ctx.project_or_none()
+    rule = project.rule(rule_id) if project is not None else None
+    now = ctx.now()
+    done = next((s["ts"] for s in reversed(steps) if s["kind"] == "resolved"), None)
+    is_open = row is not None and row["state"] in ("firing", "nodata") and abs((row["since"] or 0) - chosen) < 0.001
+    out: Dict[str, Any] = {
+        "id": alert_id(rule_id, grp, skey), "rule": rule_id, "group": grp, "labels": labels, "episode": chosen, "episodes": episodes,
+        "open": is_open, "state": row["state"] if is_open else "resolved", "ended": None if is_open else done, "now": now, "full": full,
+        "value": row["value"] if is_open else (steps[-1]["value"] if steps else None), "severity": row["sev"] if is_open else "",
+        "steps": steps, "sent": sum(1 for s in steps if s["msg"]), "title": rule_id, "unit": "", "kind": "levels", "levels": [], "states": {},
+        "need": 0, "every_s": 0, "for_s": 0, "when": ">="}
+    if rule is not None:
+        out.update({"title": rule.title, "unit": getattr(rule, "unit", "") or "", "kind": _rule_kind(rule), "every_s": rule.every_s, "for_s": rule.for_s,
+                    "when": getattr(rule, "when", ">=") or ">=", "need": max(1, -(-rule.for_s // max(rule.every_s, 1)))})
+        for b in rule.bands:
+            band = list(b)
+            if out["kind"] == "levels":
+                try:
+                    out["levels"].append({"value": float(band[0]), "sev": band[1]})
+                except (TypeError, ValueError):
+                    pass
+            else:
+                out["states"][str(band[0])] = band[2] if len(band) > 2 and band[2] else str(band[0])
+    return out
+
+
+def alert_values(ctx, id, episode=None) -> Dict[str, Any]:
+    """The rule's query for THIS series over the episode, asked from Prometheus now (nothing is stored). Best effort: -> {points, error}."""
+    rule_id, grp, skey, row, labels, rows, episodes, chosen = _timeline_source(ctx, id, episode)
+    rule = _rule_or_404(ctx, rule_id)
+    ended = next((x["ts"] for x in reversed(rows) if x["kind"] == "resolved" and abs(x["episode"] - chosen) < 0.001), None)
+    end = min(ctx.now(), ended + max(rule.for_s, 300)) if ended else ctx.now()
+    start = chosen - max(2 * rule.for_s, 900)
+    start = max(start, end - queryapi.MAX_RANGE_S)
+    step = max(float(rule.every_s or 30), float(math.ceil((end - start) / 300.0)))
+    labels = {k: v for k, v in labels.items() if k not in ("__name__", "datasource_group")}
+    try:
+        q = rule.query
+        for k, v in sorted(labels.items()):
+            q = promql_add_matcher(q, str(k), "=", str(v))["query"]
+        res = query_api_run(ctx, "query_range", {"query": q, "group": grp, "start": start, "end": end, "step": step, "limit": 20})
+    except ServiceError as e:
+        return {"points": [], "error": e.message, "start": start, "end": end}
+    data = res.get("data")
+    found = data.get("result", []) if isinstance(data, dict) else []
+    mine = [x for x in found if isinstance(x, dict) and all(labels.get(k, v) == v for k, v in (x.get("metric") or {}).items() if k != "__name__")]
+    points = []
+    for ts, v in (mine[0].get("values") or [] if mine else []):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f):
+            points.append([float(ts), f])
+    return {"points": points, "error": res.get("error"), "start": start, "end": end}
+
+
 # ======================================================================================
 # rules
 # ======================================================================================
@@ -3757,6 +3865,7 @@ def config_reset(ctx, dry=True) -> Dict[str, Any]:
         try:
             db = ctx.db_rw()
             db.x("DELETE FROM series")
+            db.x("DELETE FROM traces")
             db.prune_acks()
             db.x("DELETE FROM baseline")
             res["state_cleared"] = True

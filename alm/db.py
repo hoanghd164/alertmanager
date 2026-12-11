@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS silences(
 CREATE TABLE IF NOT EXISTS acks(
   id TEXT PRIMARY KEY, since REAL, reason TEXT, created_by TEXT, created REAL, until REAL,
   rule_id TEXT, grp TEXT, skey TEXT, sev TEXT);
+CREATE TABLE IF NOT EXISTS traces(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, rule_id TEXT, grp TEXT, skey TEXT, episode REAL, kind TEXT, value REAL,
+  band TEXT, sev TEXT, n INT, need INT, msg TEXT, ended REAL);
+CREATE INDEX IF NOT EXISTS traces_key ON traces(rule_id, grp, skey, episode);
+CREATE INDEX IF NOT EXISTS traces_ended ON traces(ended);
 CREATE TABLE IF NOT EXISTS control(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, args TEXT, status TEXT, result TEXT, done_ts REAL);
 CREATE TABLE IF NOT EXISTS loops(
@@ -410,6 +415,36 @@ class Db(object):
         raise RuntimeError("no free silence id")
 
     # ------------------------------------------------------------ acknowledgements (a display mark only: the engine ignores them)
+    # ------------------------------------------------------------ alert timelines (see alm/trace.py)
+    TRACE_MAX_ROWS = 500                 # per episode: a series that bounces for weeks must not grow without limit
+
+    def add_traces(self, rows):
+        rows = list(rows)
+        if rows:
+            self._tx(lambda c: c.executemany("INSERT INTO traces(ts,rule_id,grp,skey,episode,kind,value,band,sev,n,need,msg,ended) "
+                                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows))
+
+    def traces(self, rule_id, grp, skey):
+        try:
+            return [dict(r) for r in self.q("SELECT * FROM traces WHERE rule_id=? AND grp=? AND skey=? ORDER BY id", (rule_id, grp, skey))]
+        except sqlite3.OperationalError:                      # a read-only open of a database the new code has not upgraded yet
+            return []
+
+    def prune_traces(self, now, keep_s):
+        """Close the episodes that are over (recovered, reset, rule gone), then drop those that ended more than keep_s ago.
+        An open alert is never touched, however old it is."""
+        self.x("UPDATE traces SET ended=? WHERE ended=0 AND NOT EXISTS (SELECT 1 FROM series s WHERE s.rule_id=traces.rule_id "
+               "AND s.grp=traces.grp AND s.skey=traces.skey AND s.state!='closed' AND ABS(s.since-traces.episode)<0.001)", (now,))
+        self.x("DELETE FROM traces WHERE ended>0 AND ended<=?", (now - keep_s,))
+
+    def trim_traces(self):
+        """Keep the first rows (how it started) and the newest ones of an oversized episode."""
+        for r in self.q("SELECT rule_id,grp,skey,episode FROM traces GROUP BY rule_id,grp,skey,episode HAVING COUNT(*)>?", (self.TRACE_MAX_ROWS,)):
+            key = (r["rule_id"], r["grp"], r["skey"], r["episode"])
+            where = "rule_id=? AND grp=? AND skey=? AND episode=?"
+            self.x("DELETE FROM traces WHERE %s AND kind NOT IN ('start','fired') AND id NOT IN (SELECT id FROM traces WHERE %s ORDER BY id DESC LIMIT ?)"
+                   % (where, where), key + key + (self.TRACE_MAX_ROWS,))
+
     def acks(self):
         try:
             return [dict(r) for r in self.q("SELECT * FROM acks")]

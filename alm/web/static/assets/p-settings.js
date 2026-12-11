@@ -6,6 +6,7 @@
   /* [path, label, description, type] ; type: num | sw | text | list | [options] */
   var SECS = [
     ['engine', T('Engine'), [['interval', T('Loop interval (s)'), T('How often rules are evaluated. Use your scrape interval or more.'), 'num'], ['startup.silence_existing', T('Silence existing on first run'), T('Conditions already bad when the state is empty are recorded, not announced.'), 'sw'],
+      ['timeline_keep', T('Keep timeline after resolve'), T('Step-by-step history of an alert. 0 = delete when resolved; at most 90d. Open alerts are always kept.'), 'text'],
       ['notify_band_change', T('Band step-down notices'), T('up_only = silent when a band improves; improving = send "Improving"; both = send again.'), ['up_only', 'improving', 'both']]]],
     ['spam', T('Anti-spam'), [['digest.threshold', T('Digest threshold'), T('More than N messages of one kind in a loop become one digest. 0 = off.'), 'num'], ['digest.max_items', T('Digest lines'), T('Lines listed in a digest.'), 'num'],
       ['flapping.window_seconds', T('Flapping window (s)'), T('Failing again within this time after Resolved counts as a reopen.'), 'num'], ['flapping.max_reopens', T('Max reopens'), T('Reopens before the series is muted.'), 'num'], ['flapping.mute_seconds', T('Mute time (s)'), T('How long a flapping series stays muted.'), 'num']]],
@@ -92,7 +93,8 @@
     "logging.levels": T("Pick the kinds of lines that are written to the log file: debug (fine detail), info (normal activity such as messages sent), warning (something odd but handled), error (something failed), critical (the engine cannot continue). All = every kind. Only the picked kinds are written, so leaving out info keeps the file small but hides normal activity. At least one must stay selected."),
     "logging.rotate": T("size: rotate when the file reaches \"Max size\" and keep \"Files kept\" old files. daily: new file each day. none: never rotate (the file grows forever)."),
     "healthcheck.enable": T("Sends a \"still running\" message with counts at the times below, so silence can be told apart from a dead engine. Pair it with an external check if you need to know the whole host is down."),
-    "healthcheck.schedules": T("Daily times in HH:MM, comma separated, for example 08:00, 23:00.")
+    "healthcheck.schedules": T("Daily times in HH:MM, comma separated, for example 08:00, 23:00."),
+    "timeline_keep": T("Click an alert to see how it developed: first bad value, every confirmed level change, and the changes that did not last long enough to count. This is how long that history stays after the alert resolved. Durations such as 1d, 7d, 30d; 0 deletes it within a minute of resolving.")
   };
   function keyOf(p) { return p.charAt(0) === '#' ? 'projects.yml › web.' + p.slice(1) : 'main.yml › default.' + p; }
   function sec(id, ttl, rows) {

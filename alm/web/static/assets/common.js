@@ -107,9 +107,10 @@
         (a.held_by ? '<dt>' + T('Held by') + '</dt><dd>' + esc(a.held_by) + '</dd>' : '') +
         (a.ack ? '<dt>' + T('Acknowledged') + '</dt><dd>' + esc(a.ack.by) + ' · ' + esc(fmtTs(a.ack.ts)) + (a.ack.until ? ' · ' + T('until {t}', { t: esc(fmtTs(a.ack.until)) }) : '') + '<div class="muted">' + esc(a.ack.reason) + '</div></dd>' : '') + '</dl>';
       if (isAdmin()) d += '<div class="sec-title">' + T('Actions') + '</div><div class="row" style="flex-wrap:wrap"><button class="btn sm" id="dsil">' + icon('mute') + ' ' + T('Silence 1h') + '</button><button class="btn sm" id="dack">' + icon('check') + ' ' + (a.ack ? T('Remove acknowledgement') : T('Acknowledge…')) + '</button><button class="btn sm" id="dtest">' + icon('send') + ' ' + T('Send test') + '</button><button class="btn sm" id="dquery">' + icon('zap') + ' ' + T('Show query') + '</button><button class="btn sm" id="dreset" style="color:var(--crit)">' + icon('refresh') + ' ' + T('Reset alert') + '</button><a class="btn sm" href="rules.html?edit=' + API.enc(a.rule) + '">' + icon('rule') + ' ' + T('Open rule') + '</a></div>';
-      d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
+      d += '<div class="sec-title">' + T('Timeline') + '</div><div class="feed" id="tlmini">' + ((a.timeline || []).map(eventItem).join('') || '<span class="muted">' + T('No events.') + '</span>') + '</div>' +
         cliBlock(['alm alert show ' + a.id, 'alm silence add --rule ' + a.rule + ' --for 1h', 'alm alert reset ' + a.id + ' --yes']);
       var dr = document.querySelector('.drawer [data-pane=details]'); dr.innerHTML = d; hydrate(dr);
+      timelineMini(document.getElementById('tlmini'), a.id);
       var b = document.getElementById('dsil');
       if (b) b.onclick = function () { act(silenceAlertQuick(a, 3600), T('Silence created for 1h')); };
       var ab = document.getElementById('dack');
@@ -159,5 +160,144 @@
     return '<div class="muted" style="margin-bottom:8px">' + T('{l} loops \u00B7 {n} message(s)', { l: num(res.n_loops), n: num(res.n_messages) }) + '</div><div class="tablewrap scroll">' + table([T('Loop'), T('T+'), [T('Value'), 'num'], T('Band'), T('State'), T('Message')], res.rows.map(function (x) {
       return { c: [num(x.loop), '<span class="mono">' + esc(fmtDur(x.t)) + '</span>', x.value == null ? '\u2013' : esc(fmtVal(x.value)), esc(x.band), esc(x.state), x.messages.length ? x.messages.map(function (t) { return '<b>' + esc(t) + '</b>'; }).join('<br>') : '<span class="muted">\u2014</span>'] };
     })) + '</div>';
+  };
+})();
+
+/* ---------------- the timeline of one alert (drawer summary + full window) ---------------- */
+(function () {
+  'use strict';
+  var COLORS = { critical: 'var(--crit)', error: '#f0611a', warning: '#f79009', info: 'var(--primary)', ok: 'var(--ok)', pending: 'var(--muted)', nodata: 'var(--muted)' };
+  var color = function (s) { return COLORS[s] || COLORS.info; };
+  var CANCEL = { try_cancel: 1, recover_cancel: 1 };
+
+  /* name and colour of the level a step is about; a candidate level is known by its band key only */
+  function levelOf(d, s) {
+    if (s.kind === 'try' || s.kind === 'try_cancel') {
+      if (d.kind === 'state') return { text: d.states[s.band] || s.band, sev: s.sev };
+      var hit = d.levels.filter(function (l) { return l.value === Number(s.band); })[0];
+      return { text: hit ? hit.sev : s.band, sev: hit ? hit.sev : s.sev };
+    }
+    return { text: d.kind === 'state' && d.states[s.band] ? d.states[s.band] : (s.sev || 'alert'), sev: s.sev };
+  }
+  function val(d, v) {
+    if (v === null || v === undefined) return '\u2014';
+    if (d.kind === 'state') return d.states[String(v)] || fmtVal(v);
+    return fmtVal(v) + (d.unit || '');
+  }
+  function what(d, s) {
+    var l = levelOf(d, s).text;
+    return { start: T('First bad value, waiting for confirmation'), fired: T('Firing: {l}', { l: l }), try: T('Moving to {l}: checking', { l: l }),
+      try_cancel: T('Back before enough checks: {l} cancelled', { l: l }), level: T('Changed to {l}', { l: l }), recovering: T('Back to normal: checking'),
+      recover_cancel: T('Bad again before enough checks: not resolved'), resolved: T('Resolved'), nodata: T('No data'), back: T('Data is back'),
+      notice: T('Message sent again') }[s.kind] || s.kind;
+  }
+  function checks(s) {
+    if (!s.need) return CANCEL[s.kind] ? num(s.n) : '';
+    if (CANCEL[s.kind]) return T('stopped at {n}/{m}', { n: s.n, m: s.need });
+    if (s.kind === 'start' || s.kind === 'try' || s.kind === 'recovering') return '1/' + s.need;
+    if (s.kind === 'fired' || s.kind === 'level' || s.kind === 'resolved' || s.kind === 'nodata') return s.need + '/' + s.need;
+    return '';
+  }
+  function message(s) {
+    if (s.msg) return '<span class="tl-pill sent">' + T('sent') + '</span>';
+    if (CANCEL[s.kind]) return '<span class="tl-pill cancel">' + T('ignored') + '</span>';
+    if (s.kind === 'fired' || s.kind === 'level' || s.kind === 'resolved' || s.kind === 'nodata') return '<span class="tl-pill">' + T('not sent') + '</span>';
+    return '';
+  }
+  function mark(s) { return s.msg ? 'sent' : CANCEL[s.kind] ? 'cancel' : 'quiet'; }
+  function stepColor(d, s) { return s.kind === 'resolved' || s.kind === 'recover_cancel' ? color('ok') : s.kind === 'nodata' ? color('nodata') : s.kind === 'start' ? color('pending') : color(levelOf(d, s).sev); }
+  var shown = function (d) { return d.steps.filter(function (s) { return s.kind !== 'try' && s.kind !== 'recovering' && s.kind !== 'start' && s.kind !== 'back'; }); };
+
+  /* drawer: the last few steps */
+  window.timelineMini = function (box, id) {
+    API.get('/api/alerts/' + API.enc(id) + '/timeline', null, { quiet: true }).then(function (d) {
+      var list = shown(d).slice(-6);
+      if (!list.length) return;
+      box.innerHTML = list.map(function (s) {
+        return '<div class="tl-line"><i class="tl-dot ' + mark(s) + '" style="--c:' + stepColor(d, s) + '"></i><time>' + esc(fmtTs(s.ts, true)) + '</time><span>' + esc(what(d, s)) + '</span><b>' + esc(val(d, s.value)) + '</b></div>';
+      }).join('') + '<button class="btn sm primary" type="button" id="tlfull" style="margin-top:10px">' + icon('zap') + ' ' + T('Full timeline') + '</button>';
+      hydrate(box);
+      box.querySelector('#tlfull').onclick = function () { openTimeline(id); };
+    }, function () { /* no timeline: the event list stays */ });
+  };
+
+  function flow(d) {
+    var nodes = [];
+    var node = function (label, sub, c, cls) { nodes.push('<div class="tl-node ' + (cls || '') + '" style="--c:' + c + '"><b>' + esc(label) + '</b><small>' + esc(sub) + '</small></div>'); };
+    var at = function (s) { return fmtTs(s.ts, true) + ' \u00b7 ' + val(d, s.value); };
+    d.steps.forEach(function (s, i) {
+      if (s.kind === 'start') node(T('Pending'), at(s), color('pending'));
+      else if (s.kind === 'fired' || s.kind === 'level') node(levelOf(d, s).text, at(s), stepColor(d, s));
+      else if (s.kind === 'try_cancel') node(levelOf(d, s).text + ' ?', fmtTs(s.ts, true) + ' \u00b7 ' + checks(s), stepColor(d, s), 'no');
+      else if (s.kind === 'recover_cancel') node(T('OK') + ' ?', fmtTs(s.ts, true) + ' \u00b7 ' + checks(s), color('ok'), 'no');
+      else if (s.kind === 'nodata') node(T('No data'), at(s), color('nodata'));
+      else if (s.kind === 'resolved') node(T('Resolved'), at(s), color('ok'));
+      else if (d.open && i === d.steps.length - 1 && (s.kind === 'try' || s.kind === 'recovering'))
+        node((s.kind === 'try' ? levelOf(d, s).text : T('OK')) + ' \u2026', T('checking now'), s.kind === 'try' ? stepColor(d, s) : color('ok'), 'no');
+    });
+    return '<div class="tl-flow">' + nodes.join('<span class="muted">\u2192</span>') + '</div>';
+  }
+
+  function chart(d, v) {
+    var pts = v.points.length ? v.points : d.steps.filter(function (s) { return s.value !== null; }).map(function (s) { return [s.ts, s.value]; });
+    if (!pts.length) return '<div class="muted">' + T('No values to draw.') + '</div>';
+    var marks = d.steps.filter(function (s) { return s.value !== null && (s.kind === 'fired' || s.kind === 'level' || s.kind === 'resolved' || s.msg || CANCEL[s.kind]); });
+    var xs = pts.map(function (p) { return p[0]; }).concat(marks.map(function (s) { return s.ts; }));
+    var ys = pts.map(function (p) { return p[1]; }).concat(marks.map(function (s) { return s.value; }), d.levels.map(function (l) { return l.value; }));
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+    if (x1 <= x0) x1 = x0 + 60;
+    var pad = (y1 - y0) * 0.1 || 1; y0 -= pad; y1 += pad;
+    var X = function (t) { return 80 + (t - x0) / (x1 - x0) * 760; }, Y = function (n) { return 260 - (n - y0) / (y1 - y0) * 240; };
+    var s = '';
+    var prev = -99;                                   /* labels sit right of the plot, pushed apart when levels are close */
+    d.levels.slice().sort(function (a, b) { return b.value - a.value; }).forEach(function (l) {
+      var ly = Math.max(Y(l.value) + 4, prev + 13); prev = ly;
+      s += '<line x1="70" x2="850" y1="' + Y(l.value) + '" y2="' + Y(l.value) + '" stroke="' + color(l.sev) + '" stroke-dasharray="5 5" opacity=".6"/><text x="858" y="' + ly + '">' + esc(l.sev + ' ' + fmtVal(l.value)) + '</text>';
+    });
+    var long = x1 - x0 > 86400, short = x1 - x0 < 600;
+    for (var i = 0; i <= 6; i++) {
+      var t = x0 + (x1 - x0) * i / 6, f = fmtTs(t);
+      s += '<text x="' + X(t) + '" y="284" text-anchor="middle">' + esc(long ? f.slice(5, 16) : short ? f.slice(11, 19) : f.slice(11, 16)) + '</text>';
+    }
+    for (var j = 0; j <= 4; j++) { var n = y0 + (y1 - y0) * j / 4; s += '<text x="62" y="' + (Y(n) + 4) + '" text-anchor="end">' + esc(String(Math.round(n * 100) / 100)) + '</text>'; }
+    s += '<polyline fill="none" stroke="var(--primary)" stroke-width="2.2" points="' + pts.map(function (p) { return X(p[0]) + ',' + Y(p[1]); }).join(' ') + '"/>';
+    marks.forEach(function (m) {
+      var c = stepColor(d, m), k = mark(m);
+      s += '<circle cx="' + X(m.ts) + '" cy="' + Y(m.value) + '" r="6.5" stroke="' + c + '" stroke-width="3" fill="' + (k === 'sent' ? c : 'var(--card)') + '"' + (k === 'cancel' ? ' stroke-dasharray="3 2"' : '') + '><title>' + esc(fmtTs(m.ts) + ' \u00b7 ' + val(d, m.value) + ' \u00b7 ' + what(d, m)) + '</title></circle>';
+    });
+    return '<div class="tl-chart"><svg viewBox="0 0 940 292" role="img" aria-label="' + esc(T('Value over time')) + '">' + s + '</svg></div>' +
+      '<div class="tl-legend"><span><i class="tl-dot sent"></i>' + T('confirmed and sent') + '</span><span><i class="tl-dot quiet"></i>' + T('confirmed, not sent') + '</span><span><i class="tl-dot cancel"></i>' + T('not enough checks, ignored') + '</span></div>' +
+      (v.points.length ? '' : '<div class="muted" style="font-size:12px;margin-top:6px">' + T('Prometheus gave no values for this series: the line joins the recorded steps only.') + (v.error ? ' (' + esc(v.error) + ')' : '') + '</div>');
+  }
+
+  window.openTimeline = function (id, episode) {
+    var params = episode ? { episode: episode } : null;
+    API.get('/api/alerts/' + API.enc(id) + '/timeline', params).then(function (d) {
+      closeAll();
+      var labs = Object.keys(d.labels || {}).filter(function (k) { return /^(instance|host|hostname|device|osd|pool|name)$/.test(k); }).map(function (k) { return d.labels[k]; }).join(' \u00b7 ');
+      var first = d.steps[0], dur = (d.ended || d.now) - d.episode;
+      var peak = null; if (d.kind === 'levels') d.steps.forEach(function (s) { if (s.value === null) return; var low = d.when.charAt(0) === '<'; if (peak === null || (low ? s.value < peak : s.value > peak)) peak = s.value; });
+      var kpi = function (label, value) { return '<div><span class="muted">' + label + '</span><b>' + esc(value) + '</b></div>'; };
+      var rows = d.steps.slice().reverse();
+      var m = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(d.rule) + (labs ? ' \u00b7 ' + esc(labs) : '') + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
+        '<div class="muted">' + T('Group') + ' ' + esc(d.group) + (d.for_s ? ' \u00b7 every ' + esc(fmtDur(d.every_s)) + ' \u00b7 for ' + esc(fmtDur(d.for_s)) : '') + '</div>' +
+        (d.episodes.length > 1 ? '<div style="margin-top:10px"><select class="select" id="tlep" aria-label="' + esc(T('Episode')) + '">' + d.episodes.map(function (e) { return '<option value="' + e + '"' + (Math.abs(e - d.episode) < 0.001 ? ' selected' : '') + '>' + T('Episode from {t}', { t: esc(fmtTs(e)) }) + '</option>'; }).join('') + '</select></div>' : '') +
+        '<div class="tl-kpis">' + kpi(T('Started'), fmtTs(d.episode) + (first ? ' \u00b7 ' + val(d, first.value) : '')) + (peak !== null ? kpi(T('Worst'), val(d, peak)) : '') +
+        kpi(d.open ? T('Now') : T('Ended'), d.open ? val(d, d.value) + ' \u00b7 ' + (d.severity || d.state) : fmtTs(d.ended)) + kpi(T('Lasted'), fmtDur(Math.max(0, Math.round(dur)))) + kpi(T('Messages sent'), num(d.sent)) + '</div>' +
+        (d.full ? '' : '<div class="banner" style="margin-top:12px">' + icon('alert') + '<div>' + T('This alert began before step recording: only confirmed changes are shown for that part.') + '</div></div>') +
+        '<div class="sec-title">' + T('Flow') + '</div>' + (d.steps.length ? flow(d) : '<span class="muted">' + T('No events.') + '</span>') +
+        '<div class="sec-title">' + T('Value over time') + '</div><div id="tlchart">' + skeleton(3, 1) + '</div>' +
+        '<div class="sec-title">' + T('Step by step') + '</div><div class="tablewrap">' + table([T('Time'), T('Value'), T('What happened'), T('Checks'), T('Message')], rows.map(function (s) {
+          return { s: CANCEL[s.kind] ? 'opacity:.65' : '', c: ['<span class="mono">' + esc(fmtTs(s.ts, d.ended - d.episode < 86400 || d.now - d.episode < 86400)) + '</span>', '<b>' + esc(val(d, s.value)) + '</b>', esc(what(d, s)), esc(checks(s)), message(s)] };
+        })) + '</div>', true);
+      m.querySelector('[data-x]').onclick = closeAll;
+      var sel = m.querySelector('#tlep'); if (sel) sel.onchange = function () { openTimeline(id, sel.value); };
+      var box = m.querySelector('#tlchart');
+      var draw = function (v) { if (box.isConnected) box.innerHTML = chart(d, v); };
+      API.get('/api/alerts/' + API.enc(id) + '/values', params, { quiet: true }).then(draw, function (err) {
+        var why = (err && err.message) || '';
+        draw({ points: [], error: why });
+      });
+    }, function () { /* toasted */ });
   };
 })();

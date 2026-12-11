@@ -692,6 +692,14 @@ def create_app(base=None, config_dir=None):
             pass
         return service.alert(ctx, alert_id)
 
+    @api("/api/alerts/<alert_id>/timeline")
+    def r_alert_timeline(ctx, alert_id):
+        return service.alert_timeline(ctx, alert_id, episode=sparam("episode", 32))
+
+    @api("/api/alerts/<alert_id>/values")
+    def r_alert_values(ctx, alert_id):
+        return service.alert_values(ctx, alert_id, episode=sparam("episode", 32))
+
     @api("/api/alerts/<alert_id>/reset", ("POST",))
     def r_alert_reset(ctx, alert_id):
         """Forget one tracked alert (keeps the rule and its baseline); the engine does it on its next loop. Admin; audited."""

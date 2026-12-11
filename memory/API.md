@@ -97,6 +97,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | GET /api/overview | - | `{status, health, events(15), endpoints, loops[{ts,dur,firing}] (40 gần nhất), switches (7 ngày, 10)}` (viewer: redacted) |
 | GET /api/alerts | `state, severity, rule, group, q, cat (first word of rule id), sort(severity\|rule\|group\|value\|since), dir(asc\|desc), limit(1..500, def 200), offset(0..1e6)` | `{total,counts,facets{cat,group},items}` (facet = counted with every other filter) |
 | GET /api/bell ; POST /api/bell/read | `limit, show(all\|active\|critical\|warning\|info\|nodata\|resolved)` ; `{all:true, upto, show?}` or `{id, event}` (any logged-in user, own marks) | `{unread, items[], ids[], last, counts{category}, matched}`: one entry per alert from events alert/band_up/nodata/flapping/ds_group_down/resolved, minus silenced, baseline-quiet and acked; state in db meta `bell:<user>`; never marked = last 24 h |
+| GET /api/alerts/<id>/timeline ; /values | `episode` (series `since`) | steps recorded by the engine (alm/trace.py, table `traces`; confirmed steps from events for older episodes), levels, episodes[] ; values = query_range of the rule query narrowed to the series `{points, error}` |
 | GET /api/alerts/<id> | id `rule~skey~group` (số nguyên được ép int) | alert + timeline; 404 |
 | GET /api/events | `limit(1..1000, def 100), kind, rule, group, before_id` | list sự kiện (viewer: redacted) |
 | GET /api/rules | - | list rule + lint + counts |

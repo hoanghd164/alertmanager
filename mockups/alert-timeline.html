@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mock-up: Alert timeline</title>
+<style>
+:root{--bg:#f2f5fa;--card:#fff;--text:#0f1b3d;--muted:#6b7a99;--line:#e4e9f2;--pri:#0b63f6;--ok:#12b76a;--warn:#f79009;--err:#f0611a;--crit:#e5333f}
+@media (prefers-color-scheme:dark){:root{--bg:#0a1226;--card:#111c38;--text:#e7ecf7;--muted:#8d9abb;--line:#223055}}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;padding:24px 16px}
+main{max-width:980px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.card{background:var(--card);border-radius:16px;padding:20px;box-shadow:0 4px 18px rgba(3,16,48,.07)}
+.note{border:1px dashed var(--warn);border-radius:12px;padding:10px 14px;color:var(--muted)}
+h1{font-size:19px}h2{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin-bottom:12px}
+.muted{color:var(--muted)}.kv{display:flex;gap:28px;flex-wrap:wrap;margin-top:12px}.kv b{display:block;font-size:20px}
+.flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.node{border:2px solid var(--c);border-radius:12px;padding:6px 12px;text-align:center;min-width:92px}
+.node b{display:block;color:var(--c)}.node small{color:var(--muted);display:block;font-size:11.5px}
+.node.no{border-style:dashed;opacity:.7}.node.now{background:var(--c);color:#fff}.node.now b,.node.now small{color:#fff}
+.arr{color:var(--muted)}
+svg{width:100%;height:auto;display:block}svg text{fill:var(--muted);font-size:11px}
+.legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:var(--muted)}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:2px solid var(--text)}
+.legend i.s{background:var(--text)}.legend i.d{border-style:dashed;opacity:.6}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}
+th{text-align:left;font-size:11.5px;text-transform:uppercase;color:var(--muted);padding:8px;border-bottom:1px solid var(--line)}
+td{padding:9px 8px;border-bottom:1px solid var(--line)}tr.no td{color:var(--muted)}
+.pill{border-radius:99px;padding:1px 9px;font-size:11.5px;font-weight:700;white-space:nowrap}
+.sent{background:var(--pri);color:#fff}.quiet{border:1px solid var(--line);color:var(--muted)}.cancel{border:1px dashed var(--muted);color:var(--muted)}
+</style></head><body><main>
+<div class="note"><b>Mock-up</b>: dữ liệu giả để duyệt cách hiển thị, chưa nối vào alm. Rule ví dụ: levels 80 warning / 90 error / 95 critical, <code>every 30s</code>, <code>for 5m</code> (= 10 lần đo liên tiếp mới xác nhận).</div>
+
+<div class="card">
+  <h1>node-disk-used · SOC-STOR-NODE-088 /dev/sdd</h1>
+  <div class="muted">Group COMMON · chỉ có timeline cho alert chưa resolved</div>
+  <div class="kv">
+    <div><span class="muted">Bắt đầu</span><b>10:04 · 82%</b></div>
+    <div><span class="muted">Đỉnh</span><b style="color:var(--crit)">97%</b></div>
+    <div><span class="muted">Hiện tại</span><b style="color:var(--warn)">85% · warning</b></div>
+    <div><span class="muted">Kéo dài</span><b>1h 41m</b></div>
+    <div><span class="muted">Tin đã gửi</span><b>3</b></div>
+  </div>
+</div>
+
+<div class="card"><h2>1. Luồng diễn tiến</h2><div class="flow" id="flow"></div></div>
+
+<div class="card"><h2>2. Giá trị theo thời gian</h2><div class="wrap"><svg id="chart" viewBox="0 0 940 300" style="min-width:640px"></svg></div>
+  <div class="legend"><span><i class="s"></i>đã xác nhận và gửi tin</span><span><i></i>đã xác nhận, không gửi (đi xuống)</span><span><i class="d"></i>chưa đủ verify, bỏ qua</span><span>Rê chuột vào điểm để xem chi tiết</span></div>
+</div>
+
+<div class="card"><h2>3. Chi tiết từng bước</h2><div class="wrap"><table><thead><tr><th>Giờ</th><th>Giá trị</th><th>Chuyện gì xảy ra</th><th>Verify</th><th>Tin nhắn</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+</main>
+<script>
+var C={ok:'var(--ok)',pending:'var(--muted)',warning:'var(--warn)',error:'var(--err)',critical:'var(--crit)'};
+/* time (minutes after 10:00), value, level, what happened, verify, message: sent | quiet | cancel | '' */
+var E=[
+ [4,82,'pending','Vượt 80, bắt đầu chờ xác nhận','1/10',''],
+ [9,83,'warning','FIRING: warning','10/10','sent'],
+ [20,91,'error','Chạm mức error, đang xác nhận','1/10',''],
+ [23,87,'error','Tụt lại trước khi đủ: huỷ lên error','dừng ở 6/10','cancel'],
+ [35,92,'error','Chạm mức error lần nữa','1/10',''],
+ [40,93,'error','Lên error','10/10','sent'],
+ [55,96,'critical','Chạm mức critical','1/10',''],
+ [60,97,'critical','Lên critical','10/10','sent'],
+ [75,91,'error','Giảm về vùng error','1/10',''],
+ [80,91,'error','Hạ xuống error','10/10','quiet'],
+ [90,79,'ok','Dưới 80, đang chờ xác nhận hồi phục','1/10',''],
+ [93,84,'ok','Lên lại trước khi đủ: chưa resolved','dừng ở 6/10','cancel'],
+ [98,85,'warning','Hạ xuống warning','10/10','quiet']];
+var V=[[0,74],[2,77],[4,82],[9,83],[14,86],[20,91],[22,90],[23,87],[28,86],[35,92],[40,93],[48,93],[55,96],[60,97],[68,96],[75,91],[80,91],[86,86],[90,79],[92,78],[93,84],[98,85],[105,85]];
+function t(m){var h=10+Math.floor(m/60),x=m%60;return h+':'+(x<10?'0':'')+x;}
+var flow=[['ok','OK','trước 10:04',''],['pending','Pending','10:04 · 82%',''],['warning','Warning','10:09 · 83%',''],['error','Error ?','10:20 · 6/10','no'],['error','Error','10:40 · 93%',''],['critical','Critical','11:00 · 97%',''],['error','Error','11:20 · 91%',''],['ok','OK ?','11:30 · 6/10','no'],['warning','Warning','11:38 · đang ở đây','now']];
+document.getElementById('flow').innerHTML=flow.map(function(f){return '<div class="node '+f[3]+'" style="--c:'+C[f[0]]+'"><b>'+f[1]+'</b><small>'+f[2]+'</small></div>';}).join('<span class="arr">→</span>');
+function x(m){return 40+m/105*880;}function y(v){return 270-(v-70)/30*250;}
+var s='';
+[[80,'warning'],[90,'error'],[95,'critical']].forEach(function(l){s+='<line x1="40" x2="920" y1="'+y(l[0])+'" y2="'+y(l[0])+'" stroke="'+C[l[1]]+'" stroke-dasharray="5 5" opacity=".6"/><text x="920" y="'+(y(l[0])-4)+'" text-anchor="end">'+l[1]+' '+l[0]+'%</text>';});
+[0,15,30,45,60,75,90,105].forEach(function(m){s+='<text x="'+x(m)+'" y="292" text-anchor="middle">'+t(m)+'</text>';});
+[70,80,90,100].forEach(function(v){s+='<text x="34" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>';});
+s+='<polyline fill="none" stroke="var(--pri)" stroke-width="2.5" points="'+V.map(function(p){return x(p[0])+','+y(p[1]);}).join(' ')+'"/>';
+E.forEach(function(e){if(!e[5])return;s+='<circle cx="'+x(e[0])+'" cy="'+y(e[1])+'" r="7" stroke="'+C[e[2]]+'" stroke-width="3" fill="'+(e[5]==='sent'?C[e[2]]:'var(--card)')+'"'+(e[5]==='cancel'?' stroke-dasharray="3 2"':'')+'><title>'+t(e[0])+' · '+e[1]+'% · '+e[3]+' ('+e[4]+')</title></circle>';});
+document.getElementById('chart').innerHTML=s;
+var M={sent:'<span class="pill sent">đã gửi</span>',quiet:'<span class="pill quiet">không gửi</span>',cancel:'<span class="pill cancel">bỏ qua</span>','':''};
+document.getElementById('rows').innerHTML=E.map(function(e){return '<tr class="'+(e[5]==='cancel'?'no':'')+'"><td>'+t(e[0])+'</td><td><b>'+e[1]+'%</b></td><td>'+e[3]+'</td><td>'+e[4]+'</td><td>'+M[e[5]]+'</td></tr>';}).reverse().join('');
+</script></body></html>

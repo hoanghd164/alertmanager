@@ -30,6 +30,7 @@ khởi động engine.
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
 | `interval` | `30` | tick tối thiểu của engine (giây, number ≥ 1). Rule có `every` nhỏ hơn `interval` vẫn chỉ chạy mỗi `interval` | có |
+| `timeline_keep` | `7d` | giữ **timeline** (từng bước, cả lần chưa đủ `for`) của alert thêm bao lâu sau khi resolve; `0` = xoá ngay (trong vòng 1 phút), tối đa `90d`. Alert đang mở không bao giờ bị xoá. [11](11-giao-dien-web.md) | có |
 | `startup.silence_existing` | `true` | lần đánh giá đầu tiên của (rule, group): series đã xấu sẵn được ghi nhận im lặng (quiet), chỉ leo thang mới báo. [07 §8](07-co-che-canh-bao.md#8-baseline-và-quiet) | có |
 | `notify_band_change` | `up_only` | band đổi khi alert đang mở: `up_only` (chỉ báo leo thang), `improving` (leo thang + tin "Improving" khi giảm), `both` (giảm cũng báo như alert). Rule ghi đè bằng `band_change` | có |
 

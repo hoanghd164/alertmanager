@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import config as cfgmod
+from . import trace
 from .db import Db
 from .events import Event
 from .statemachine import Ctx, Entry, Settings, step, classify, kind_of, _n_loops, SEV_ORDER as SEV_RANK
@@ -55,6 +56,8 @@ class Engine(object):
             LOG.warning("paused flag unreadable; starting unpaused")
         self.stopping = False
         self.loop_n = 0
+        self._pending_traces: list = []
+        self._trace_trims = 0
         self._last_t0 = 0.0
         self.value_refresh_s = 300.0
         self.started = self.clock.now()
@@ -78,7 +81,7 @@ class Engine(object):
         self._prune_after_apply()
 
     # ------------------------------------------------------------------ setup / reload
-    _APPLIED = ("sm_settings", "interval", "silence_existing", "rules", "rules_by_id", "order", "_rx", "drop", "project")
+    _APPLIED = ("sm_settings", "interval", "silence_existing", "timeline_keep", "_trace_pruned","rules", "rules_by_id", "order", "_rx", "drop", "project")
 
     def _apply_project(self, project, first=False):
         """Apply a loaded project. Transactional for the engine's own attributes: on any failure they are restored
@@ -99,6 +102,8 @@ class Engine(object):
                                     str(d.get("notify_band_change", "up_only")))
         self.interval = max(1, int(parse_duration(d.get("interval", 30), 30)))
         self.silence_existing = bool((d.get("startup") or {}).get("silence_existing", True))
+        self.timeline_keep = parse_duration(d.get("timeline_keep", "7d"), 0)     # how long the timeline of a resolved alert is kept; 0 = not at all
+        self._trace_pruned = 0.0                                                 # a changed value applies on the next loop
         self.rules = [r for r in project.rules if r.enable]
         self.rules_by_id = {r.id: r for r in project.rules}
         self.order = self._topo(self.rules)
@@ -323,6 +328,7 @@ class Engine(object):
             return {"skipped": "rule exists", "events": 0, "silences": 0}
         n_ev = self.db.q1("SELECT COUNT(*) FROM events WHERE rule_id=?", (rule,))[0]
         self.db.x("DELETE FROM events WHERE rule_id=?", (rule,))
+        self.db.x("DELETE FROM traces WHERE rule_id=?", (rule,))
         self.db.x("DELETE FROM baseline WHERE rule_id=?", (rule,))
         n_sil = 0
         for s in self.db.silences():
@@ -678,6 +684,7 @@ class Engine(object):
     def _step_one(self, rule, grp, sk, lab, value, ctx, store):
         entry = store.get(sk)
         before = entry.sig() if entry is not None else None
+        snap = trace.snapshot(entry)
         new, events = step(rule, entry, value, ctx, lab, grp, sk)
         k3 = (rule.id, grp, sk)
         if new is not None and new.extra.get("swallowed"):
@@ -698,6 +705,10 @@ class Engine(object):
             self._dispatch(rule, grp, new, events, ctx.now)
         elif events:
             self._dispatch(rule, grp, Entry(rule.id, grp, sk, lab), events, ctx.now)
+        try:                                       # after _dispatch: silenced events are marked quiet by then
+            self._pending_traces.extend(trace.observe(rule.id, grp, sk, snap, new, events, ctx.now, ctx.n))
+        except Exception:                          # display only: it must never get in the way of alerting
+            LOG.exception("timeline of series %s of rule %s not recorded", sk, rule.id)
 
     def _unswallow(self, rule, grp, entry, events, ctx, value=None):
         """R8: an alert that silence/pause swallowed (entry.extra['swallowed']) is announced once the mute is over.
@@ -828,15 +839,28 @@ class Engine(object):
             if self._pending_events:
                 self.db.add_events(self._pending_events)
                 self._pending_events = []
+            if self._pending_traces:
+                self.db.add_traces(self._pending_traces)
+                self._pending_traces = []
         except Exception:
+            del self._pending_traces[:-5000]       # bounded while the database refuses writes
             LOG.exception("persist failed (state kept in memory, will retry)")
             for e in ups:
                 self.dirty[(e.rule_id, e.grp, e.skey)] = e
             self.deleted |= set(dels)
 
     def _purge_old(self, now):
-        # closed entries are removed by the state machine when stepped; this only trims events of long-gone groups
-        pass
+        # closed entries are removed by the state machine when stepped; here only the alert timelines age out
+        if self.dirty or self.deleted or 0 <= now - self._trace_pruned < 60:      # unsaved state would look like "episode over"
+            return
+        self._trace_pruned = now
+        try:
+            self.db.prune_traces(now, self.timeline_keep)
+            self._trace_trims += 1
+            if self._trace_trims % 10 == 1:
+                self.db.trim_traces()
+        except Exception:
+            LOG.exception("timeline cleanup failed (will retry)")
 
     def _maybe_healthcheck(self, now):
         hc = self.project.settings.get("healthcheck") or {}

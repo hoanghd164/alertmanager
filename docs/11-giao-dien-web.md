@@ -53,6 +53,8 @@ alm web --host 127.0.0.1 --port 8080
 
 **Chuông "New alerts"** (thanh trên, mọi trang): số alert mới bạn chưa đọc (alert mới, nặng hơn, no data, flapping, cả group datasource mất). Silenced, baseline im lặng và đã Acknowledge không tính. Mở chuông để xem, bấm một dòng (hoặc mở alert đó ở bảng) là đã đọc; **Mark all read** xoá hết. Alert đã hồi phục hiện thành dòng **Resolved** (viền xanh, tính vào số chưa đọc nhưng không bật popup). Hàng nút lọc **All / Unresolved (mọi tin chưa hồi phục) / Critical / Warning / Info / No data / Resolved** (mở trang luôn ở All; All là mọi alert chưa đọc theo thời gian, mỗi alert một dòng với trạng thái mới nhất); khi đang lọc, nút đọc chỉ đánh dấu các mục của loại đó. Trong bảng Alerts, dòng chưa đọc có nhãn **NEW**; tab trình duyệt hiện số `(n)`; có alert mới thì hiện popup nhỏ (kiểm tra mỗi 20 s). Trạng thái đọc lưu theo từng user và từng project; lần đầu dùng tính 24 giờ gần nhất.
 
+**Timeline của một alert** (bấm vào alert ở bảng Alerts, Overview hoặc chuông): bảng chi tiết hiện vài bước gần nhất, nút **Full timeline** mở cửa sổ gồm luồng diễn tiến, biểu đồ giá trị kèm ngưỡng, và bảng từng bước (giá trị, số lần đo đã đạt, có gửi tin không). Engine ghi: bắt đầu xấu, nổ, đổi mức, những lần chuyển **chưa đủ `for`** nên bị bỏ qua, resolved. Chỉ có từ lúc chạy bản này; alert mở từ trước chỉ hiện các lần đổi đã xác nhận. Spike ngắn không thành alert thì không lưu. Đường biểu đồ được hỏi Prometheus lúc xem (không lưu DB); không hỏi được thì nối các điểm đã ghi. Resolve xong vẫn xem được trong `timeline_keep` (Settings, mặc định `7d`) qua dòng Resolved trong chuông.
+
 ## 4. Các trang
 
 | Trang | Làm gì | Ghi chú |
