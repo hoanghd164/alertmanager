@@ -357,6 +357,11 @@ var ICONS = {
     var btn = document.getElementById('bellbtn'), p = document.getElementById('bellpanel');
     var show = function (on) { p.hidden = !on; btn.setAttribute('aria-expanded', on ? 'true' : 'false'); if (on) { bellList(); bellLoad(); } };
     btn.onclick = function () { show(p.hidden); };
+    /* over the header, the filter buttons or a short list there is nothing to scroll: swallow the wheel instead of moving the page */
+    p.addEventListener('wheel', function (e) {
+      var l = e.target.closest('.bl');
+      if (!l || l.scrollHeight <= l.clientHeight) e.preventDefault();
+    }, { passive: false });
     document.addEventListener('click', function (e) { if (!p.hidden && e.target.isConnected && !e.target.closest('.bellwrap')) show(false); });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') show(false); });
     p.onclick = function (e) {
