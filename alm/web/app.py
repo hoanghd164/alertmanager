@@ -666,17 +666,17 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/bell")
     def r_bell(ctx):
-        return service.bell(ctx, g.user["name"], limit=iparam("limit", 50, 1, 500))
+        return service.bell(ctx, g.user["name"], limit=iparam("limit", 50, 1, 500), show=sparam("show", 16))
 
     @api("/api/bell/read", ("POST",), audited=False)
     def r_bell_read(ctx):
-        """Own read marks only: {all: true, upto} or {id, event}. Any logged-in user."""
+        """Own read marks only: {all: true, upto[, show]} or {id, event}. Any logged-in user."""
         d = body()
         if bfield(d, "all"):
-            service.bell_read(ctx, g.user["name"], upto=d.get("upto"))
+            service.bell_read(ctx, g.user["name"], upto=d.get("upto"), show=d.get("show"))
         else:
             service.bell_read(ctx, g.user["name"], alert=d.get("id") or "", event=d.get("event"))
-        return service.bell(ctx, g.user["name"])
+        return service.bell(ctx, g.user["name"], show=sparam("show", 16))
 
     @api("/api/alerts/silence", ("POST",))
     def r_alert_silence(ctx):

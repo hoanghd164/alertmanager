@@ -373,9 +373,16 @@ class Routes(Base):
         ev("resolved", "other")
         ev("alert", "second")
         got = self.ok(self.admin.get("/api/bell"))
-        self.assertEqual(got["unread"], 2)
-        self.assertEqual([x["state"] for x in got["items"]], ["closed", "firing"])      # newest first; no series = recovered
-        one = got["items"][1]
+        self.assertEqual(got["unread"], 3)
+        self.assertEqual([x["category"] for x in got["items"]], ["critical", "resolved", "critical"])      # newest first
+        self.assertEqual([x["state"] for x in got["items"]], ["closed", "closed", "firing"])              # no series = recovered
+        self.assertEqual(got["counts"], {"critical": 2, "resolved": 1})
+        res = self.ok(self.admin.get("/api/bell?show=resolved"))
+        self.assertEqual((res["unread"], res["matched"], [x["kind"] for x in res["items"]]), (3, 1, ["resolved"]))
+        self.assertEqual(self.admin.get("/api/bell?show=everything").status_code, 400)
+        only = self.ok(self.admin.post("/api/bell/read?show=resolved", json={"all": True, "upto": res["last"], "show": "resolved"}))
+        self.assertEqual((only["unread"], only["matched"]), (2, 0))        # the critical ones stay unread
+        one = got["items"][2]
         left = self.ok(self.admin.post("/api/bell/read", json={"id": one["id"], "event": one["event"]}))
         self.assertEqual(left["unread"], 1)
         ev("band_up", skey)                                               # the read one got worse: rings again

@@ -85,6 +85,7 @@
 "Rule type": "Loại rule",
 "New alerts": "Alert mới",
 "Mark all read": "Đánh dấu đã đọc hết",
+"Mark {n} read": "Đọc {n} mục này",
 "New alert": "Alert mới",
 "Got worse": "Nặng hơn",
 "Datasource group down": "Mất cả group datasource",

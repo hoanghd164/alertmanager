@@ -303,17 +303,20 @@ var ICONS = {
   }
 
   /* ---------------- notification bell ---------------- */
-  var BELL = { items: [], ids: {}, unread: 0, last: 0, newest: null };
-  var KIND_TEXT = { alert: 'New alert', band_up: 'Got worse', nodata: 'No data', flapping: 'Flapping', ds_group_down: 'Datasource group down' };
+  var BELL = { items: [], ids: {}, unread: 0, last: 0, newest: null, show: 'all', counts: {}, matched: 0 };      // show: not remembered, every page opens on All
+  var KIND_TEXT = { alert: 'New alert', band_up: 'Got worse', nodata: 'No data', flapping: 'Flapping', ds_group_down: 'Datasource group down', resolved: 'Resolved' };
+  var SHOWS = [['all', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['info', 'Info'], ['nodata', 'No data'], ['resolved', 'Resolved']];
+  var BELL_REQ = 0;      // only the newest answer is painted: a slow poll must not undo a click
   window.bellUnread = function (id) { return Object.prototype.hasOwnProperty.call(BELL.ids, id); };
   function bellPaint(d, announce) {
     BELL.items = d.items || []; BELL.unread = d.unread || 0; BELL.last = d.last || 0; BELL.ids = {};
+    BELL.counts = d.counts || {}; BELL.matched = d.matched || 0;
     (d.ids || []).forEach(function (i) { BELL.ids[i] = 1; });
     var n = document.getElementById('bellnum'); n.hidden = !BELL.unread; n.textContent = BELL.unread > 99 ? '99+' : BELL.unread;
     document.title = (BELL.unread ? '(' + (BELL.unread > 99 ? '99+' : BELL.unread) + ') ' : '') + document.title.replace(/^\(\d+\+?\) /, '');
     var top = BELL.items.length ? BELL.items[0].event : 0;
-    if (announce && BELL.newest !== null && top > BELL.newest) {
-      var fresh = BELL.items.filter(function (a) { return a.event > BELL.newest; });
+    var fresh = BELL.items.filter(function (a) { return a.event > BELL.newest && a.kind !== 'resolved'; });      // good news does not pop up
+    if (announce && BELL.newest !== null && fresh.length) {
       toast(T('{n} new alerts', { n: fresh.length }) + ' · ' + (fresh[0].rule || fresh[0].title) + ' · ' + fresh[0].group, 'err');
     }
     BELL.newest = Math.max(BELL.newest || 0, top);
@@ -323,18 +326,28 @@ var ICONS = {
   function bellList() {
     var p = document.getElementById('bellpanel'), keep = p.querySelector('.bl'), pos = keep ? keep.scrollTop : 0;
     p.innerHTML = '<div class="bellhead"><b>' + T('New alerts') + '</b><span class="badge b-gray">' + num(BELL.unread) + '</span><span class="grow"></span>' +
-      '<button class="btn sm" id="bellall"' + (BELL.unread ? '' : ' disabled') + '>' + icon('check') + ' ' + T('Mark all read') + '</button></div><div class="bl">' +
+      '<button class="btn sm" id="bellall"' + (BELL.matched ? '' : ' disabled') + '>' + icon('check') + ' ' + (BELL.show === 'all' ? T('Mark all read') : T('Mark {n} read', { n: num(BELL.matched) })) + '</button></div>' +
+      '<div class="chips bellshow">' + SHOWS.filter(function (s) { return s[0] === 'all' || s[0] === 'resolved' || s[0] === BELL.show || BELL.counts[s[0]]; }).map(function (s) {
+        return '<button type="button" class="chip sm ' + (BELL.show === s[0] ? 'on' : '') + '" data-show="' + s[0] + '">' + esc(T(s[1])) + ' <span class="n">' + num(s[0] === 'all' ? BELL.unread : BELL.counts[s[0]] || 0) + '</span></button>';
+      }).join('') + '</div><div class="bl">' +
       (BELL.items.length ? BELL.items.map(function (a, i) {
         var lab = Object.keys(a.labels || {}).filter(function (k) { return /^(instance|host|hostname|device|osd|pool|name)$/.test(k); }).map(function (k) { return a.labels[k]; }).join(' · ');
-        return '<button type="button" class="bi sev-' + esc(a.severity || 'info') + '" data-i="' + i + '"><span class="bt"><b>' + esc(a.rule || a.title) + '</b><time>' + esc(fmtTs(a.ts, true)) + '</time></span>' +
-          '<span class="bs">' + esc(T(KIND_TEXT[a.kind] || a.kind)) + (a.severity ? ' · ' + esc(a.severity) : '') + ' · ' + esc(a.group) + (a.state === 'closed' ? ' · ✅ ' + esc(T('recovered')) : '') + '</span>' +
+        return '<button type="button" class="bi sev-' + esc(a.kind === 'resolved' ? 'ok' : a.severity || 'info') + '" data-i="' + i + '"><span class="bt"><b>' + esc(a.rule || a.title) + '</b><time>' + esc(fmtTs(a.ts, true)) + '</time></span>' +
+          '<span class="bs">' + (a.kind === 'resolved' ? '✅ ' : '') + esc(T(KIND_TEXT[a.kind] || a.kind)) + (a.severity ? ' · ' + esc(a.severity) : '') + ' · ' + esc(a.group) + (a.state === 'closed' && a.kind !== 'resolved' ?' · ✅ ' + esc(T('recovered')) : '') + '</span>' +
           (lab ? '<span class="bs mono">' + esc(lab) + '</span>' : '') + '</button>';
-      }).join('') + (BELL.unread > BELL.items.length ? '<div class="empty">' + T('and {n} more', { n: num(BELL.unread - BELL.items.length) }) + '</div>' : '')
+      }).join('') + (BELL.matched > BELL.items.length ? '<div class="empty">' + T('and {n} more', { n: num(BELL.matched - BELL.items.length) }) + '</div>' : '')
         : '<div class="empty"><div class="big">🔔</div>' + T('Nothing new.') + '</div>') + '</div>';
     hydrate(p); p.querySelector('.bl').scrollTop = pos;
   }
-  function bellLoad() { return API.get('/api/bell', null, { quiet: true }).then(function (d) { bellPaint(d, true); }, function () { /* next poll */ }); }
-  function bellMark(body) { return API.post('/api/bell/read', body).then(function (d) { bellPaint(d, false); }, function () { /* toasted */ }); }
+  function bellParams() { return BELL.show === 'all' ? {} : { show: BELL.show }; }
+  function bellLoad(quietly) {
+    var my = ++BELL_REQ;
+    return API.get('/api/bell', bellParams(), { quiet: true }).then(function (d) { if (my === BELL_REQ) bellPaint(d, !quietly); }, function () { /* next poll */ });
+  }
+  function bellMark(body) {
+    var my = ++BELL_REQ;
+    return API.post('/api/bell/read', body, { params: bellParams() }).then(function (d) { if (my === BELL_REQ) bellPaint(d, false); }, function () { /* toasted */ });
+  }
   /* opening an alert from anywhere (table, drawer) counts as reading it */
   window.bellSeen = function (id) {
     var a = BELL.items.filter(function (x) { return x.id === id; })[0];
@@ -347,7 +360,9 @@ var ICONS = {
     document.addEventListener('click', function (e) { if (!p.hidden && e.target.isConnected && !e.target.closest('.bellwrap')) show(false); });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') show(false); });
     p.onclick = function (e) {
-      if (e.target.closest('#bellall')) { bellMark({ all: true, upto: BELL.last }); return; }
+      if (e.target.closest('#bellall')) { bellMark({ all: true, upto: BELL.last, show: BELL.show }); return; }
+      var f = e.target.closest('[data-show]');
+      if (f) { e.stopPropagation(); BELL.show = f.dataset.show; BELL.items = []; BELL.matched = 0; bellList(); bellLoad(true); return; }     // stop: the redraw detaches the button
       var b = e.target.closest('[data-i]'); if (!b) return;
       var a = BELL.items[+b.dataset.i];
       var mark = function () { return bellMark({ id: a.id, event: a.event }); };

@@ -686,7 +686,8 @@ def _event_row(r) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- notification bell (per user, display only)
-BELL_KINDS = ("alert", "band_up", "nodata", "flapping", "ds_group_down")
+BELL_KINDS = ("alert", "band_up", "nodata", "flapping", "ds_group_down", "resolved")
+BELL_SHOW = ("all", "critical", "warning", "info", "nodata", "resolved")
 BELL_SCAN = 3000                 # newest events looked at
 BELL_FIRST_S = 86400             # a user who never marked anything sees the last 24 h as unread
 BELL_SEEN_MAX = 2000
@@ -703,11 +704,17 @@ def _bell_state(ctx, db, user) -> Tuple[int, Dict[str, int], int]:
     return upto, dict(st.get("seen") or {}), last
 
 
-def bell(ctx, user, limit=50) -> Dict[str, Any]:
-    """Alerts that are new for this user: one entry per alert (its latest event). Silenced, baseline-quiet and acknowledged ones never ring."""
-    db = ctx.try_db_ro()
-    if db is None:
-        return {"unread": 0, "items": [], "last": 0}
+def _bell_category(item) -> str:
+    """Which filter button of the bell an entry belongs to."""
+    if item["kind"] in ("resolved", "nodata"):
+        return item["kind"]
+    if item["kind"] == "ds_group_down" or item["severity"] in ("critical", "error"):
+        return "critical"
+    return "warning" if item["severity"] == "warning" else "info"
+
+
+def _bell_entries(ctx, db, user) -> Tuple[List[Dict[str, Any]], int]:
+    """(every unread entry of this user, newest first; newest event id)"""
     upto, seen, last = _bell_state(ctx, db, user)
     marks = ",".join("?" * (len(BELL_KINDS) + 1))
     rows = db.q("SELECT id,ts,kind,rule_id,grp,skey,severity,title,labels,value,receivers FROM events WHERE id>? AND kind IN (%s) "
@@ -738,12 +745,37 @@ def bell(ctx, user, limit=50) -> Dict[str, Any]:
                 del found[aid]
                 continue
             it["state"] = "" if it["ds"] else state.get(key, "closed")       # gone from the state table = recovered
-    items = sorted(found.values(), key=lambda x: -x["event"])
-    return {"unread": len(items), "items": items[:max(1, min(int(limit), 500))], "ids": [x["id"] for x in items], "last": last}
+    for it in found.values():
+        it["category"] = _bell_category(it)
+    return sorted(found.values(), key=lambda x: -x["event"]), last
 
 
-def bell_read(ctx, user, alert=None, event=None, upto=None) -> None:
-    """Mark one alert (up to `event`) or everything up to `upto` as read for this user."""
+def _bell_show(show) -> str:
+    show = show or "all"
+    if show not in BELL_SHOW:
+        raise _err("invalid", "show must be one of: %s" % ", ".join(BELL_SHOW))
+    return show
+
+
+def bell(ctx, user, limit=50, show=None) -> Dict[str, Any]:
+    """Alerts that are new for this user: one entry per alert (its latest event). Silenced, baseline-quiet and acknowledged ones never ring.
+    `show` narrows the returned items to one category; unread, ids and counts always cover everything."""
+    show = _bell_show(show)
+    db = ctx.try_db_ro()
+    if db is None:
+        return {"unread": 0, "items": [], "last": 0, "ids": [], "counts": {}, "matched": 0}
+    items, last = _bell_entries(ctx, db, user)
+    counts: Dict[str, int] = {}
+    for it in items:
+        counts[it["category"]] = counts.get(it["category"], 0) + 1
+    sel = items if show == "all" else [x for x in items if x["category"] == show]
+    return {"unread": len(items), "items": sel[:max(1, min(int(limit), 500))], "ids": [x["id"] for x in items], "last": last,
+            "counts": counts, "matched": len(sel)}
+
+
+def bell_read(ctx, user, alert=None, event=None, upto=None, show=None) -> None:
+    """Mark one alert (up to `event`) or everything up to `upto` as read for this user; with `show`, only that category."""
+    show = _bell_show(show)
     def num(v, what):
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise _err("invalid", "%s must be a non-negative event id" % what)
@@ -756,8 +788,12 @@ def bell_read(ctx, user, alert=None, event=None, upto=None) -> None:
             raise _err("invalid", "id must be an alert id")
     db = ctx.db_rw()
     cur, seen, last = _bell_state(ctx, db, user)
-    if alert is None:
+    if alert is None and show == "all":
         cur = max(cur, min(upto, last))
+    elif alert is None:                                # one category: the others stay unread
+        for it in _bell_entries(ctx, db, user)[0]:
+            if it["category"] == show and it["event"] <= upto:
+                seen[it["id"]] = it["event"]
     else:
         seen[alert] = max(int(seen.get(alert, 0)), min(event, last))
     seen = {k: v for k, v in seen.items() if v > cur}
