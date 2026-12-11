@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS acks(
   rule_id TEXT, grp TEXT, skey TEXT, sev TEXT);
 CREATE TABLE IF NOT EXISTS traces(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, rule_id TEXT, grp TEXT, skey TEXT, episode REAL, kind TEXT, value REAL,
-  band TEXT, sev TEXT, n INT, need INT, msg TEXT, ended REAL);
+  band TEXT, sev TEXT, n INT, need INT, msg TEXT, ended REAL, labels TEXT);
 CREATE INDEX IF NOT EXISTS traces_key ON traces(rule_id, grp, skey, episode);
 CREATE INDEX IF NOT EXISTS traces_ended ON traces(ended);
 CREATE TABLE IF NOT EXISTS control(
@@ -149,6 +149,7 @@ class Db(object):
             for c in ("rule_id", "grp", "skey", "sev"):                 # an acks table created by an earlier build of this feature
                 if c not in cols:
                     self.conn.execute("ALTER TABLE acks ADD COLUMN %s TEXT" % c)
+            _add_column(self.conn, "traces", "labels", "TEXT")          # same for the first build of the timeline
             for target, fn in sorted(_MIGRATIONS, key=lambda m: m[0]):
                 if target <= ver:
                     continue
@@ -421,8 +422,16 @@ class Db(object):
     def add_traces(self, rows):
         rows = list(rows)
         if rows:
-            self._tx(lambda c: c.executemany("INSERT INTO traces(ts,rule_id,grp,skey,episode,kind,value,band,sev,n,need,msg,ended) "
-                                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows))
+            self._tx(lambda c: c.executemany("INSERT INTO traces(ts,rule_id,grp,skey,episode,kind,value,band,sev,n,need,msg,ended,labels) "
+                                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows))
+
+    def resolved_traces(self, limit=5000):
+        """One row per resolved episode that is still kept, newest first."""
+        try:
+            return [dict(r) for r in self.q("SELECT ts,rule_id,grp,skey,episode,value,sev,labels FROM traces WHERE ended>0 AND kind='resolved' "
+                                            "ORDER BY ended DESC LIMIT ?", (limit,))]
+        except sqlite3.OperationalError:
+            return []
 
     def traces(self, rule_id, grp, skey):
         try:

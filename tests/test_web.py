@@ -433,6 +433,14 @@ class Routes(Base):
         feed(10.0, 12)                                          # resolved
         d = self.ok(self.admin.get(url))
         self.assertEqual((d["open"], d["state"], d["steps"][-1]["kind"]), (False, "resolved", "resolved"))
+        self.env.tick(1, step=1200)                             # long after the flapping window: the series itself is forgotten
+        closed = self.ok(self.admin.get("/api/alerts?state=closed&limit=500"))
+        mine = [x for x in closed["items"] if x["id"] == aid]
+        self.assertEqual([(x["history"], x["state"], x["labels"].get("host")) for x in mine], [(True, "closed", host)])   # listed once
+        self.assertEqual(closed["counts"]["extra"]["closed"], closed["total"])
+        self.assertEqual(self.ok(self.admin.get("/api/alerts?state=closed&q=%s" % host))["total"], 1)
+        self.assertNotIn(aid, [x["id"] for x in self.ok(self.admin.get("/api/alerts?limit=500"))["items"]])
+        self.ok(self.admin.get(url + "?episode=%s" % mine[0]["since"]))
         self.env.db.prune_traces(self.env.clock.now() + 8 * 86400, 7 * 86400)            # older than timeline_keep
         self.assertEqual(self.env.db.traces(*self._split(aid)), [])
         self.assertEqual(self.admin.get("/api/alerts/x~y~z/timeline").status_code, 404)

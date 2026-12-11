@@ -2,9 +2,11 @@
 confirmed within `for`. Pure functions: the engine takes a snapshot before the state machine runs and asks what moved.
 
 Display only: nothing here is read back by the engine, so it can never change what is alerted or sent.
-A row is (ts, rule_id, grp, skey, episode, kind, value, band, sev, n, need, msg, ended). `episode` is the series' `since`."""
+A row is (ts, rule_id, grp, skey, episode, kind, value, band, sev, n, need, msg, ended, labels). `episode` is the series' `since`.
+Only the `resolved` row carries labels: it is what lists the alert once its state is gone."""
 from __future__ import annotations
 
+import json
 from typing import List, Optional
 
 # kinds: start, fired, try, try_cancel, level, recovering, recover_cancel, resolved, nodata, back, notice
@@ -27,8 +29,8 @@ def observe(rule_id: str, grp: str, skey: str, before, entry, events, now: float
     sent = [e for e in events if not e.quiet and e.receivers and e.kind not in ("silenced", "nodata_closed")]
     msg = sent[-1].kind if sent else ""
 
-    def row(kind, episode, value, band, sev, n=0, ts=None, message="", ended=0.0):
-        rows.append((ts or now, rule_id, grp, skey, episode, kind, value, band or "", sev or "", n, need, message, ended))
+    def row(kind, episode, value, band, sev, n=0, ts=None, message="", ended=0.0, labels=""):
+        rows.append((ts or now, rule_id, grp, skey, episode, kind, value, band or "", sev or "", n, need, message, ended, labels))
 
     b_state = before[0] if before else None
     state = entry.state if alive else None
@@ -53,7 +55,8 @@ def observe(rule_id: str, grp: str, skey: str, before, entry, events, now: float
 
     if state in (None, "closed"):
         value = next((e.value for e in events if e.kind == "resolved"), entry.value if entry is not None else None)
-        row("resolved", since, value, "", sev, need, message=msg, ended=now)
+        labels = entry.labels if entry is not None else next((e.labels for e in events if e.labels), {})
+        row("resolved", since, value, "", sev, need, message=msg, ended=now, labels=json.dumps(labels or {}, sort_keys=True))
         return rows
     if state == "nodata":
         if b_state != "nodata":

@@ -555,7 +555,8 @@ def _alert_item(row, project, held, ack=None) -> Dict[str, Any]:
             "state": row["state"], "severity": row["sev"], "band": row["band"], "value": row["value"],
             "since": row["since"], "notified_at": row["notified_at"], "receivers": row["receivers"],
             "quiet": bool(row["quiet"]), "held_by": held.get((row["rule_id"], row["grp"], row["skey"])),
-            "nodata_since": row["nodata_since"], "flaps": row["flaps"], "pend_n": row["pend_n"], "ack": _ack_view(ack)}
+            "nodata_since": row["nodata_since"], "flaps": row["flaps"], "pend_n": row["pend_n"], "ack": _ack_view(ack),
+            "history": bool(row.get("history")), "ended": row.get("ended") or row.get("closed_at") or None}
 
 
 # ======================================================================================
@@ -584,6 +585,13 @@ def _sort_alerts(rows, key: str, descending: bool):
     keyed = [(get(r), r) for r in rows]
     have = sorted((p for p in keyed if p[0] is not None), key=lambda p: p[0], reverse=descending)
     return [r for _, r in have] + [r for k, r in keyed if k is None]
+
+
+def _resolved_history(db) -> List[Dict[str, Any]]:
+    """Resolved episodes with a kept timeline, shaped like rows of the state table. Their state is gone: only reading is possible."""
+    return [{"rule_id": t["rule_id"], "grp": t["grp"], "skey": t["skey"], "labels": _jl(t["labels"], {}), "state": "closed", "sev": t["sev"] or "",
+             "band": "", "value": t["value"], "since": t["episode"], "ended": t["ts"], "notified_at": 0, "receivers": [], "quiet": 0,
+             "nodata_since": 0, "flaps": 0, "pend_n": 0, "history": True} for t in db.resolved_traces()]
 
 
 def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=200, offset=0, cat=None, sort=None, direction=None) -> Dict[str, Any]:
@@ -621,7 +629,12 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
             counts["state"][a["state"]] = max(0, counts["state"].get(a["state"], 0) - 1)
             if a["state"] == "firing" and a["sev"]:
                 counts["severity"][a["sev"]] = max(0, counts["severity"].get(a["sev"], 0) - 1)
-    counts["extra"] = dict(counts["extra"], acked=len(acks))
+    # Closed = what the state table still holds as closed PLUS every resolved episode whose timeline is kept (timeline_keep)
+    past = _resolved_history(db) if db is not None else []
+    listed = {(p["rule_id"], p["grp"], p["skey"], round(p["since"], 3)) for p in past}
+    leftover = [r for r in rows if r["state"] == "closed" and (r["rule_id"], r["grp"], r["skey"], round(r["since"] or 0, 3)) not in listed]
+    closed_rows = leftover + past
+    counts["extra"] = dict(counts["extra"], acked=len(acks), closed=len(closed_rows))
     titles = {r.id: r.title for r in project.rules} if project is not None else {}
 
     def hk(r):
@@ -643,6 +656,8 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
         sel = [r for r in sel if r["quiet"] and r["state"] != "closed"]
     elif state == "inhibited":
         sel = [r for r in sel if hk(r)]
+    elif state == "closed":
+        sel = closed_rows
     else:
         sel = [r for r in sel if r["state"] == state]
     if severity:
@@ -668,7 +683,9 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
         sel = [r for r in sel if rule_category(r["rule_id"]) == cat]
     rank = {"firing": 0, "pending": 1, "nodata": 2, "closed": 3}
     sev_rank = {sv: i for i, sv in enumerate(reversed(SEVERITIES))}
-    sel = sorted(sel, key=lambda r: (rank.get(r["state"], 9), sev_rank.get(r["sev"], 9), -(r["since"] or 0), r["rule_id"], r["grp"]))
+    sel = sorted(sel, key=lambda r: (rank.get(r["state"], 9), sev_rank.get(r["sev"], 9), -(r.get("ended") or r["since"] or 0), r["rule_id"], r["grp"]))
+    if state == "closed":                                  # history reads best newest first, whatever the severity
+        sel = sorted(sel, key=lambda r: -(r.get("ended") or r.get("closed_at") or r["since"] or 0))
     if sort:
         sel = _sort_alerts(sel, sort, direction == "desc")
     total = len(sel)

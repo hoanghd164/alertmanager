@@ -248,7 +248,7 @@ var ICONS = {
     var u = ME.user, proj = API.project() || ME.default_project || '';
     shell.innerHTML =
       '<aside class="side"><a class="brand" href="overview.html" style="text-decoration:none"><div class="logo">' + icon('logo') + '</div><span>' + esc(ME.ui.title || 'Alertmanager') + '</span></a>' +
-      '<nav class="nav">' + NAV.map(function (n) { return n[0] === 'sep' ? '<div class="sep"></div>' : '<a href="' + n[3] + '" class="' + (n[0] === cfg.page ? 'active' : '') + '">' + icon(n[2]) + '<span>' + esc(n[1]) + '</span>' + (n[0] === 'alerts' ? '<em class="count" id="navcount" hidden></em>' : '') + '</a>'; }).join('') + '</nav>' +
+      '<nav class="nav">' + NAV.map(function (n) { return n[0] === 'sep' ? '<div class="sep"></div>' : '<a href="' + n[3] + '" class="' + (n[0] === cfg.page ? 'active' : '') + '">' + icon(n[2]) + '<span>' + esc(n[1]) + '</span>' + '</a>'; }).join('') + '</nav>' +
       '<div class="side-card"><label class="muted" style="font-size:11px" for="projsel">' + T('Project') + '</label><select id="projsel" class="select" style="width:100%;height:32px;margin:4px 0 8px">' +
       (ME.projects.length ? ME.projects : [proj]).map(function (p) { return '<option ' + (p === proj ? 'selected' : '') + ' value="' + esc(p) + '">' + esc(p) + '</option>'; }).join('') +
       '</select><div class="engine" id="engstat"><span class="live"><i></i></span> <span>…</span></div></div>' +
@@ -294,11 +294,10 @@ var ICONS = {
       if (e.key === 'Escape' && !document.querySelector('.hx.open')) closeAll();   /* an open help popover takes the first Escape (see closeQ): typed form data survives one press */
     });
     startBell();
-    // engine status in the sidebar card + firing count in the nav
+    // engine status in the sidebar card (new alerts are announced by the bell, not by a total in the nav)
     API.get('/api/status', null, { quiet: true }).then(function (s) {
       var eng = s.engine || {}, el = document.getElementById('engstat');
       el.innerHTML = '<span class="live"><i></i></span> <span>' + esc(eng.alive ? T('engine up {d} · loop {i}s', { d: fmtDur(eng.up_s), i: eng.interval || '?' }) : T('engine not running')) + '</span>';
-      var n = (s.alerts && s.alerts.firing) || 0, c = document.getElementById('navcount'); if (c && n) { c.textContent = n; c.hidden = false; }
     }, function () { document.getElementById('engstat').innerHTML = '<span>' + T('status unavailable') + '</span>'; });
   }
 

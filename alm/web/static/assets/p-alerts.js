@@ -38,9 +38,9 @@
       var heads = (admin ? [['', 'sel-col']] : []).concat([head(T('Severity'), '', 'severity'), head(T('Rule'), '', 'rule'), head(T('Group'), '', 'group'), T('Series'), head(T('Value'), 'num', 'value'), head(T('Since'), '', 'since'), T('Receivers')]);
       return table(heads, r.items.map(function (a) {
         var cells = [alertBadge(a), '<b>' + esc(a.rule) + '</b>' + (window.bellUnread(a.id) ? ' <span class="newtag">' + T('NEW') + '</span>' : '') + '<div class="muted" style="font-size:12px">' + esc(a.title) + '</div>', esc(a.group), labelsHtml(a.labels, 3), '<b>' + esc(fmtVal(a.value)) + '</b>',
-          '<span class="muted">' + esc(fmtTs(a.since)) + '</span>', (a.receivers || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') || '<span class="muted">—</span>'];
-        if (admin) cells.unshift('<input type="checkbox" class="cb" data-sel="' + esc(a.id) + '" ' + (st.sel[a.id] ? 'checked' : '') + ' aria-label="' + esc(T('Select')) + '">');
-        return { a: 'data-id="' + esc(a.id) + '"', c: cells };
+          '<span class="muted">' + esc(fmtTs(a.since)) + '</span>' + (a.state === 'closed' && a.ended ? '<div class="muted" style="font-size:12px">' + T('resolved {t}', { t: esc(fmtTs(a.ended)) }) + '</div>' : ''), (a.receivers || []).map(function (x) { return '<span class="pill">' + esc(x) + '</span>'; }).join(' ') || '<span class="muted">—</span>'];
+        if (admin) cells.unshift(a.history ? '' : '<input type="checkbox" class="cb" data-sel="' + esc(a.id) + '" ' + (st.sel[a.id] ? 'checked' : '') + ' aria-label="' + esc(T('Select')) + '">');       // history: nothing left to act on
+        return { a: 'data-id="' + esc(a.id) + '"' + (a.history ? ' data-ep="' + esc(a.since) + '"' : ''), c: cells };
       }));
     });
   }
@@ -83,7 +83,8 @@
       }
       var cb = e.target.closest('[data-sel]');
       if (cb) { if (cb.checked) { st.sel[cb.dataset.sel] = st.items.filter(function (a) { return a.id === cb.dataset.sel; })[0]; } else delete st.sel[cb.dataset.sel]; selBar(); return; }
-      var r = e.target.closest('tr[data-id]'); if (r) openAlert(r.dataset.id);
+      var r = e.target.closest('tr[data-id]'); if (!r) return;
+      if (r.dataset.ep) { if (window.bellSeen) window.bellSeen(r.dataset.id); openTimeline(r.dataset.id, r.dataset.ep); } else openAlert(r.dataset.id);
     };
     /* forget the selected alerts: the engine re-evaluates on its next loop (no cron needed). Still-bad series come back as NEW alerts and are
        sent after the rule's `for`; leftovers whose series no longer exists simply disappear. No message is sent for the forgotten ones. */

@@ -110,6 +110,7 @@
 "No values to draw.": "Không có giá trị để vẽ.",
 "Now": "Hiện tại",
 "Worst": "Tệ nhất",
+"resolved {t}": "resolve lúc {t}",
 "Prometheus gave no values for this series: the line joins the recorded steps only.": "Prometheus không trả giá trị cho series này: đường chỉ nối các bước đã ghi.",
 "Started": "Bắt đầu",
 "Step by step": "Chi tiết từng bước",
