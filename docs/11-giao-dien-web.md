@@ -55,6 +55,8 @@ alm web --host 127.0.0.1 --port 8080
 
 **Timeline của một alert** (bấm vào alert ở bảng Alerts, Overview hoặc chuông): bảng chi tiết hiện vài bước gần nhất, nút **Full timeline** mở cửa sổ gồm luồng diễn tiến, biểu đồ giá trị kèm ngưỡng, và bảng từng bước (giá trị, số lần đo đã đạt, có gửi tin không). Engine ghi: bắt đầu xấu, nổ, đổi mức, những lần chuyển **chưa đủ `for`** nên bị bỏ qua, resolved. Chỉ có từ lúc chạy bản này; alert mở từ trước chỉ hiện các lần đổi đã xác nhận. Spike ngắn không thành alert thì không lưu. Đường biểu đồ được hỏi Prometheus lúc xem (không lưu DB); không hỏi được thì nối các điểm đã ghi. Resolve xong vẫn xem được trong `timeline_keep` (Settings, mặc định `7d`): chip **Closed** ở trang Alerts liệt kê mọi đợt đã resolve trong thời gian đó (mới nhất trước, mỗi đợt một dòng, không có ô chọn), bấm vào mở timeline; hoặc qua dòng Resolved trong chuông. Menu bên trái không còn đếm tổng alert (đã có chuông).
 
+**Mốc sửa rule trong timeline:** nếu rule bị sửa (ngưỡng, `when`, hysteresis, `for`, query, states) trong lúc alert đang mở, timeline có bước **Sửa rule** kèm cũ → mới (vd `warning > 75 → warning > 85`), biểu đồ vẽ vạch dọc tại thời điểm đó và ngưỡng trước/sau. Khi alert resolve (hoặc đổi mức) **do** sửa ngưỡng, cửa sổ có thêm dòng cảnh báo giải thích: giá trị lúc đó vẫn xấu theo ngưỡng cũ. Áp cho sửa từ web lẫn sửa tay file (kể cả lúc engine đang tắt). Không ghi lại được các lần sửa trước khi chạy bản này. Timeline không ghi ai sửa (xem trang Logs, loại `audit`). Tin Telegram Resolved không đổi.
+
 ## 4. Các trang
 
 | Trang | Làm gì | Ghi chú |

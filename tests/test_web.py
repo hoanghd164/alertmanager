@@ -11,7 +11,7 @@ import warnings
 from unittest import mock
 
 from helpers_web import ADMIN_PW, NEW_PW, TOKEN, VIEWER_PW, Client, Env
-from alm import auth, service
+from alm import auth, service, trace
 from alm.web import app as webapp
 
 warnings.simplefilter("ignore", ResourceWarning)      # werkzeug test responses keep static files open until GC
@@ -444,6 +444,34 @@ class Routes(Base):
         self.env.db.prune_traces(self.env.clock.now() + 8 * 86400, 7 * 86400)            # older than timeline_keep
         self.assertEqual(self.env.db.traces(*self._split(aid)), [])
         self.assertEqual(self.admin.get("/api/alerts/x~y~z/timeline").status_code, 404)
+
+    def test_alert_timeline_marks_a_threshold_edit_that_resolved_the_alert(self):
+        host = "edit-host"
+        def feed(value, loops):
+            self.env.ds.data[("G1", "disk_used")] = [({"host": host, "job": "n"}, value)]
+            self.env.tick(loops)
+        feed(78.0, 8)
+        aid = [x["id"] for x in self.ok(self.admin.get("/api/alerts?state=firing&limit=500"))["items"] if x["labels"].get("host") == host][0]
+        url = "/api/alerts/%s/timeline" % aid.replace("~", "%7E")
+        rule = self.ok(self.admin.get("/api/rules/disk"))["rule"]
+        self.ok(self.admin.put("/api/rules/disk", json={"rule": dict(rule, levels={"85": "warning", "90": "critical"})}))
+        feed(78.0, 12)                                                             # hot reload, then `for` good samples
+        d = self.ok(self.admin.get(url))
+        marks = [s for s in d["steps"] if s["kind"] == "rule"]
+        self.assertEqual(len(marks), 1)
+        self.assertEqual((marks[0]["change"]["old"]["levels"][0], marks[0]["change"]["new"]["levels"][0]), ([70.0, "warning"], [85.0, "warning"]))
+        self.assertEqual((d["steps"][-1]["kind"], d["steps"][-1].get("by_rule")), ("resolved", True))
+
+    def test_rule_edit_mark_is_only_claimed_when_it_explains_the_step(self):
+        sig = {"query": "q", "when": ">=", "levels": {"75": "warning"}, "overrides": [{"match": {"host": "db.*"}, "levels": {"95": "warning"}}]}
+        raised = dict(sig, levels={"85": "warning"})
+        self.assertIsNone(trace.rule_change(sig, raised, {"host": "db1"}))          # this series follows an override that did not change
+        change = trace.rule_change(sig, raised, {"host": "web1"})
+        self.assertEqual(change["fields"], ["levels"])
+        for value, explained in ((78.0, True), (40.0, False)):                      # 40 would have resolved anyway
+            steps = [{"kind": "rule", "change": change}, {"kind": "resolved", "value": value, "sev": "warning"}]
+            trace.mark_explained(steps)
+            self.assertEqual(bool(steps[1].get("by_rule")), explained)
 
     @staticmethod
     def _split(aid):

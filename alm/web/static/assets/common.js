@@ -184,8 +184,23 @@
     if (d.kind === 'state') return d.states[String(v)] || fmtVal(v);
     return fmtVal(v) + (d.unit || '');
   }
+  /* "warning > 75 → warning > 85": only the thresholds that differ, plus the other parts of the rule that were edited */
+  function changeText(d, c) {
+    if (!c) return '';
+    var list = function (side) { return (side.levels || []).map(function (l) { return l[1] + ' ' + side.when + ' ' + fmtVal(l[0]) + (d.unit || ''); }); };
+    var a = list(c.old), b = list(c.new), parts = [];
+    var gone = a.filter(function (x) { return b.indexOf(x) < 0; }), added = b.filter(function (x) { return a.indexOf(x) < 0; });
+    if (gone.length || added.length) parts.push((gone.join(', ') || '—') + ' → ' + (added.join(', ') || '—'));
+    if (c.fields.indexOf('for') >= 0) parts.push('for ' + (c.old['for'] || '0') + ' → ' + (c['new']['for'] || '0'));
+    if (c.fields.indexOf('hysteresis') >= 0) parts.push('hysteresis ' + c.old.hysteresis + ' → ' + c['new'].hysteresis);
+    if (c.fields.indexOf('query') >= 0) parts.push(T('query changed'));
+    if (c.fields.indexOf('states') >= 0 || c.fields.indexOf('bad') >= 0) parts.push(T('states changed'));
+    return parts.join(' · ');
+  }
   function what(d, s) {
     var l = levelOf(d, s).text;
+    if (s.kind === 'rule') return T('Rule edited: {c}', { c: changeText(d, s.change) });
+    if (s.by_rule) return s.kind === 'resolved' ? T('Resolved because the threshold was changed') : T('Changed to {l} because the threshold was changed', { l: l });
     return { start: T('First bad value, waiting for confirmation'), fired: T('Firing: {l}', { l: l }), try: T('Moving to {l}: checking', { l: l }),
       try_cancel: T('Back before enough checks: {l} cancelled', { l: l }), level: T('Changed to {l}', { l: l }), recovering: T('Back to normal: checking'),
       recover_cancel: T('Bad again before enough checks: not resolved'), resolved: T('Resolved'), nodata: T('No data'), back: T('Data is back'),
@@ -205,7 +220,7 @@
     return '';
   }
   function mark(s) { return s.msg ? 'sent' : CANCEL[s.kind] ? 'cancel' : 'quiet'; }
-  function stepColor(d, s) { return s.kind === 'resolved' || s.kind === 'recover_cancel' ? color('ok') : s.kind === 'nodata' ? color('nodata') : s.kind === 'start' ? color('pending') : color(levelOf(d, s).sev); }
+  function stepColor(d, s) { return s.kind === 'rule' ? color('info') : s.kind === 'resolved' ||s.kind === 'recover_cancel' ? color('ok') : s.kind === 'nodata' ? color('nodata') : s.kind === 'start' ? color('pending') : color(levelOf(d, s).sev); }
   var shown = function (d) { return d.steps.filter(function (s) { return s.kind !== 'try' && s.kind !== 'recovering' && s.kind !== 'start' && s.kind !== 'back'; }); };
 
   /* drawer: the last few steps */
@@ -231,6 +246,7 @@
       else if (s.kind === 'try_cancel') node(levelOf(d, s).text + ' ?', fmtTs(s.ts, true) + ' \u00b7 ' + checks(s), stepColor(d, s), 'no');
       else if (s.kind === 'recover_cancel') node(T('OK') + ' ?', fmtTs(s.ts, true) + ' \u00b7 ' + checks(s), color('ok'), 'no');
       else if (s.kind === 'nodata') node(T('No data'), at(s), color('nodata'));
+      else if (s.kind === 'rule') node(T('Rule edited'), fmtTs(s.ts, true) + ' · ' + changeText(d, s.change), color('info'), 'edit');
       else if (s.kind === 'resolved') node(T('Resolved'), at(s), color('ok'));
       else if (d.open && i === d.steps.length - 1 && (s.kind === 'try' || s.kind === 'recovering'))
         node((s.kind === 'try' ? levelOf(d, s).text : T('OK')) + ' \u2026', T('checking now'), s.kind === 'try' ? stepColor(d, s) : color('ok'), 'no');
@@ -242,17 +258,37 @@
     var pts = v.points.length ? v.points : d.steps.filter(function (s) { return s.value !== null; }).map(function (s) { return [s.ts, s.value]; });
     if (!pts.length) return '<div class="muted">' + T('No values to draw.') + '</div>';
     var marks = d.steps.filter(function (s) { return s.value !== null && (s.kind === 'fired' || s.kind === 'level' || s.kind === 'resolved' || s.msg || CANCEL[s.kind]); });
-    var xs = pts.map(function (p) { return p[0]; }).concat(marks.map(function (s) { return s.ts; }));
-    var ys = pts.map(function (p) { return p[1]; }).concat(marks.map(function (s) { return s.value; }), d.levels.map(function (l) { return l.value; }));
+    var edits = d.steps.filter(function (s) { return s.kind === 'rule' && s.change; });
+    var moved = edits.filter(function (s) { return s.change.old.levels.length && s.change['new'].levels.length; });
+    var asLevels = function (side) { return side.levels.map(function (l) { return { value: l[0], sev: l[1] }; }); };
+    var now = moved.length ? asLevels(moved[moved.length - 1].change['new']) : d.levels;      /* labelled on the right */
+    var xs = pts.map(function (p) { return p[0]; }).concat(marks.map(function (s) { return s.ts; }), edits.map(function (s) { return s.ts; }));
+    var ys = pts.map(function (p) { return p[1]; }).concat(marks.map(function (s) { return s.value; }), now.map(function (l) { return l.value; }));
+    moved.forEach(function (s) { ys = ys.concat(asLevels(s.change.old).map(function (l) { return l.value; })); });
     var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
     if (x1 <= x0) x1 = x0 + 60;
     var pad = (y1 - y0) * 0.1 || 1; y0 -= pad; y1 += pad;
     var X = function (t) { return 80 + (t - x0) / (x1 - x0) * 760; }, Y = function (n) { return 260 - (n - y0) / (y1 - y0) * 240; };
     var s = '';
     var prev = -99;                                   /* labels sit right of the plot, pushed apart when levels are close */
-    d.levels.slice().sort(function (a, b) { return b.value - a.value; }).forEach(function (l) {
+    var line = function (l, from, to) { return '<line x1="' + from + '" x2="' + to + '" y1="' + Y(l.value) + '" y2="' + Y(l.value) + '" stroke="' + color(l.sev) + '" stroke-dasharray="5 5" opacity=".6"/>'; };
+    var since = 70;
+    moved.forEach(function (m) {                      /* the thresholds in force before each edit */
+      var low = 999;                                  /* bottom-up, so close levels do not print over each other */
+      asLevels(m.change.old).sort(function (a, b) { return a.value - b.value; }).forEach(function (l) {
+        low = Math.min(Y(l.value) - 5, low - 13);
+        s += line(l, since, X(m.ts)) + '<text x="' + (since + 6) + '" y="' + low + '">' + esc(l.sev + ' ' + fmtVal(l.value)) + '</text>';
+      });
+      since = X(m.ts);
+    });
+    now.slice().sort(function (a, b) { return b.value - a.value; }).forEach(function (l) {
       var ly = Math.max(Y(l.value) + 4, prev + 13); prev = ly;
-      s += '<line x1="70" x2="850" y1="' + Y(l.value) + '" y2="' + Y(l.value) + '" stroke="' + color(l.sev) + '" stroke-dasharray="5 5" opacity=".6"/><text x="858" y="' + ly + '">' + esc(l.sev + ' ' + fmtVal(l.value)) + '</text>';
+      s += line(l, since, 850) + '<text x="858" y="' + ly + '">' + esc(l.sev + ' ' + fmtVal(l.value)) + '</text>';
+    });
+    edits.forEach(function (m) {
+      var x = X(m.ts), left = x > 700;
+      s += '<line x1="' + x + '" x2="' + x + '" y1="14" y2="262" stroke="var(--text)" stroke-width="1.4" stroke-dasharray="2 4"/>' +
+        '<text x="' + (left ? x - 6 : x + 6) + '" y="12" text-anchor="' + (left ? 'end' : 'start') + '">' + esc(T('Rule edited')) + '<title>' + esc(changeText(d, m.change)) + '</title></text>';
     });
     var long = x1 - x0 > 86400, short = x1 - x0 < 600;
     for (var i = 0; i <= 6; i++) {
@@ -279,11 +315,21 @@
       var peak = null; if (d.kind === 'levels') d.steps.forEach(function (s) { if (s.value === null) return; var low = d.when.charAt(0) === '<'; if (peak === null || (low ? s.value < peak : s.value > peak)) peak = s.value; });
       var kpi = function (label, value) { return '<div><span class="muted">' + label + '</span><b>' + esc(value) + '</b></div>'; };
       var rows = d.steps.slice().reverse();
+      var why = '', edit = null;
+      d.steps.forEach(function (s) {
+        if (s.kind === 'rule') edit = s;
+        else if (s.by_rule && edit) {
+          var info = { c: esc(changeText(d, edit.change)), t: esc(fmtTs(edit.ts)), v: esc(val(d, s.value)) };
+          why = s.kind === 'resolved' ? T('Resolved at {v} because the rule was edited at {t} ({c}), not because the value fell under the old threshold.', info)
+            : T('The level changed at {v} because the rule was edited at {t} ({c}).', info);
+        }
+      });
       var m = openModal('<div class="row" style="margin-bottom:6px"><h3 class="grow">' + esc(d.rule) + (labs ? ' \u00b7 ' + esc(labs) : '') + '</h3><button class="iconbtn" style="width:34px;height:34px" data-x aria-label="' + esc(T('Close')) + '">' + icon('x') + '</button></div>' +
         '<div class="muted">' + T('Group') + ' ' + esc(d.group) + (d.for_s ? ' \u00b7 every ' + esc(fmtDur(d.every_s)) + ' \u00b7 for ' + esc(fmtDur(d.for_s)) : '') + '</div>' +
         (d.episodes.length > 1 ? '<div style="margin-top:10px"><select class="select" id="tlep" aria-label="' + esc(T('Episode')) + '">' + d.episodes.map(function (e) { return '<option value="' + e + '"' + (Math.abs(e - d.episode) < 0.001 ? ' selected' : '') + '>' + T('Episode from {t}', { t: esc(fmtTs(e)) }) + '</option>'; }).join('') + '</select></div>' : '') +
         '<div class="tl-kpis">' + kpi(T('Started'), fmtTs(d.episode) + (first ? ' \u00b7 ' + val(d, first.value) : '')) + (peak !== null ? kpi(T('Worst'), val(d, peak)) : '') +
         kpi(d.open ? T('Now') : T('Ended'), d.open ? val(d, d.value) + ' \u00b7 ' + (d.severity || d.state) : fmtTs(d.ended)) + kpi(T('Lasted'), fmtDur(Math.max(0, Math.round(dur)))) + kpi(T('Messages sent'), num(d.sent)) + '</div>' +
+        (why ? '<div class="banner" style="margin-top:12px">' + icon('alert') + '<div>' + why + '</div></div>' : '') +
         (d.full ? '' : '<div class="banner" style="margin-top:12px">' + icon('alert') + '<div>' + T('This alert began before step recording: only confirmed changes are shown for that part.') + '</div></div>') +
         '<div class="sec-title">' + T('Flow') + '</div>' + (d.steps.length ? flow(d) : '<span class="muted">' + T('No events.') + '</span>') +
         '<div class="sec-title">' + T('Value over time') + '</div><div id="tlchart">' + skeleton(3, 1) + '</div>' +

@@ -145,8 +145,41 @@ class Engine(object):
             if rid not in self.rules_by_id:
                 del self.next_due[rid]
 
+    def _note_rule_changes(self):
+        """Mark an edited rule in the timeline of its open alerts, so "why did it resolve?" has an answer. The previous rule is
+        remembered in the database, so edits made while the engine was stopped are seen too. Display only."""
+        try:
+            now = self.clock.now()
+            for rule in self.project.rules:
+                if not rule.enable:
+                    continue
+                key = "rulesig:%s" % rule.id
+                new = trace.rule_sig(rule)
+                text = json.dumps(new, sort_keys=True)
+                before = self.db.get_meta(key)
+                if before == text:
+                    continue
+                if before is not None:
+                    old, rows = json.loads(before), []
+                    for (rid, grp), series in self.entries.items():
+                        if rid != rule.id:
+                            continue
+                        for sk, e in series.items():
+                            if e.state not in ("firing", "nodata"):
+                                continue
+                            change = trace.rule_change(old, new, e.labels or {})
+                            if change:
+                                rows.append((now, rid, grp, sk, e.since, "rule", e.value, e.band or "", e.sev or "", 0, 0, "", 0.0,
+                                             json.dumps(change, sort_keys=True)))
+                    if rows:
+                        self.db.add_traces(rows)
+                self.db.set_meta(key, text)
+        except Exception:
+            LOG.exception("rule edits not marked in the alert timelines")
+
     def _prune_after_apply(self):
         """DB-side pruning after a successful apply; a failure here must not undo the applied config."""
+        self._note_rule_changes()
         try:
             self.db.prune_baseline([r.id for r in self.project.rules])
             self._prune_stale()

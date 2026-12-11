@@ -7,9 +7,68 @@ Only the `resolved` row carries labels: it is what lists the alert once its stat
 from __future__ import annotations
 
 import json
+import re
 from typing import List, Optional
 
-# kinds: start, fired, try, try_cancel, level, recovering, recover_cancel, resolved, nodata, back, notice
+# kinds: start, fired, try, try_cancel, level, recovering, recover_cancel, resolved, nodata, back, notice, rule
+# A `rule` row marks an edit of the rule while the alert was open (old/new thresholds as JSON in the `labels` column).
+
+_SIG_KEYS = ("query", "when", "levels", "hysteresis", "overrides", "states", "bad", "for")
+
+
+def rule_sig(rule) -> dict:
+    """The parts of a rule that can change what an open alert does next (JSON-stable)."""
+    d = rule.to_dict()
+    return json.loads(json.dumps({k: d[k] for k in _SIG_KEYS if d.get(k) not in (None, [], {})}, sort_keys=True))
+
+
+def _side(sig: dict, labels: dict) -> dict:
+    """Thresholds one series is judged by: the first matching override, else the rule's own."""
+    levels, hyst = sig.get("levels") or {}, sig.get("hysteresis", 0)
+    for ov in sig.get("overrides") or []:
+        if all(re.fullmatch(str(rx), str(labels.get(k, ""))) for k, rx in (ov.get("match") or {}).items()):
+            levels = ov.get("levels") or {}
+            hyst = hyst if ov.get("hysteresis") is None else ov["hysteresis"]
+            break
+    return {"when": sig.get("when") or ">=", "levels": sorted([float(k), s] for k, s in levels.items()), "hysteresis": float(hyst or 0),
+            "for": sig.get("for")}
+
+
+def rule_change(old: dict, new: dict, labels: dict) -> Optional[dict]:
+    """What changed for this series, or None when the edit does not concern it."""
+    a, b = _side(old, labels), _side(new, labels)
+    fields = [k for k in ("when", "levels", "hysteresis", "for") if a[k] != b[k]]
+    fields += [k for k in ("query", "states", "bad") if old.get(k) != new.get(k)]
+    return {"fields": fields, "old": a, "new": b} if fields else None
+
+
+def severity_under(side: dict, value) -> Optional[str]:
+    """Severity of `value` under one side of a change (hysteresis ignored), None = not bad."""
+    if value is None:
+        return None
+    when = side.get("when") or ">="
+    test = {">=": lambda t: value >= t, ">": lambda t: value > t, "<=": lambda t: value <= t, "<": lambda t: value < t}[when]
+    hit = None
+    for thr, sev in sorted(side.get("levels") or [], reverse=when.startswith("<")):
+        if test(thr):
+            hit = sev
+    return hit
+
+
+def mark_explained(steps: List[dict]) -> None:
+    """Set `by_rule` on a level change / resolve that only happened because the rule was edited."""
+    before = after = None
+    for s in steps:
+        if s["kind"] == "rule" and s.get("change"):
+            before = before or s["change"]["old"]
+            after = s["change"]["new"]
+        elif s["kind"] in ("fired", "level", "resolved"):
+            if before and before["levels"] and after["levels"] and s["value"] is not None:
+                now_sev = severity_under(after, s["value"])
+                expected = None if s["kind"] == "resolved" else s["sev"]
+                if s["kind"] != "fired" and now_sev == expected and severity_under(before, s["value"]) != now_sev:
+                    s["by_rule"] = True
+            before = after = None
 
 
 def snapshot(e) -> Optional[tuple]:

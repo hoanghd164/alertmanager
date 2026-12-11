@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__, auth, paths, projects as projmod
 from . import config as cfgmod
 from . import queryapi
+from . import trace as tracemod
 from .datasource import DatasourceManager, MemoryStore, Policy
 from .db import Db
 from .statemachine import Settings, classify, simulate as sm_simulate
@@ -974,6 +975,9 @@ def alert_timeline(ctx, id, episode=None) -> Dict[str, Any]:
     rule_id, grp, skey, row, labels, rows, episodes, chosen = _timeline_source(ctx, id, episode)
     mine = [x for x in rows if abs(x["episode"] - chosen) < 0.001]
     steps = [{k: x[k] for k in ("ts", "kind", "value", "band", "sev", "n", "need", "msg")} for x in mine]
+    for s, x in zip(steps, mine):
+        if s["kind"] == "rule":
+            s["change"] = _jl(x["labels"], None)
     full = any(x["kind"] == "start" for x in mine)
     if not full:                                          # opened before this version (or trimmed): fill in from the events
         newer = min([x for x in episodes if x > chosen], default=None)
@@ -985,6 +989,7 @@ def alert_timeline(ctx, id, episode=None) -> Dict[str, Any]:
                  "msg": e["kind"] if _jl(e["receivers"], []) and e["kind"] != "band_down" else ""}
                 for e in old if e["kind"] in _EVENT_AS_TRACE and (end is None or e["ts"] < end - 0.5)]
         steps = past + steps
+    tracemod.mark_explained(steps)
     project = ctx.project_or_none()
     rule = project.rule(rule_id) if project is not None else None
     now = ctx.now()
