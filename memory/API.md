@@ -176,6 +176,7 @@ Cờ chung `-p/--project`, `-c/--config-dir`, `--json`, `--no-color`, `-v`. Exit
 - `alm/queryapi.py` (token + tham số), `service.query_*`, `app.ext_guard`: `/api/ext/{groups,query,query_range,series}` chỉ GET, Bearer token, bật bằng `query_api.enable` (mặc định false).
 - Token: bảng `meta` key `query_api_tokens` (chỉ sha256), bắt buộc có hạn <= 720h; quản lý bằng session admin: `GET/POST /api/query-tokens`, `DELETE /api/query-tokens/<id>`.
 - `/api/ext/` không đọc cookie session; token không dùng được ở route khác. Rate limit theo setting `query_api.rate_per_min` (mặc định 60/phút/token, 0 = không giới hạn), đếm trong RAM của process web.
+- Scope `debug` (2026-12-12): `POST /api/query-tokens` nhận `scope` (`query` mặc định | `debug`); token cũ không có `scope` = `query`. `/api/ext/debug/*` (status, alerts, alerts/<id>/timeline, events, logs, rules[/<id>], silences, endpoints, targets, settings, notify, config-check, db, db/<bảng>, db/sql) chỉ cho token debug và khi `query_api.debug_enable` bật; token debug gọi được cả `/api/ext/query*`. Logic DB trong `alm/dbread.py` (kết nối riêng mode=ro + query_only + authorizer; `users` và `meta` chặn hẳn; 5 s, 2000 dòng). Secret che như viewer (`_viewer_secrets`), mỗi lần gọi một dòng log `debug API:`.
 
 ## Chênh lệch giữa bản thiết kế cũ của file này và code (đã sửa 2026-12-07)
 - Route mới so với bản cũ: `/api/targets/host`, `/api/rules/<id>/send-test`, `/api/rules/import`, `/api/notify/check`, `/api/settings/console`, `/api/db/backup`, `/api/db/vacuum`, `/api/endpoints/groups/<g>/endpoints/<addr>/maintenance`.

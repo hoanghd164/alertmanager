@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__, auth, paths, projects as projmod
 from . import config as cfgmod
-from . import queryapi
+from . import dbread, queryapi
 from . import trace as tracemod
 from .datasource import DatasourceManager, MemoryStore, Policy
 from .db import Db
@@ -1928,29 +1928,83 @@ def query_api_enabled(ctx) -> bool:
 
 
 def query_tokens(ctx) -> Dict[str, Any]:
-    return {"enabled": query_api_enabled(ctx), "max_hours": queryapi.MAX_HOURS, "tokens": _qapi(queryapi.tokens_list, ctx.try_db_ro(), ctx.now())}
+    return {"enabled": query_api_enabled(ctx), "debug_enabled": query_debug_enabled(ctx), "max_hours": queryapi.MAX_HOURS, "tokens": _qapi(queryapi.tokens_list, ctx.try_db_ro(), ctx.now())}
 
 
-def query_token_create(ctx, name, hours, created_by="") -> Dict[str, Any]:
-    return _qapi(queryapi.token_create, ctx.db_rw(), name, hours, created_by, ctx.now())
+def query_debug_enabled(ctx) -> bool:
+    project = ctx.project_or_none()
+    return bool(project is not None and (project.settings.get("query_api") or {}).get("debug_enable") is True)
+
+
+def query_token_create(ctx, name, hours, created_by="", scope="query") -> Dict[str, Any]:
+    return _qapi(queryapi.token_create, ctx.db_rw(), name, hours, created_by, ctx.now(), scope)
+
+
+def debug_db_tables(ctx) -> List[Dict[str, Any]]:
+    """Readable tables of the state database with columns and row counts (credential tables are listed as not readable)."""
+    ctx.db_ro()                                       # a project without a database yet answers "unavailable", not a crash
+    try:
+        return dbread.tables(ctx.db_file)
+    except dbread.DbReadError as e:
+        raise ServiceError(e.code, e.message)
+    except sqlite3.Error as e:
+        raise _err("unavailable", "state database error: %s" % e)
+
+
+def debug_db_select(ctx, sql, limit=500) -> Dict[str, Any]:
+    """One read-only SELECT on the state database, bounded in rows, time and cell size (alm/dbread.py)."""
+    ctx.db_ro()
+    try:
+        return dbread.select(ctx.db_file, sql, limit)
+    except dbread.DbReadError as e:
+        raise ServiceError(e.code, e.message)
+    except sqlite3.Error as e:
+        raise _err("unavailable", "state database error: %s" % e)
+
+
+def debug_db_rows(ctx, table, limit=100, before_id=None, where=None) -> Dict[str, Any]:
+    """Newest rows of one table (by rowid), optionally narrowed by a column filter `where` = {column: value}."""
+    known = {t["table"]: t for t in debug_db_tables(ctx)}
+    t = known.get(table) if isinstance(table, str) else None
+    if t is None:
+        raise _err("not_found", "table not found: %s" % (table if isinstance(table, str) else ""))
+    if not t["readable"]:
+        raise _err("forbidden", "table %s holds credentials and cannot be read" % table)
+    sql, args = 'SELECT rowid AS _rowid, * FROM "%s"' % table, []
+    conds = []
+    if before_id not in (None, ""):
+        try:
+            conds.append("rowid < %d" % int(before_id))
+        except (TypeError, ValueError):
+            raise _err("invalid", "before_id must be an integer")
+    for col, val in sorted((where or {}).items()):
+        if col not in t["columns"]:
+            raise _err("invalid", "unknown column %s (columns: %s)" % (col, ", ".join(t["columns"])))
+        conds.append('"%s" = %s' % (col, "'" + str(val).replace("'", "''") + "'"))        # the authorizer + query_only keep this read-only
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    sql += " ORDER BY rowid DESC"
+    return debug_db_select(ctx, sql, limit)
 
 
 def query_token_revoke(ctx, token_id) -> Dict[str, Any]:
     return _qapi(queryapi.token_revoke, ctx.db_rw(), token_id)
 
 
-def query_token_check(ctx, token) -> Dict[str, Any]:
+def query_token_check(ctx, token, need="query") -> Dict[str, Any]:
     """Authenticate a client request -> {id, name}. The token is checked before the switch, so strangers learn nothing."""
     project = ctx.project_or_none()
     rate = ((project.settings.get("query_api") or {}).get("rate_per_min") if project is not None else None)
-    row = _qapi(queryapi.token_check, ctx.try_db_ro(), token, ctx.now(), rate)
+    row = _qapi(queryapi.token_check, ctx.try_db_ro(), token, ctx.now(), rate, need)
     if not query_api_enabled(ctx):
         raise _err("forbidden", "the query API is switched off (Settings > Query API)")
+    if need == "debug" and not query_debug_enabled(ctx):
+        raise _err("forbidden", "the debug API is switched off (Settings > Query API > Allow debug tokens)")
     try:
         queryapi.token_touch(ctx.db_rw(), row["id"], ctx.now())
     except (sqlite3.Error, ServiceError):
         pass                                          # "last used" is a convenience only
-    return {"id": row["id"], "name": row.get("name", "")}
+    return {"id": row["id"], "name": row.get("name", ""), "scope": row.get("scope") or "query"}
 
 
 def query_api_groups(ctx) -> Dict[str, Any]:

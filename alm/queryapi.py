@@ -54,8 +54,12 @@ def _store(db, rows) -> None:
     db.set_meta(META_KEY, json.dumps(rows))
 
 
+SCOPES = ("query", "debug")          # query = Prometheus only; debug = that plus read-only views of alm itself (logs, state, DB)
+
+
 def _public(r, now) -> Dict[str, Any]:
     out = {k: r.get(k) for k in ("id", "name", "created", "expires", "created_by", "last_used")}
+    out["scope"] = r.get("scope") if r.get("scope") in SCOPES else "query"          # tokens made before scopes existed are `query`
     out["expired"] = float(r.get("expires") or 0) <= now
     return out
 
@@ -65,16 +69,18 @@ def tokens_list(db, now=None) -> List[Dict[str, Any]]:
     return [_public(r, now) for r in _load(db)] if db is not None else []
 
 
-def token_create(db, name, hours, created_by="", now=None) -> Dict[str, Any]:
+def token_create(db, name, hours, created_by="", now=None, scope="query") -> Dict[str, Any]:
     """-> the public row plus `token`, which is shown this once and never stored."""
     now = time.time() if now is None else now
+    if scope not in SCOPES:
+        raise QueryApiError("invalid", "scope must be one of: %s" % ", ".join(SCOPES))
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.@-]{0,39}", name):
         raise QueryApiError("invalid", "name: 1-40 letters, digits, space . _ @ -")
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 1 <= hours <= MAX_HOURS:
         raise QueryApiError("invalid", "hours must be between 1 and %d: a token always expires" % MAX_HOURS)
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     row = {"id": secrets.token_hex(4), "name": name, "hash": _hash(token), "created": now, "expires": now + float(hours) * 3600,
-           "created_by": str(created_by)[:64], "last_used": 0}
+           "created_by": str(created_by)[:64], "last_used": 0, "scope": scope}
     with _LOCK:
         rows = [r for r in _load(db) if float(r.get("expires") or 0) > now]          # expired tokens are dropped here
         if len(rows) >= MAX_TOKENS:
@@ -93,8 +99,9 @@ def token_revoke(db, token_id) -> Dict[str, Any]:
     return {"revoked": token_id}
 
 
-def token_check(db, token, now=None, rate=None) -> Dict[str, Any]:
-    """The row of a valid, unexpired token, else QueryApiError(unauthorized / too_many)."""
+def token_check(db, token, now=None, rate=None, need="query") -> Dict[str, Any]:
+    """The row of a valid, unexpired token, else QueryApiError(unauthorized / too_many). `need` = the scope of the route:
+    a `debug` token may also call `query` routes, a `query` token never reaches `debug` routes."""
     now = time.time() if now is None else now
     bad = QueryApiError("unauthorized", "invalid, expired or revoked token")
     if db is None or not isinstance(token, str) or not token.startswith(TOKEN_PREFIX) or len(token) > 200:
@@ -103,6 +110,8 @@ def token_check(db, token, now=None, rate=None) -> Dict[str, Any]:
     row = next((r for r in _load(db) if hmac.compare_digest(str(r["hash"]), want)), None)
     if row is None or float(row.get("expires") or 0) <= now:
         raise bad
+    if need == "debug" and row.get("scope") != "debug":
+        raise QueryApiError("forbidden", "this token has no access to the debug API (create a token with scope debug)")
     with _LOCK:
         hits = _HITS[row["id"]] = [t for t in _HITS.get(row["id"], []) if now - t < 60]
         limit = RATE_PER_MIN if rate is None else int(rate)        # 0 = unlimited (set in Settings > Query API)

@@ -174,6 +174,28 @@ Giới hạn: mặc định 60 request/phút mỗi token (đổi ở **Settings 
 Token **không đăng nhập được** vào console và không gọi được route nào khác; method khác `GET` bị trả 405. Mỗi query được ghi vào log `web` (tên token, IP, group, thời gian, query).
 Token đọc được **mọi metric** của project (không lọc theo label): chỉ cấp cho người được phép xem toàn bộ.
 
+### 9.1 Token phạm vi `debug` (đọc chính alm để debug)
+
+Token có hai phạm vi, chọn lúc tạo: **metric** (như trên, chỉ Prometheus) và **debug** (metric **cộng** đọc log, alert, trạng thái và database của alm, giống những gì web/CLI hiển thị).
+Phải bật thêm công tắc riêng **Settings → API truy vấn → Cho phép token debug** (`query_api.debug_enable`, mặc định tắt, có hộp xác nhận); công tắc này chỉ có tác dụng khi `query_api.enable` cũng bật. Token metric **không** gọi được `/api/ext/debug/*` (403). Hạn, thu hồi, rate limit dùng chung với token metric.
+
+| Endpoint `/api/ext/debug/…` (chỉ `GET`) | Tương đương | Tham số |
+|---|---|---|
+| `status` | trang Overview (status + health) | |
+| `alerts`, `alerts/<id>/timeline` | trang Alerts, timeline | `state`, `severity`, `rule`, `group`, `q`, `cat`, `sort`, `dir`, `limit`, `offset`; `episode` |
+| `events` | trang Logs (loại sự kiện, gồm `audit`) | `kind`, `rule`, `group`, `limit`, `before_id` |
+| `logs` | log file của alm | `source` (`engine`, `supervisor`, `web`), `level`, `q`, `limit`, `before` |
+| `rules`, `rules/<id>` | trang Rules | |
+| `silences`, `endpoints`, `targets`, `notify`, `settings`, `config-check` | các trang cùng tên (`targets` đọc cache của engine, `config-check` không probe mạng) | `active_only`; `since`, `group`, `days`; `group`, `host`, `job`, `down_only` |
+| `db` | thông tin DB + danh sách bảng đọc được | |
+| `db/<bảng>` | xem bảng, dòng mới nhất trước | `limit` (tối đa 2000), `before_id`, `where_<cột>=giá trị` |
+| `db/sql` | câu `SELECT` tự do | `sql`, `limit` (tối đa 2000) |
+
+Quyền chỉ đọc được giữ nhiều lớp: chỉ `GET`; chỉ gọi hàm đọc của `service.py`; secret (token Telegram, mật khẩu, `user:pass@`) bị che như tài khoản viewer;
+database mở bằng kết nối riêng `mode=ro` + `query_only` + authorizer của SQLite chỉ cho `SELECT`. Hai bảng **`users`** (hash mật khẩu) và **`meta`** (hash token, dấu đã đọc của chuông) **không bao giờ đọc được**, kể cả qua `db/sql`.
+Một câu SQL chạy quá 5 giây bị dừng; mỗi lần trả tối đa 2000 dòng, ô văn bản dài bị cắt ở 20000 ký tự. Mỗi lần gọi ghi một dòng vào log `web` (`debug API: token=… ip=… what=…`).
+Ví dụ: `curl -H "Authorization: Bearer $TOKEN" "https://alm.example/api/ext/debug/logs?source=engine&level=warning&limit=200"`.
+
 Client dùng sẵn `bin/alm-query` (Python chuẩn, copy sang máy client được):
 
 ```bash

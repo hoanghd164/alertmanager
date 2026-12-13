@@ -6,6 +6,7 @@ import re
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -117,6 +118,78 @@ class QueryApiWeb(unittest.TestCase):
             self.assertRaises(queryapi.QueryApiError, queryapi.build_request, kind, args, now)
         req = queryapi.build_request("query_range", {"query": "up"}, now)
         self.assertEqual((req["path"], req["params"]["end"] - req["params"]["start"]), ("/api/v1/query_range", 3600))
+
+
+class DebugApi(QueryApiWeb):
+    """Tokens of scope `debug`: alm's own state, logs and database, read only, behind a second switch."""
+
+    def dswitch(self, on):
+        r = self.admin.put("/api/settings", json={"patch": {"query_api": {"enable": True, "debug_enable": on}}})
+        self.assertEqual(r.status_code, 200, r.get_json())
+
+    def dtoken(self, name="dbg"):
+        r = self.admin.post("/api/query-tokens", json={"name": name, "hours": 1, "scope": "debug"})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(r.get_json()["scope"], "debug")
+        return r.get_json()["token"]
+
+    def test_scopes_and_switches(self):
+        qtok = self.token()["token"]
+        dtok = self.dtoken()
+        self.switch(True)
+        self.assertEqual(self.call(dtok, "/api/ext/debug/status").status_code, 403)          # debug switch still off
+        self.dswitch(True)
+        self.assertEqual(self.call(dtok, "/api/ext/debug/status").status_code, 200)
+        self.assertEqual(self.call(qtok, "/api/ext/debug/status").status_code, 403)          # a query token never reaches debug routes
+        self.assertEqual(self.call(dtok).status_code, 200)                                    # a debug token may also query Prometheus
+        self.assertEqual(self.admin.post("/api/query-tokens", json={"name": "x", "hours": 1, "scope": "root"}).status_code, 400)
+        self.assertEqual({t["scope"] for t in self.admin.get("/api/query-tokens").get_json()["tokens"]}, {"query", "debug"})
+        self.assertEqual(self.app.test_client().post("/api/ext/debug/status", headers={"Authorization": "Bearer " + dtok}).status_code, 405)
+        self.assertEqual(self.app.test_client().get("/api/ext/debug/rules").status_code, 401)
+
+    def test_reads_what_the_console_shows(self):
+        self.dswitch(True)
+        h = self.dtoken()
+        for path in ("status", "alerts", "events", "logs?source=web", "rules", "rules/disk", "silences", "endpoints", "targets", "settings", "notify",
+                     "config-check", "db"):
+            r = self.call(h, "/api/ext/debug/" + path)
+            self.assertEqual(r.status_code, 200, (path, r.get_data(as_text=True)[:200]))
+        self.assertEqual(self.call(h, "/api/ext/debug/logs?source=nope").status_code, 400)
+        aid = self.call(h, "/api/ext/debug/alerts?limit=1").get_json()["items"][0]["id"]
+        self.assertEqual(self.call(h, "/api/ext/debug/alerts/%s/timeline" % aid.replace("~", "%7E")).status_code, 200)
+        text = self.call(h, "/api/ext/debug/notify").get_data(as_text=True)
+        self.assertNotIn("123456:ABC", text)                                                   # bot tokens stay masked
+
+    def test_database_is_read_only_and_credential_tables_are_closed(self):
+        self.dswitch(True)
+        h = self.dtoken()
+        tables = {t["table"]: t for t in self.call(h, "/api/ext/debug/db/tables" if False else "/api/ext/debug/db").get_json()["tables"]}
+        self.assertTrue(tables["series"]["readable"] and tables["events"]["readable"])
+        self.assertFalse(tables["users"]["readable"] or tables["meta"]["readable"])
+        rows = self.call(h, "/api/ext/debug/db/series?limit=3").get_json()
+        self.assertTrue(rows["rows"] and rows["columns"][0] == "_rowid")
+        self.assertEqual(self.call(h, "/api/ext/debug/db/users").status_code, 403)
+        self.assertEqual(self.call(h, "/api/ext/debug/db/nope").status_code, 404)
+        self.assertEqual(self.call(h, "/api/ext/debug/db/series?where_nope=1").status_code, 400)
+        ok = self.call(h, "/api/ext/debug/db/sql?sql=" + "select count(*) as n from series").get_json()
+        self.assertEqual(ok["columns"], ["n"])
+        for bad in ("select * from users", "select value from meta", "select * from (select * from users)", "select name from sqlite_master; drop table series",
+                    "delete from series", "update series set state='x'", "with x as (select 1) delete from series", "pragma table_info(series)",
+                    "attach database '/tmp/x' as x", "select load_extension('x')"):
+            r = self.call(h, "/api/ext/debug/db/sql?sql=" + bad)
+            self.assertIn(r.status_code, (400, 403), (bad, r.get_data(as_text=True)[:150]))
+        self.assertGreater(self.env.db.q1("SELECT COUNT(*) FROM series")[0], 0)               # nothing was dropped or changed
+        self.assertEqual(self.call(h, "/api/ext/debug/db/sql?limit=2&sql=select+*+from+events").get_json()["truncated"], True)
+
+    def test_a_long_statement_is_stopped(self):
+        self.dswitch(True)
+        h = self.dtoken()
+        from alm import dbread
+        with mock.patch.object(dbread, "MAX_SECONDS", 0.05):
+            from urllib.parse import quote
+            r = self.call(h, "/api/ext/debug/db/sql?sql=" + quote("with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c"))
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("stopped", r.get_json()["error"]["message"] if "error" in r.get_json() else str(r.get_json()))
 
 
 class StaticTokenCopy(unittest.TestCase):

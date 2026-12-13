@@ -447,7 +447,7 @@ def create_app(base=None, config_dir=None):
             if proj is not None and proj not in known_projects():
                 return err_response("unauthorized", "invalid, expired or revoked token", 401)
             g.ctx = get_ctx(proj)
-            g.token = service.query_token_check(g.ctx, token.strip())
+            g.token = service.query_token_check(g.ctx, token.strip(), "debug" if request.path.startswith("/api/ext/debug/") else "query")
         except ServiceError as e:
             if e.code == "unauthorized":
                 log.warning("query API: refused token from %s", request.remote_addr)
@@ -1043,7 +1043,7 @@ def create_app(base=None, config_dir=None):
     @api("/api/query-tokens", ("POST",))
     def r_query_token_create(ctx):
         d = body()
-        return service.query_token_create(ctx, d.get("name"), d.get("hours"), g.user["name"])
+        return service.query_token_create(ctx, d.get("name"), d.get("hours"), g.user["name"], d.get("scope") or "query")
 
     @api("/api/query-tokens/<token_id>", ("DELETE",))
     def r_query_token_revoke(ctx, token_id):
@@ -1072,6 +1072,90 @@ def create_app(base=None, config_dir=None):
     @api("/api/ext/series")
     def r_ext_series(ctx):
         return ext_run(ctx, "series")
+
+    # ---- debug API: tokens of scope `debug`, GET only. The same service functions the console uses, so what a token sees is what the
+    # web/CLI show; secrets are masked, nothing here can change state. One log line per call (who, from where, what).
+    def dbg(ctx, what, out, **kw):
+        log.info("debug API: token=%s(%s) ip=%s project=%s what=%s %s", g.token["name"], g.token["id"], request.remote_addr, ctx.name, what,
+                 auth.clean_for_log(" ".join("%s=%s" % kv for kv in sorted(kw.items()) if kv[1] not in (None, "")), 300))
+        return _viewer_secrets(out)
+
+    @api("/api/ext/debug/status")
+    def r_dbg_status(ctx):
+        return dbg(ctx, "status", {"status": service.status(ctx), "health": service.health(ctx)})
+
+    @api("/api/ext/debug/alerts")
+    def r_dbg_alerts(ctx):
+        a = {k: sparam(k) for k in ("state", "severity", "rule", "group", "q", "cat", "sort")}
+        return dbg(ctx, "alerts", service.alerts(ctx, state=a["state"], severity=a["severity"], rule=a["rule"], group=a["group"], q=a["q"],
+                                                 limit=iparam("limit", 200, 1, 500), offset=iparam("offset", 0, 0, 1000000), cat=a["cat"],
+                                                 sort=a["sort"], direction=sparam("dir")), **a)
+
+    @api("/api/ext/debug/alerts/<alert_id>/timeline")
+    def r_dbg_timeline(ctx, alert_id):
+        return dbg(ctx, "timeline", service.alert_timeline(ctx, alert_id, episode=sparam("episode", 32)), alert=alert_id)
+
+    @api("/api/ext/debug/events")
+    def r_dbg_events(ctx):
+        a = {k: sparam(k) for k in ("kind", "rule", "group")}
+        return dbg(ctx, "events", service.events(ctx, limit=iparam("limit", 200, 1, 2000), before_id=iparam("before_id", None, 1, 2 ** 62), **a), **a)
+
+    @api("/api/ext/debug/logs")
+    def r_dbg_logs(ctx):
+        src = sparam("source", 32) or "engine"
+        if src not in ("engine", "supervisor", "web"):
+            raise ApiError("invalid", "source must be engine, supervisor or web", 400)
+        return dbg(ctx, "logs", service.logs(ctx, source=src, level=sparam("level", 16), q=sparam("q", 100), limit=iparam("limit", 500, 1, 5000),
+                                             before=sparam("before", 32)), source=src, level=sparam("level", 16), q=sparam("q", 100))
+
+    @api("/api/ext/debug/rules")
+    def r_dbg_rules(ctx):
+        return dbg(ctx, "rules", service.rules(ctx))
+
+    @api("/api/ext/debug/rules/<rule_id>")
+    def r_dbg_rule(ctx, rule_id):
+        return dbg(ctx, "rule", service.rule(ctx, rule_id), rule=rule_id)
+
+    @api("/api/ext/debug/silences")
+    def r_dbg_silences(ctx):
+        return dbg(ctx, "silences", service.silences(ctx, active_only=bparam("active_only")))
+
+    @api("/api/ext/debug/endpoints")
+    def r_dbg_endpoints(ctx):
+        return dbg(ctx, "endpoints", {"groups": service.endpoints(ctx),
+                                      "history": service.endpoint_history(ctx, since=sparam("since", 64) or "24h", group=sparam("group"), limit=iparam("limit", 200, 1, 2000)),
+                                      "stats": service.endpoint_stats(ctx, days=iparam("days", 7, 1, 365))}, since=sparam("since", 64))
+
+    @api("/api/ext/debug/targets")
+    def r_dbg_targets(ctx):                                    # from the engine's cache: a token never makes alm call Prometheus here
+        return dbg(ctx, "targets", service.targets(ctx, group=sparam("group"), down_only=bparam("down_only"), host=sparam("host"), refresh=False,
+                                                   job=sparam("job")), group=sparam("group"), host=sparam("host"))
+
+    @api("/api/ext/debug/settings")
+    def r_dbg_settings(ctx):
+        return dbg(ctx, "settings", _mask_obj(service.settings_get(ctx), bare=False))
+
+    @api("/api/ext/debug/notify")
+    def r_dbg_notify(ctx):
+        return dbg(ctx, "notify", service.notify_get(ctx))
+
+    @api("/api/ext/debug/config-check")
+    def r_dbg_check(ctx):
+        return dbg(ctx, "config-check", service.config_check(ctx, network=False))
+
+    @api("/api/ext/debug/db")
+    def r_dbg_db(ctx):
+        return dbg(ctx, "db", {"info": service.db_info(ctx), "tables": service.debug_db_tables(ctx)})
+
+    @api("/api/ext/debug/db/sql")
+    def r_dbg_sql(ctx):
+        sql = request.args.get("sql")
+        return dbg(ctx, "sql", service.debug_db_select(ctx, sql, iparam("limit", 500, 1, 2000)), sql=sql)
+
+    @api("/api/ext/debug/db/<table>")
+    def r_dbg_table(ctx, table):
+        where = {k[6:]: v for k, v in request.args.items() if k.startswith("where_")}        # ?where_rule_id=disk&where_kind=alert
+        return dbg(ctx, "table", service.debug_db_rows(ctx, table, iparam("limit", 100, 1, 2000), iparam("before_id", None, 1, 2 ** 62), where), table=table, **where)
 
     @api("/api/settings")
     def r_settings(ctx):

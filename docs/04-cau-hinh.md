@@ -49,6 +49,7 @@ khởi động engine.
 | Khoá | Mặc định | Ý nghĩa | Nóng |
 |---|---|---|---|
 | `query_api.enable` | `false` | cho phép client có token chạy PromQL chỉ-đọc qua `/api/ext/*` (xem [11 §9](11-giao-dien-web.md)); tắt = mọi token bị từ chối | có |
+| `query_api.debug_enable` | `false` | cho phép token phạm vi `debug` đọc log, alert, trạng thái, DB của alm qua `/api/ext/debug/*` (xem [11 §9.1](11-giao-dien-web.md)); chỉ có tác dụng khi `query_api.enable` bật | có |
 | `query_api.rate_per_min` | `60` | số request/phút/token; `0` = không giới hạn | có |
 | `msg.send_msg` | `true` | công tắc tổng cho **cảnh báo**; `false` = vẫn render, ghi nhận, **không gửi**. Tin `[TEST]` (CLI `notify test`, nút Send test) vẫn gửi thật | có |
 | `msg.show_group` | `true` | `false` = tin cảnh báo không có dòng `Datasource_group:`. Chỉ đổi nội dung tin, không đổi routing hay bộ lọc `groups` của rule | có |
