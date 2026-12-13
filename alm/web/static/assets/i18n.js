@@ -86,7 +86,6 @@
 "New alerts": "Alert mới",
 "Mark all read": "Đánh dấu đã đọc hết",
 "Mark {n} read": "Đọc {n} mục này",
-"Unresolved": "Chưa hồi phục",
 "Back before enough checks: {l} cancelled": "Quay lại trước khi đủ số lần đo: huỷ chuyển sang {l}",
 "Data is back": "Có dữ liệu trở lại",
 "First bad value, waiting for confirmation": "Giá trị xấu đầu tiên, chờ xác nhận",
