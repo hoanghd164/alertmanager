@@ -16,6 +16,7 @@ BLOCKED_TABLES = ("users", "meta")
 MAX_SECONDS = 5.0
 MAX_ROWS = 2000
 MAX_CELL = 20000                      # characters of one text cell; longer values are cut and marked
+MAX_TOTAL = 4 * 1024 * 1024           # summed length of all cells; collecting stops above this and the answer is marked truncated
 MAX_SQL = 4000
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -30,9 +31,12 @@ def _authorizer(action, arg1, arg2, dbname, source):
     if action == sqlite3.SQLITE_SELECT or action == sqlite3.SQLITE_RECURSIVE:
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_FUNCTION:
-        return sqlite3.SQLITE_DENY if str(arg2).lower() in ("load_extension", "readfile", "writefile", "edit") else sqlite3.SQLITE_OK
+        f = str(arg2).lower()
+        if f in ("load_extension", "readfile", "writefile", "edit", "zeroblob", "randomblob") or f.startswith("pragma_"):
+            return sqlite3.SQLITE_DENY                  # pragma_database_list & co would reveal the install path
+        return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_READ:
-        if str(arg1).lower() in BLOCKED_TABLES:
+        if str(arg1).lower() in BLOCKED_TABLES or str(arg1).lower().startswith("pragma_"):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY                       # insert, update, delete, attach, pragma, create, transaction control...
@@ -76,17 +80,28 @@ def select(path: str, sql: str, limit=500) -> Dict[str, Any]:
     try:
         cur = conn.execute(sql)
         cols = [d[0] for d in (cur.description or [])]
-        rows = cur.fetchmany(n + 1)
-    except sqlite3.DatabaseError as e:
+        rows = []
+        total = 0
+        byte_cut = False
+        while len(rows) < n + 1:
+            r = cur.fetchone()
+            if r is None:
+                break
+            rows.append(r)
+            total += sum(len(v) if isinstance(v, str) else 8 for v in r)
+            if total > MAX_TOTAL:
+                byte_cut = True
+                break
+    except (sqlite3.DatabaseError, sqlite3.Warning) as e:        # Python < 3.11 raises sqlite3.Warning (not an Error) for a second statement
         msg = str(e)
-        if "not authorized" in msg:
+        if "not authorized" in msg or "prohibited" in msg or "authorization denied" in msg:        # the wording differs between SQLite versions
             raise DbReadError("forbidden", "not allowed: only SELECT on tables other than %s" % ", ".join(BLOCKED_TABLES))
         if "interrupted" in msg:
             raise DbReadError("invalid", "the statement ran longer than %d seconds and was stopped" % MAX_SECONDS)
         raise DbReadError("invalid", "sql: %s" % msg)
     finally:
         conn.close()
-    return {"columns": cols, "rows": [[_cell(v) for v in r] for r in rows[:n]], "truncated": len(rows) > n}
+    return {"columns": cols, "rows": [[_cell(v) for v in r] for r in rows[:n]], "truncated": len(rows) > n or byte_cut}
 
 
 def tables(path: str) -> List[Dict[str, Any]]:

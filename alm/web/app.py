@@ -30,11 +30,15 @@ from alm import auth
 from alm import paths
 from alm import service
 from alm.service import ServiceError
+from alm.statemachine import json_safe        # NaN/Inf are kept as sample values since 2026-12-19: never put them on the wire (not valid JSON)
 
 log = logging.getLogger("alm.web")
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 IDLE_SECONDS = 12 * 3600
+KNOWN_PROJECTS_TTL = 5.0                          # seconds the project list is cached for token / project checks
+EXT_BAD_PER_MIN = 30                              # refused token attempts per client IP per minute before 429
+SESSION_MAX_SECONDS = 7 * 86400                 # absolute session lifetime, whatever the activity
 MAX_BODY = 1024 * 1024
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STATUS = {"not_found": 404, "invalid": 400, "conflict": 409, "forbidden": 403, "unavailable": 503, "internal": 500,
@@ -175,7 +179,7 @@ def _basenames(text):
 _PATH_SKIP = ("/api/",)                                            # request paths in audit messages are not install paths
 _URL_CRED = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")                 # scheme://user:pass@host
 _BARE_CRED = re.compile(r"(?<![\w.@/:=-])[A-Za-z_][\w.-]*:(?=[^\s@/:]*[A-Za-z])[^\s@/:]{3,}@(?=[\w.-])")  # user:pass@host (no scheme)
-_REDACT_KEYS = ("msg", "message", "detail", "summary", "text")
+_REDACT_KEYS = ("msg", "message", "detail", "summary", "text", "cfg_error", "rows")
 
 
 def _redact_paths(text):
@@ -186,14 +190,45 @@ def _redact_paths(text):
     return _PATH_RE.sub(sub, str(text))
 
 
-def _redact_obj(o, key=None):
-    """Deep copy where message-like strings (msg/detail/summary...) lose their directory parts (viewer accounts)."""
+def _known_paths(ctx):
+    """The install directories/files of this installation (root, config dir, db file, log dir, home), longest first."""
+    out = set()
+    for fn in (lambda: ctx.base, lambda: ctx.config_dir, lambda: ctx.db_file,
+               lambda: paths.log_dir(ctx.base, ctx.settings()), lambda: os.path.expanduser("~")):
+        try:
+            p = str(fn() or "").rstrip("/")
+        except Exception:
+            continue
+        if not p:
+            continue
+        for v in (p, os.path.realpath(p), os.path.abspath(p)):      # symlinked home, /private/var vs /var, relative base
+            v = v.rstrip("/")
+            if v.startswith("/") and len(v) >= 4:                   # never '/', '' or short roots like '/a'
+                out.add(v)
+    return sorted(out, key=len, reverse=True)
+
+
+def _mask_known(text, known):
+    """Replace only the known install paths by their basename: other paths (mount points, devices) are real data and stay."""
+    text = str(text)
+    for p in known:
+        # left boundary: '/mnt/opt/alm' is not '/opt/alm'; right boundary: '/opt/almost' is not '/opt/alm'
+        text = re.sub(r"(?<![\w.:/-])" + re.escape(p) + r"(?![\w.-])", os.path.basename(p), text)
+    return text
+
+
+def _redact_obj(o, key=None, known=None):
+    """Deep copy where message-like strings (msg/detail/summary...) lose their directory parts (viewer accounts).
+    With `known` (list of install paths) EVERY string is masked by known-path replacement only (debug tokens, event rows)."""
     if isinstance(o, dict):
-        return {k: _redact_obj(v, k) for k, v in o.items()}
+        return {k: _redact_obj(v, k, known) for k, v in o.items()}
     if isinstance(o, list):
-        return [_redact_obj(x, key) for x in o]
-    if isinstance(o, str) and key in _REDACT_KEYS:
-        return _redact_paths(o)
+        return [_redact_obj(x, key, known) for x in o]
+    if isinstance(o, str):
+        if known is not None:
+            return _mask_known(o, known)
+        if key in _REDACT_KEYS:
+            return _redact_paths(o)
     return o
 
 
@@ -269,9 +304,34 @@ def create_app(base=None, config_dir=None):
                 c = ctxs[project] = service.Context(project=project, base=base, config_dir=config_dir)
             return c
 
-    def known_projects():
+    _kp_cache = [-1e9, set()]
+    _ext_bad: Dict[str, list] = {}
+    _ext_lock = threading.Lock()
+
+    def known_projects(fresh=False):
         """Registered project names: unknown names never reach (or get cached by) the service layer."""
-        return set(p["name"] for p in service.projects(auth_ctx)["projects"])
+        now = time.monotonic()
+        if fresh or now - _kp_cache[0] > KNOWN_PROJECTS_TTL:         # projects.yml is read at most once per TTL, not once per request
+            _kp_cache[1] = set(p["name"] for p in service.projects(auth_ctx)["projects"])
+            _kp_cache[0] = now
+        return _kp_cache[1]
+
+    def ext_bad(ip, now=None, add=False):
+        """Per-IP count of refused token attempts in the last minute (add=True records one). -> (count, first_in_window)."""
+        now = time.monotonic() if now is None else now
+        with _ext_lock:
+            hits = [t for t in _ext_bad.get(ip, []) if now - t < 60]
+            first = not hits
+            if add:
+                hits.append(now)
+            if hits:
+                _ext_bad[ip] = hits
+            else:
+                _ext_bad.pop(ip, None)
+            if len(_ext_bad) > 5000:                          # bound memory against spoofed-IP floods
+                for k in list(_ext_bad)[:2500]:
+                    _ext_bad.pop(k, None)
+            return len(hits), first
 
     app.extensions["alm_ctx"] = get_ctx
     auth_ctx = get_ctx(None)                      # users live in the default project's database
@@ -409,7 +469,7 @@ def create_app(base=None, config_dir=None):
     def start_session(u):
         session.clear()
         session.permanent = False
-        session.update({"u": u["name"], "fp": u["fp"], "csrf": secrets.token_urlsafe(24), "last": time.time(), "sid": secrets.token_urlsafe(16)})
+        session.update({"u": u["name"], "fp": u["fp"], "csrf": secrets.token_urlsafe(24), "last": time.time(), "iat": time.time(), "sid": secrets.token_urlsafe(16)})
 
     def audit(user, extra=""):
         """Record a mutation as an `audit` event (never the request body: it may carry secrets)."""
@@ -442,15 +502,24 @@ def create_app(base=None, config_dir=None):
         kind, _, token = request.headers.get("Authorization", "").partition(" ")
         if kind.lower() != "bearer" or not token.strip():
             return err_response("unauthorized", "send Authorization: Bearer <token>", 401)
+        ip = str(request.remote_addr or "")
         try:
             proj = sparam("project", 64)
-            if proj is not None and proj not in known_projects():
-                return err_response("unauthorized", "invalid, expired or revoked token", 401)
-            g.ctx = get_ctx(proj)
+            unknown = proj is not None and proj not in known_projects()
+            # the token is validated FIRST: a valid token is never throttled by the bad-attempt counter. An unknown project
+            # is checked against the default project (so a typo with a valid token adds no bad hit) and then refused.
+            g.ctx = get_ctx(None if unknown else proj)
             g.token = service.query_token_check(g.ctx, token.strip(), "debug" if request.path.startswith("/api/ext/debug/") else "query")
+            if unknown:
+                g.token = None
+                return err_response("unauthorized", "invalid, expired or revoked token", 401)
         except ServiceError as e:
             if e.code == "unauthorized":
-                log.warning("query API: refused token from %s", request.remote_addr)
+                if ext_bad(ip)[0] >= EXT_BAD_PER_MIN:        # only requests with an invalid token are throttled (and counted)
+                    return err_response("too_many", "too many refused tokens from this address, try again later", 429, {"retry_after": 60})
+                n, first = ext_bad(ip, add=True)
+                if first:                                    # one line per IP per minute, not one per request
+                    log.warning("query API: refused token from %s", ip)
             return err_response(e.code, e.message, STATUS.get(e.code, 400))
         except ApiError as e:
             return err_response(e.code, e.message, e.status)
@@ -481,7 +550,7 @@ def create_app(base=None, config_dir=None):
             if not name:
                 return err_response("unauthorized", "authentication required", 401)
             now = time.time()
-            if now - float(session.get("last") or 0) > IDLE_SECONDS:
+            if now - float(session.get("last") or 0) > IDLE_SECONDS or now - float(session.get("iat") or 0) > SESSION_MAX_SECONDS:
                 session.clear()
                 return err_response("unauthorized", "session expired", 401)
             if REVOKED:
@@ -510,7 +579,7 @@ def create_app(base=None, config_dir=None):
             return err_response("forbidden", "read-only account", 403)
         try:
             proj = sparam("project", 64)
-            if proj is not None and proj not in known_projects():
+            if proj is not None and proj not in known_projects(fresh=True):          # logged-in callers: always the current list
                 return err_response("not_found", "unknown project", 404)
             g.ctx = get_ctx(proj)
         except ApiError as e:
@@ -568,10 +637,10 @@ def create_app(base=None, config_dir=None):
                 if (audited if audited is not None else request.method != "GET") and g.user:
                     audit(g.user["name"], "project=%s" % getattr(g.ctx, "name", ""))
                 if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], int):
-                    r = jsonify(out[0])
+                    r = jsonify(json_safe(out[0]))
                     r.status_code = out[1]
                     return r
-                return jsonify(out if out is not None else {"ok": True})
+                return jsonify(json_safe(out) if out is not None else {"ok": True})
             wrapper.__name__ = "api_" + re.sub(r"\W", "_", rule + "_".join(methods))
             app.route(rule, methods=list(methods))(wrapper)
             return fn
@@ -593,6 +662,10 @@ def create_app(base=None, config_dir=None):
         for who in auth.THROTTLE.pop_spray():
             audit(_clean(who), "possible password spraying on %s" % _clean(who))
         if not user:
+            note = ""
+            if request.headers.get("X-Forwarded-For") and not app.config["ALM_TRUST_PROXY"]:
+                note = " (X-Forwarded-For present but web.trust_proxy is off: every client behind the proxy shares this IP throttle)"
+            log.warning("login failed user=%s ip=%s%s", _clean(name), request.remote_addr, note)
             raise ApiError("invalid_credentials", "invalid username or password", 401)
         start_session(user)
         return jsonify(me_payload(public_user(user)))
@@ -633,7 +706,8 @@ def create_app(base=None, config_dir=None):
     # ---- read-only status
     @api("/api/status")
     def r_status(ctx):
-        return service.status(ctx)
+        out = service.status(ctx)
+        return out if g.user["role"] == "admin" else _redact_obj(out)
 
     @api("/api/health")
     def r_health(ctx):
@@ -738,7 +812,7 @@ def create_app(base=None, config_dir=None):
     def r_events(ctx):
         out = service.events(ctx, limit=iparam("limit", 100, 1, 1000), kind=sparam("kind"), rule=sparam("rule"),
                              group=sparam("group"), before_id=iparam("before_id", None, 1, 2 ** 62))
-        return out if g.user["role"] == "admin" else _redact_obj(out)
+        return out if g.user["role"] == "admin" else _redact_obj(out, known=_known_paths(ctx))
 
     # ---- rules
     @api("/api/rules")
@@ -1078,7 +1152,7 @@ def create_app(base=None, config_dir=None):
     def dbg(ctx, what, out, **kw):
         log.info("debug API: token=%s(%s) ip=%s project=%s what=%s %s", g.token["name"], g.token["id"], request.remote_addr, ctx.name, what,
                  auth.clean_for_log(" ".join("%s=%s" % kv for kv in sorted(kw.items()) if kv[1] not in (None, "")), 300))
-        return _viewer_secrets(out)
+        return _redact_obj(_viewer_secrets(out), known=_known_paths(ctx))          # a debug token must not learn the install paths either
 
     @api("/api/ext/debug/status")
     def r_dbg_status(ctx):
@@ -1145,7 +1219,7 @@ def create_app(base=None, config_dir=None):
 
     @api("/api/ext/debug/db")
     def r_dbg_db(ctx):
-        return dbg(ctx, "db", {"info": service.db_info(ctx), "tables": service.debug_db_tables(ctx)})
+        return dbg(ctx, "db", {"info": {k: v for k, v in service.db_info(ctx).items() if k != "path"}, "tables": service.debug_db_tables(ctx)})
 
     @api("/api/ext/debug/db/sql")
     def r_dbg_sql(ctx):
@@ -1214,7 +1288,10 @@ def create_app(base=None, config_dir=None):
     @api("/api/users")
     def r_users(ctx):
         keep = ("name", "role", "must_change", "locked_until", "locked", "last_login", "created")
-        return [{k: u.get(k) for k in keep if k in u} for u in service.users(auth_ctx)]   # never pw_hash / fails
+        rows = service.users(auth_ctx)
+        if g.user["role"] != "admin":
+            rows = [u for u in rows if u.get("name") == g.user["name"]]          # viewers see only their own account
+        return [{k: u.get(k) for k in keep if k in u} for u in rows]   # never pw_hash / fails
 
     # ---- logs / engine / config / db
     @api("/api/logs")
@@ -1236,7 +1313,7 @@ def create_app(base=None, config_dir=None):
         # `q` is a plain case-insensitive substring (done by the service): no regex, so no ReDoS
         # with a cursor the service reads its maximum (5000 lines) and `limit` applies AFTER the cursor filter
         lines = service.logs(ctx, source=src, level=sparam("level", 16), q=q, limit=5000 if cursor is not None else lim,
-                             before=sparam("before", 64))
+                             before=sparam("before", 64), all_projects=(g.user["role"] == "admin"))
         truncated = False
         if cursor is not None:
             # the service only keeps its newest 5000 matching lines: when the oldest of them is already at/after the cursor, older new

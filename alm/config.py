@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from . import paths
-from .util import atomic_write, parse_duration
+from .util import atomic_write, backup_sort_key, backup_stamp, parse_duration
 
 log = logging.getLogger("alm.config")
 
@@ -55,9 +55,10 @@ LOG_LEVEL_NAMES = ("debug", "info", "warning", "error", "critical")
 IDENTITY_DROP = frozenset({"__name__", "prometheus", "prometheus_replica", "__replica__"})
 BAND_MODES = ("up_only", "improving", "both")
 ABSENT_MODES = ("nodata", "resolve")
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")          # receiver/group/channel names
-FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.ya?ml$")   # rule file base names
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}\Z")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")         # receiver/group/channel names
+FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.ya?ml\Z")  # rule file base names
+_HYST_MAX = 1e15                                                     # larger hysteresis values are never meant
 SHARED_DIR = "shared"                                                # ../shared/x.yml is allowed
 FAR_FUTURE = 253402300799.0                                          # `maintenance: true`
 
@@ -761,6 +762,9 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
             if hyst < 0:
                 e("`hysteresis` must be >= 0")
                 hyst = 0.0
+            elif hyst > _HYST_MAX:
+                e("`hysteresis` %s is absurdly large (max %s)" % (fmt_num(hyst), fmt_num(_HYST_MAX)))
+                hyst = 0.0
         except ValueError as ex:
             e("`hysteresis`: %s" % ex)
         ov_raw = merged.get("overrides")
@@ -781,6 +785,12 @@ def parse_rule(raw, defaults=None, file="", line=0) -> Tuple[Optional[Rule], Lis
             if ov.get("hysteresis") is not None:
                 try:
                     oh = _num(ov["hysteresis"], "hysteresis")
+                    if oh < 0:
+                        e("%s: `hysteresis` must be >= 0" % where)
+                        oh = None
+                    elif oh > _HYST_MAX:
+                        e("%s: `hysteresis` %s is absurdly large (max %s)" % (where, fmt_num(oh), fmt_num(_HYST_MAX)))
+                        oh = None
                 except ValueError as ex:
                     e("%s: %s" % (where, ex))
             overrides.append(Override({str(k): str(v) for k, v in m.items()}, lv,
@@ -1065,6 +1075,11 @@ class NotifyConfig(object):
     # -- validation -------------------------------------------------------------------
     def _validate(self):
         err, warn = self.errors, self.warnings
+        for cname, ch in list(self.channels.items()):      # one place: `type: Telegram` works at send time too
+            if isinstance(ch, dict) and isinstance(ch.get("type"), str) and ch["type"] != ch["type"].strip().lower():
+                ch = dict(ch)
+                ch["type"] = ch["type"].strip().lower()
+                self.channels[cname] = ch
         for cname, ch in self.channels.items():
             w = "channel '%s'" % cname
             if not NAME_RE.match(cname):
@@ -1195,7 +1210,7 @@ class NotifyConfig(object):
         except ValueError:
             topic = None
         return {"name": name, "channel": r.get("channel"),
-                "type": str((ch or {}).get("type", "")) if isinstance(ch, dict) else "",
+                "type": str((ch or {}).get("type", "")).strip().lower() if isinstance(ch, dict) else "",
                 "chat_id": str(r.get("chat_id", "")).strip(), "topic_id": topic,
                 "channel_cfg": ch if isinstance(ch, dict) else {}}
 
@@ -1207,7 +1222,39 @@ class NotifyConfig(object):
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
-def _validate_settings(s, errs):
+_SECTION_EXTRA_KEYS = {
+    # keys read by datasource.Policy.from_settings (settings.yml names + short aliases), engine (targets_refresh)
+    "datasource_policy": ("groups", "targets_refresh", "targets_ttl", "targets_ttl_s", "flap_window", "flap_min_samples",
+                          "flap_error_rate", "ewma_alpha", "probe_interval_s", "promote_min_s", "latency_for_s",
+                          "min_active_s", "timeout_s"),
+    "logging": (),
+}
+_PROXY_KEYS = ("enable", "http", "https", "ipaddr", "port")
+
+
+def _warn_unknown_setting_keys(s, warns):
+    """WARNING (never an error) for keys inside a settings section that nothing reads (typo catcher)."""
+    base = default_settings()
+    for sect, dv in base.items():
+        if not isinstance(dv, dict) or sect == "rule_defaults":
+            continue
+        cur = s.get(sect)
+        if not isinstance(cur, dict):
+            continue
+        known = set(dv) | set(_SECTION_EXTRA_KEYS.get(sect, ()))
+        for k in cur:
+            if k not in known:
+                warns.append("main.yml: unknown setting default.%s.%s (typo? it is ignored; known: %s)"
+                             % (sect, k, ", ".join(sorted(known))))
+    px = (s.get("datasource_policy") or {}).get("proxies") if isinstance(s.get("datasource_policy"), dict) else None
+    if isinstance(px, dict):
+        for k in px:
+            if k not in _PROXY_KEYS:
+                warns.append("main.yml: unknown setting default.datasource_policy.proxies.%s (known: %s)"
+                             % (k, ", ".join(_PROXY_KEYS)))
+
+
+def _validate_settings(s, errs, warns=None):
     def get(path, root=None):
         cur = s if root is None else root
         for p in path.split("."):
@@ -1347,6 +1394,17 @@ def _validate_settings(s, errs):
     cf = get("config_files")
     if cf is not None and not (isinstance(cf, list) and all(isinstance(x, str) for x in cf)):
         errs.append("main.yml: default.config_files must be a list of file paths (got %r)" % (cf,))
+    dpx = get("datasource_policy.proxies")
+    if dpx is not None and not isinstance(dpx, dict):
+        errs.append("main.yml: default.datasource_policy.proxies must be a mapping (got %r)" % (dpx,))
+    elif isinstance(dpx, dict):
+        boolean("datasource_policy.proxies.enable")
+        if dpx.get("enable") is True and str(dpx.get("ipaddr", "")).strip().lower() == "x":
+            errs.append("main.yml: default.datasource_policy.proxies.ipaddr is the placeholder 'x'; set a real host")
+    if get("telegram_proxies.enable") is True and str(get("telegram_proxies.ipaddr")).strip().lower() == "x":
+        errs.append("main.yml: default.telegram_proxies.ipaddr is the placeholder 'x' while enable is true; set a real host")
+    if warns is not None:
+        _warn_unknown_setting_keys(s, warns)
 
 
 # --------------------------------------------------------------------------------------
@@ -1512,7 +1570,7 @@ def _load_core(project_dir, overlay=None):
         if k in ("datasources", "rules"):
             continue
         warnings.append("main.yml: unknown setting default.%s (typo? it is ignored)" % k)
-    _validate_settings(settings, errors)
+    _validate_settings(settings, errors, warnings)
     dbp = settings["database"].get("path")
     if isinstance(dbp, str):
         settings["database"]["path"] = dbp.replace("<project>", paths.project_name(pd))
@@ -1749,6 +1807,51 @@ def _rule_severities(r):
     return sev
 
 
+def shared_database_problems(project: Project, warns: Optional[List[str]] = None) -> List[str]:
+    """Errors for ENABLED sibling projects (same config dir) whose resolved database.path is the same file as this
+    project's: two engines on one SQLite state corrupt each other's alerts. A disabled sibling only adds a warning
+    (to `warns` when given) so a healthy enabled engine is never refused because of a retired project."""
+    out: List[str] = []
+    pd = project.dir
+    parent = os.path.dirname(pd)
+    reg = os.path.join(parent, "projects.yml")
+    on = None                                           # None = no readable registry: treat every sibling as enabled
+    if os.path.isfile(reg):
+        try:
+            from . import projects as _projects
+            on = set(_projects.enabled(reg, create=False))
+        except Exception:
+            on = None
+    try:
+        mine = os.path.realpath(paths.db_path(project.ident, project.settings))
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return out
+    for n in names:
+        sd = os.path.join(parent, n)
+        if (n == os.path.basename(pd) or n.startswith(".") or n.lower() == SHARED_DIR or not NAME_RE.match(n)
+                or not os.path.isfile(os.path.join(sd, "main.yml"))):
+            continue
+        try:
+            with open(os.path.join(sd, "main.yml"), encoding="utf-8") as f:
+                raw = yaml.safe_load(f)
+            dflt = raw.get("default") if isinstance(raw, dict) else None
+            p = ((dflt or {}).get("database") or {}).get("path") if isinstance(dflt, dict) else None
+            sset = {"database": {"path": str(p).replace("<project>", paths.project_name(sd))}} if p else None
+            other = os.path.realpath(paths.db_path(paths.project_name(sd), sset))
+        except Exception:
+            continue
+        if other == mine:
+            if on is not None and n not in on:
+                if warns is not None:
+                    warns.append("main.yml: default.database.path resolves to %s, the same database file as the disabled "
+                                 "project '%s'; do not enable both" % (mine, n))
+                continue
+            out.append("main.yml: default.database.path resolves to %s, the same database file as project '%s'; two projects "
+                       "must never share one database" % (mine, n))
+    return out
+
+
 def lint(project: Project) -> Tuple[List[str], List[str]]:
     """Semantic checks. Returns (errors, warnings); location suffix ``[file:line]`` where known."""
     errs: List[str] = []
@@ -1756,6 +1859,7 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
     warns.extend(project.notify.warnings)
     s = project.settings
     nt = project.notify
+    errs.extend(shared_database_problems(project, warns))
     ids: Dict[str, Rule] = {}
     group_names = list(project.datasources)
 
@@ -1882,6 +1986,11 @@ def lint(project: Project) -> Tuple[List[str], List[str]]:
         if r.every_s < int(s.get("interval") or 0):
             W("`every` (%ds) is below the engine interval (%ss); it effectively runs every %ss"
               % (r.every_s, s.get("interval"), s.get("interval")))
+
+        if r.repeat_s > 0 and (r.repeat_s < r.every_s or r.repeat_s < int(s.get("interval") or 0)):
+            W("`repeat` (%ds) is shorter than `every` (%ds) / the engine interval (%ss); a reminder is sent at most once per "
+              "loop, so it effectively repeats every %ds"
+              % (r.repeat_s, r.every_s, s.get("interval"), max(r.every_s, int(s.get("interval") or 0))))
 
         # query structure (not a PromQL parser)
         qp = promql_structure_problem(getattr(r, "query", ""))
@@ -2492,7 +2601,7 @@ _BACKUP_KEEP = 20
 
 
 def _backup_name_re(base, h):
-    return re.compile(r"^%s\.\d{8}-\d{6}\.%s(\.\d+)?$" % (re.escape(base), h))
+    return re.compile(r"^%s\.(\d{8}-\d{6})\.%s(?:\.(\d+))?\Z" % (re.escape(base), h))
 
 
 def _backup_file(pd, path, keep=_BACKUP_KEEP):
@@ -2508,7 +2617,8 @@ def _backup_file(pd, path, keep=_BACKUP_KEEP):
         pass
     base = os.path.basename(path)
     h = hashlib.sha1(_rel(pd, path).encode("utf-8")).hexdigest()[:6]
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    rx = _backup_name_re(base, h)
+    stamp = backup_stamp([m.group(1) for m in (rx.match(f) for f in os.listdir(bdir)) if m])   # never before an older backup
     bpath = os.path.join(bdir, "%s.%s.%s" % (base, stamp, h))
     n = 1
     while os.path.exists(bpath):
@@ -2526,9 +2636,8 @@ def _backup_file(pd, path, keep=_BACKUP_KEEP):
         os.chmod(bpath, bmode)                 # not subject to the umask
     except OSError:
         pass
-    rx = _backup_name_re(base, h)
-    olds = sorted(f for f in os.listdir(bdir) if rx.match(f))
-    for f in olds[:-keep]:
+    olds = sorted((backup_sort_key(m.group(1), m.group(2)), f) for f, m in ((f, rx.match(f)) for f in os.listdir(bdir)) if m)
+    for _k, f in olds[:-keep]:
         try:
             os.remove(os.path.join(bdir, f))
         except OSError:
@@ -3287,16 +3396,41 @@ def write_settings(project_dir, patch) -> None:
     if not isinstance(patch, dict):
         raise ConfigError(["settings patch must be a mapping"])
     patch = _clean_keep_none(patch)
+    _WRITE_WARN.items = []
+    changed = []
 
     def mutate(overlay):
+        del changed[:]
         path = os.path.join(pd, "main.yml")
         doc, _ = _rt_map(path, overlay)
         if not isinstance(doc.get("default"), CommentedMap):
             doc["default"] = CommentedMap()
+        for key, new in _flat_patch(patch):
+            if key in RESTART_KEYS or key.startswith(RESTART_PREFIXES):
+                cur = doc["default"]
+                for part in key.split("."):
+                    cur = cur.get(part) if hasattr(cur, "get") else None
+                if cur != new:
+                    changed.append(key)
         _patch(doc["default"], patch)
         overlay[path] = _rt_dump(doc)
 
     _transaction(pd, mutate)
+    for key in changed:
+        _WRITE_WARN.items.append("restart required: default.%s is read only at engine start" % key)
+
+
+RESTART_KEYS = ("database.path", "msg.telegram_workers")      # settings the engine reads only at start (docs/04-cau-hinh.md)
+RESTART_PREFIXES = ("logging.",)
+
+
+def _flat_patch(d, prefix=""):
+    for k, v in d.items():
+        if isinstance(v, dict):
+            for item in _flat_patch(v, prefix + str(k) + "."):
+                yield item
+        else:
+            yield prefix + str(k), v
 
 
 def _clean_keep_none(o):

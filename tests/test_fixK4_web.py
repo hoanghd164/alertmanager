@@ -74,10 +74,11 @@ class K27Paths(Base):
         self.assertEqual(out[0]["id"], "/keep/me")
 
     def test_viewer_events_and_health(self):
-        ev = [{"id": 1, "msg": "boom at /opt/alm/db/p.sqlite"}]
+        dbf = os.path.join(self.env.base, "db", "p.sqlite")          # events mask the KNOWN install paths only (round 2)
+        ev = [{"id": 1, "msg": "boom at %s on /dev/sda1" % dbf}]
         with mock.patch.object(service, "events", return_value=ev):
-            self.assertEqual(self.viewer.get("/api/events").get_json()[0]["msg"], "boom at p.sqlite")
-            self.assertIn("/opt/alm", self.admin.get("/api/events").get_json()[0]["msg"])
+            self.assertEqual(self.viewer.get("/api/events").get_json()[0]["msg"], "boom at p.sqlite on /dev/sda1")
+            self.assertIn(dbf, self.admin.get("/api/events").get_json()[0]["msg"])
         h = {"checks": [{"summary": "s", "detail": ["/opt/alm/db/p.sqlite"]}]}
         with mock.patch.object(service, "health", return_value=h):
             self.assertEqual(self.viewer.get("/api/health").get_json()["checks"][0]["detail"], ["p.sqlite"])

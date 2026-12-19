@@ -145,10 +145,10 @@ class Db(object):
             if ver > SCHEMA_VERSION:
                 raise RuntimeError("database schema %d is newer than this program (%d)" % (ver, SCHEMA_VERSION))
             self.conn.executescript(SCHEMA)
-            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(acks)")}
             for c in ("rule_id", "grp", "skey", "sev"):                 # an acks table created by an earlier build of this feature
-                if c not in cols:
-                    self.conn.execute("ALTER TABLE acks ADD COLUMN %s TEXT" % c)
+                _add_column(self.conn, "acks", c, "TEXT")               # tolerant to another process adding it first
+            for c in Entry.COLUMNS:                                     # a series table from an older build lacks newer Entry columns
+                _add_column(self.conn, "series", c, "")                 # (NULLs load as defaults, see Entry.from_row)
             _add_column(self.conn, "traces", "labels", "TEXT")          # same for the first build of the timeline
             for target, fn in sorted(_MIGRATIONS, key=lambda m: m[0]):
                 if target <= ver:

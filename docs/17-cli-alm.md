@@ -69,7 +69,7 @@ Lỗi dịch vụ in một dòng `alm: <thông báo>` ra stderr; với `--json` 
 | Điều khiển | `engine run|reload|pause|resume`, `supervisor`, `web` |
 | Quản trị | `project list|enable|disable|default|create`, `user list|add|passwd|del|lock|unlock`, `db backup|info|vacuum`, `logs`, `version` |
 
-Cũng có: `alm project delete NAME [--yes]` (chạy thử mặc định, chuyển vào `config/.trash`) và `alm db prune-history (--older AGE | --before DATE) [--yes]`.
+Cũng có: `alm project delete NAME [--yes]` (chạy thử mặc định, kiểm tra như bản thật: phải tồn tại, đã disable, không phải project cuối; chuyển vào `config/.trash`; chạy thử hỗ trợ `--json`) và `alm db prune-history (--older AGE | --before DATE) [--yes]`.
 Không có trong CLI cố ý: `user add --password` (cố ý không có: mật khẩu qua prompt hoặc `--password-stdin`).
 
 ## 3. Trạng thái
@@ -393,7 +393,7 @@ alm rule rm ID [--yes] [--purge-history]     xoá (dry-run mặc định); --pur
 alm rule enable ID | disable ID              bật / tắt
 alm rule copy ID NEW_ID [--enable]           nhân bản (bản sao TẮT trừ khi có --enable, tránh báo trùng)
 alm rule import FILE|- [--overwrite]         nhập nhiều rule từ YAML (id đã có bị bỏ qua)
-alm rule export [ID...] [-o FILE] [--force]  in YAML (tất cả hoặc theo id); đích đã có thì cần --force
+alm rule export [ID...] [-o FILE] [--force]  in YAML (tất cả hoặc theo id); đích đã có (hoặc là symlink) thì cần --force; ghi nguyên tử (file tạm `mkstemp` cùng thư mục + rename; `--force` giữ nguyên quyền file cũ). `alm rule lint FILE` nhận cả một rule đơn (mapping có `id`), `alm sim`: `override:` phải là mapping (sai = exit 3), danh sách giá trị nhận `DOWN`
 alm rule send-test ID [--to NAME] [--band KEY] [--kind alert|resolved] [--preview]   gửi THẬT một alert mẫu của rule tới receiver/group (bỏ qua send_msg=false); mặc định band nặng nhất theo thứ hạng severity (toán tử `>`/`<` dùng giá trị mẫu vượt ngưỡng một chút; `--kind resolved` với rule `states` chỉ có state xấu dùng giá trị nằm ngoài mọi khoảng); exit 2 nếu BẤT KỲ receiver nào gửi lỗi
 ```
 
@@ -490,7 +490,7 @@ Khái niệm: [09](09-nguon-du-lieu.md).
 | `alm endpoint show GROUP` | một group chi tiết (leader từ khi nào, canary, ewma, chuỗi OK, lỗi cuối) |
 | `alm endpoint check [GROUP]` | thăm dò **ngay** (live), không đổi state engine. Exit 2 nếu có endpoint lỗi |
 | `alm endpoint history [--since 7d] [--group G] [--limit N]` | lịch sử đổi leader (`endpoint_events`, không tự xoá) |
-| `alm endpoint stats [--since 30d]` | khả dụng %, tỉ lệ làm leader, số lần đổi, no-data, latency p50/p95, verdict |
+| `alm endpoint stats [--since 30d]` (số ngày nguyên: `7d`, `48h`; `12h` bị từ chối vì số liệu lưu theo ngày UTC) | khả dụng %, tỉ lệ làm leader, số lần đổi, no-data, latency p50/p95, verdict |
 | `alm endpoint maintenance GROUP ENDPOINT --until WHEN` | bảo trì; `WHEN` = `2h`, `2026-12-06T06:00:00` hoặc `forever` |
 | `alm endpoint clear GROUP ENDPOINT` | kết thúc bảo trì |
 | `alm target summary|list|coverage|show` | scrape target của Prometheus (xem dưới) |

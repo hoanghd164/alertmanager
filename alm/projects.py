@@ -35,7 +35,7 @@ LOG = logging.getLogger(__name__)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(ROOT, "config")
 FILE = os.path.join(CONFIG_DIR, "projects.yml")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}\Z")
 RESERVED = ("shared",)                        # config/shared holds files shared by projects
 LANGUAGES = ("en", "vi")
 THEMES = ("auto", "light", "dark")
@@ -93,14 +93,17 @@ def _locked(path):
 def discover(path=FILE) -> List[str]:
     """Project directories (valid names only) that have a main.yml."""
     out = []
-    for p in glob.glob(os.path.join(_cdir(path), "*", "main.yml")):
+    for p in glob.glob(os.path.join(glob.escape(_cdir(path)), "*", "main.yml")):
         n = os.path.basename(os.path.dirname(p))
         if NAME_RE.match(n) and n.lower() not in RESERVED:
             out.append(n)
     return sorted(out)
 
 
-def _load(path, create, enable=None):
+def _load(path, create, enable=None, for_write=False):
+    """Registry as a dict. READING hides entries whose directory has no main.yml; `for_write` (a read-modify-write cycle)
+    keeps them, so a project whose dir is momentarily unreadable is never dropped (or disabled) by an unrelated save,
+    and refuses an empty / non-mapping projects.yml instead of rebuilding it as all-disabled."""
     if not os.path.exists(path):
         if not create:
             return {"default": None, "projects": {}, "web": {}}
@@ -114,7 +117,11 @@ def _load(path, create, enable=None):
         _save(data, path)
         return data
     with open(path, "r", encoding="utf-8") as f:
-        data = _yaml().load(f) or {}
+        data = _yaml().load(f)
+    if for_write and (not isinstance(data, dict) or not data):
+        raise ValueError("%s is empty or not a mapping; refusing to rewrite the project registry (restore it from "
+                         "%s or fix it by hand)" % (path, os.path.join(_cdir(path), ".backup")))
+    data = data or {}
     if not data.get("projects"):
         data["projects"] = {}
     if data.get("web") is None:
@@ -123,9 +130,10 @@ def _load(path, create, enable=None):
     for name in found:                       # directories added by hand show up (disabled)
         if name not in data["projects"]:
             data["projects"][name] = {"enabled": False}
-    for name in list(data["projects"].keys()):   # deleted / invalid ones disappear
-        if name not in found:
-            del data["projects"][name]
+    if not for_write:
+        for name in list(data["projects"].keys()):   # deleted / invalid ones disappear (from the view only)
+            if name not in found:
+                del data["projects"][name]
     if data.get("default") not in data["projects"]:
         data["default"] = next(iter(data["projects"]), None)
     return data
@@ -154,6 +162,13 @@ def save(data, path=FILE) -> None:
 
 def enabled(path=FILE, create=True) -> List[str]:
     """Names of enabled projects. `create=False` (supervisor): a missing file is never recreated."""
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            blank = not fh.read().strip()
+    else:
+        blank = False
+    if blank:
+        raise ValueError("%s is empty; refusing to treat every project as disabled" % path)
     data = load(path, create=create)
     if not isinstance(data.get("projects"), dict):
         raise ValueError("projects must be a mapping of name -> {enabled: true|false}")
@@ -173,7 +188,7 @@ def enabled(path=FILE, create=True) -> List[str]:
 
 def _mutate(path, fn):
     with _locked(path):
-        data = _load(path, True)
+        data = _load(path, True, for_write=True)
         fn(data)
         _save(data, path)
         return data
@@ -184,8 +199,10 @@ def set_enabled(name, flag, path=FILE):
     check_name(name)
 
     def fn(data):
-        if name not in data["projects"]:
+        if name not in data["projects"] or (name not in discover(path) and bool(flag)):   # a ghost entry may still be disabled
             raise KeyError("project '%s' not found" % name)
+        if flag:
+            _refuse_shared_database(name, path)
         if not isinstance(data["projects"][name], dict):
             data["projects"][name] = {}
         data["projects"][name]["enabled"] = bool(flag)
@@ -193,12 +210,24 @@ def set_enabled(name, flag, path=FILE):
     return _mutate(path, fn)
 
 
+def _refuse_shared_database(name, path):
+    """Enabling `name` must not give two ENABLED projects one SQLite file (two engines would corrupt each other)."""
+    from . import config                                  # lazy: config imports this module lazily too
+    try:
+        proj = config.load_project(os.path.join(_cdir(path), name))
+        problems = config.shared_database_problems(proj)
+    except Exception:
+        return                                            # an unreadable project is reported by its own lint, not here
+    if problems:
+        raise ValueError("cannot enable '%s': %s" % (name, problems[0]))
+
+
 def set_default(name, path=FILE):
     """Project opened first by the console."""
     check_name(name)
 
     def fn(data):
-        if name not in data["projects"]:
+        if name not in data["projects"] or name not in discover(path):
             raise KeyError("project '%s' not found" % name)
         data["default"] = name
 
@@ -334,11 +363,22 @@ def delete(name, path=FILE):
     def fn(data):
         if name not in data["projects"]:
             raise KeyError("project '%s' not found" % name)
+        lexical = os.path.join(cdir, name)
+        if not os.path.isfile(os.path.join(lexical, "main.yml")):    # ghost entry: directory gone, just drop the registry entry
+            del data["projects"][name]
+            if data.get("default") == name:
+                data["default"] = next(iter(data["projects"]), None)
+            return
         if (data["projects"][name] or {}).get("enabled") is True:
             raise ValueError("disable the project first")
-        if len(data["projects"]) <= 1:     # the console keeps its users in the default project's database: with no project it cannot start
+        if len([n for n in data["projects"] if n in discover(path)]) <= 1:     # the console keeps its users in the default project's database: with no project it cannot start
             raise ValueError("cannot delete the last project (create another one first)")
-        src = project_dir(name, path)
+        if os.path.islink(lexical):            # move/remove only the link itself, never the directory it points to
+            if not os.path.isfile(os.path.join(lexical, "main.yml")):
+                raise KeyError("project '%s' not found" % name)
+            src = lexical
+        else:
+            src = project_dir(name, path)
         trash = os.path.join(cdir, ".trash")
         os.makedirs(trash, exist_ok=True)
         dst = os.path.join(trash, "%s.%s" % (name, time.strftime("%Y%m%d-%H%M%S")))

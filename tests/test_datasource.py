@@ -480,7 +480,7 @@ class ManagerFetch(Base):
         self.assertEqual(res[("G", "r")].series, [])
         self.assertIs(res[("G", "r")].ok, True)
 
-    def test_nan_inf_dropped_and_scalar(self):
+    def test_nan_inf_kept_and_scalar(self):
         m = self.make()
         self.round()
         s = self.servers[0]
@@ -488,7 +488,9 @@ class ManagerFetch(Base):
                            {"metric": {"a": "3"}, "value": [1, "2"]}])
         s.raw["sc"] = b'{"status":"success","data":{"resultType":"scalar","result":[1,"5"]}}'
         res = m.fetch_all([("G", "q"), ("G", "sc")])
-        self.assertEqual(res[("G", "q")].series, [({"a": "3"}, 2.0)])
+        got = res[("G", "q")].series
+        self.assertEqual([l for l, _ in got], [{"a": "1"}, {"a": "2"}, {"a": "3"}])
+        self.assertTrue(got[0][1] != got[0][1] and got[1][1] == float("inf") and got[2][1] == 2.0)
         self.assertEqual(res[("G", "sc")].series, [({}, 5.0)])
 
     def test_max_series_truncation(self):

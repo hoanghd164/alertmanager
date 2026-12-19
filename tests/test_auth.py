@@ -151,7 +151,13 @@ class DefaultAdminAndServiceAuth(unittest.TestCase):
         self.assertEqual((u["role"], u["must_change"]), ("admin", 1))
         self.assertTrue(auth.verify_password("admin", u["pw_hash"]))
 
-    def test_login_creates_admin_and_returns_must_change(self):
+    def test_login_does_not_create_admin_on_empty_users_table(self):
+        # an emptied table (default project switched, database restored) must not make admin/admin work for a stranger
+        self.assertIsNone(service.authenticate(self.ctx, "admin", "admin", ip="1.1.1.1"))
+        self.assertEqual(self.ctx.db_rw().users(), [])
+
+    def test_login_returns_must_change_for_default_admin(self):
+        service.ensure_admin(self.ctx)                                              # web start / `alm user` creates it, not the login
         u = service.authenticate(self.ctx, "admin", "admin", ip="1.1.1.1")
         self.assertTrue(u["must_change"])
         self.assertEqual(u["role"], "admin")

@@ -53,6 +53,17 @@ def _err(code, message, details=None):
     return ServiceError(code, message, details)
 
 
+def _int_arg(v, name, lo, hi) -> int:
+    """Integer argument clamped into [lo, hi]; anything that is not an int (or int-like text) is a ServiceError('invalid')."""
+    if isinstance(v, bool) or isinstance(v, float) and v != v:
+        raise ServiceError("invalid", "%s must be an integer" % name)
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        raise ServiceError("invalid", "%s must be an integer" % name)
+    return max(lo, min(n, hi))
+
+
 class YamlError(ValueError):
     """User YAML could not be parsed (message is one short line). `line`/`column` are 1-based when known."""
     line = None
@@ -373,8 +384,9 @@ _SER_LOCK = threading.Lock()
 _SER_BUILD = threading.Lock()          # single-flight: concurrent requests wait for ONE parse of the table instead of each doing their own
 
 
-def _db_fingerprint(path) -> tuple:
-    """Changes whenever a commit lands (main file or WAL grows/touched): lets repeated reads reuse the parsed state table."""
+def _db_fingerprint(path, db=None) -> tuple:
+    """Changes whenever a commit lands (main file or WAL grows/touched): lets repeated reads reuse the parsed state table.
+    Also carries PRAGMA data_version (changes on every commit by another connection) so a same-size commit inside one mtime tick is seen."""
     fp = []
     for suffix in ("", "-wal"):
         try:
@@ -382,6 +394,14 @@ def _db_fingerprint(path) -> tuple:
             fp.append((st.st_mtime_ns, st.st_size))
         except OSError:
             fp.append(None)
+    dv = None
+    if db is not None:
+        try:
+            r = db.q1("PRAGMA data_version")
+            dv = int(r[0]) if r else None
+        except Exception:
+            dv = None
+    fp.append(dv)
     return tuple(fp)
 
 
@@ -394,14 +414,14 @@ def _all_series(db) -> List[Dict[str, Any]]:
         with _SER_LOCK:
             hit = _SER_CACHE.get(path)
             return hit[1] if hit is not None and hit[0] == fp else None
-    fp = _db_fingerprint(path) if path else None
+    fp = _db_fingerprint(path, db) if path else None
     if fp is not None:
         got = cached(fp)
         if got is not None:
             return got
     with _SER_BUILD:
         if fp is not None:
-            fp = _db_fingerprint(path)                 # another thread may have rebuilt it while we waited
+            fp = _db_fingerprint(path, db)             # another thread may have rebuilt it while we waited
             got = cached(fp)
             if got is not None:
                 return got
@@ -622,11 +642,18 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
                 if r["state"] == "firing" and r["sev"]:
                     c["severity"][r["sev"]] = c["severity"].get(r["sev"], 0) + 1
         return c
-    counts = _memo(db, rows, ("counts",), count)
+    counts = _memo(db, rows, ("counts", psig), count)
+    counts = {"state": dict(counts["state"]), "severity": dict(counts["severity"]), "extra": dict(counts["extra"])}     # copy: the memo is shared
     acks = _live_acks(db, ctx.now())
     if acks:                                                   # acknowledged alerts leave the state/severity counts and get their own chip
-        counts = {"state": dict(counts["state"]), "severity": dict(counts["severity"]), "extra": dict(counts["extra"])}
-        for a in acks.values():
+        by_key = {(r["rule_id"], r["grp"], r["skey"]): r for r in rows}
+        for k, a in acks.items():
+            row = by_key.get(k)
+            if row is not None and row["state"] != "closed":
+                if row["quiet"]:
+                    counts["extra"]["silenced"] = max(0, counts["extra"]["silenced"] - 1)
+                if held.get(k):
+                    counts["extra"]["inhibited"] = max(0, counts["extra"]["inhibited"] - 1)
             counts["state"][a["state"]] = max(0, counts["state"].get(a["state"], 0) - 1)
             if a["state"] == "firing" and a["sev"]:
                 counts["severity"][a["sev"]] = max(0, counts["severity"].get(a["sev"], 0) - 1)
@@ -690,8 +717,8 @@ def alerts(ctx, state=None, severity=None, rule=None, group=None, q=None, limit=
     if sort:
         sel = _sort_alerts(sel, sort, direction == "desc")
     total = len(sel)
-    limit = max(1, min(int(limit), 5000))
-    offset = max(0, int(offset))
+    limit = _int_arg(limit, "limit", 1, 5000)
+    offset = _int_arg(offset, "offset", 0, 10 ** 9)
     return {"total": total, "counts": counts, "facets": {"cat": cats, "group": groups},
             "items": [_alert_item(r, project, held, acks.get((r["rule_id"], r["grp"], r["skey"]))) for r in sel[offset:offset + limit]]}
 
@@ -834,7 +861,7 @@ def events(ctx, limit=100, kind=None, rule=None, group=None, before_id=None, sin
     db = ctx.try_db_ro()
     if db is None:
         return []
-    limit = max(1, min(int(limit), 2000))
+    limit = _int_arg(limit, "limit", 1, 2000)
     return [_event_row(r) for r in db.recent_events(limit=limit, kind=kind, rule_id=rule, grp=group, since=since, before_id=before_id)]
 
 
@@ -843,12 +870,12 @@ def events_after(ctx, after_id: int, limit=500, kind=None, rule=None, group=None
     db = ctx.try_db_ro()
     if db is None:
         return []
-    w, a = ["id>?"], [int(after_id)]
+    w, a = ["id>?"], [_int_arg(after_id, "after_id", 0, 2 ** 62)]
     for col, v in (("kind", kind), ("rule_id", rule), ("grp", group)):
         if v:
             w.append(col + "=?")
             a.append(v)
-    rows = db.q("SELECT * FROM events WHERE " + " AND ".join(w) + " ORDER BY id LIMIT ?", a + [int(limit)])
+    rows = db.q("SELECT * FROM events WHERE " + " AND ".join(w) + " ORDER BY id LIMIT ?", a + [_int_arg(limit, "limit", 1, 2000)])
     return [_event_row(r) for r in rows]
 
 
@@ -864,7 +891,7 @@ def loops_after(ctx, after_id: int, limit=200) -> List[Dict[str, Any]]:
     db = ctx.try_db_ro()
     if db is None:
         return []
-    return [dict(r) for r in db.q("SELECT * FROM loops WHERE id>? ORDER BY id LIMIT ?", (int(after_id), int(limit)))]
+    return [dict(r) for r in db.q("SELECT * FROM loops WHERE id>? ORDER BY id LIMIT ?", (_int_arg(after_id, "after_id", 0, 2 ** 62), _int_arg(limit, "limit", 1, 2000)))]
 
 
 def last_loop_id(ctx) -> int:
@@ -904,7 +931,7 @@ def alert_query(ctx, id, run=False) -> Dict[str, Any]:
     rule = _rule_or_404(ctx, rule_id)
     q = rule.query
     for k, v in sorted(_jl(row["labels"], {}).items()):
-        if k not in ("__name__", "datasource_group"):
+        if k not in ("__name__", "datasource_group") and isinstance(k, str) and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", k):
             q = promql_add_matcher(q, str(k), "=", str(v))["query"]
     out: Dict[str, Any] = {"rule": rule_id, "group": grp, "query": q, "original": rule.query}
     if run:
@@ -1977,7 +2004,9 @@ def debug_db_rows(ctx, table, limit=100, before_id=None, where=None) -> Dict[str
             conds.append("rowid < %d" % int(before_id))
         except (TypeError, ValueError):
             raise _err("invalid", "before_id must be an integer")
-    for col, val in sorted((where or {}).items()):
+    if where is not None and not isinstance(where, dict):
+        raise _err("invalid", "where must be a mapping {column: value}")
+    for col, val in sorted((where or {}).items(), key=lambda kv: str(kv[0])):
         if col not in t["columns"]:
             raise _err("invalid", "unknown column %s (columns: %s)" % (col, ", ".join(t["columns"])))
         conds.append('"%s" = %s' % (col, "'" + str(val).replace("'", "''") + "'"))        # the authorizer + query_only keep this read-only
@@ -2153,8 +2182,11 @@ def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
         lab = {k: v for k, v in labels.items() if k not in drop}
         sk = mk_skey(r.id, chosen, lab)
         old = collapsed.get(sk)
-        if old is not None and ((is_ge and value <= old[1]) or (not is_ge and value >= old[1])):
-            continue
+        if old is not None:
+            if math.isnan(value):                        # same rule as the engine: a NaN replica never replaces a sample (Inf compares normally)
+                continue
+            if not math.isnan(old[1]) and ((is_ge and value <= old[1]) or (not is_ge and value >= old[1])):
+                continue
         collapsed[sk] = (lab, value)
     for sk, (lab, value) in collapsed.items():
         b = classify(r, lab, value)
@@ -2174,7 +2206,13 @@ def rule_test(ctx, id, group=None, limit=50) -> Dict[str, Any]:
                 todo = "continue " + e["state"]
         rows.append({"labels": lab, "value": value, "band": b.key if b is not None else "", "severity": b.sev if b is not None else "",
                      "now_state": now_state, "would_do": todo, "ok": b is None})
-    rows.sort(key=lambda x: (x["ok"], -(float(x["value"]) if is_ge else -float(x["value"]))))
+    def _row_key(x):                                     # NaN / None values sort last (deterministic), then worst value first
+        try:
+            v = float(x["value"])
+        except (TypeError, ValueError):
+            v = float("nan")
+        return (x["ok"], math.isnan(v), 0.0 if math.isnan(v) else (-v if is_ge else v))
+    rows.sort(key=_row_key)
     shown = rows[:max(1, int(limit))]
     return {"group": chosen, "endpoint": res.endpoint, "took_ms": round(took, 1), "series_count": len(collapsed),
             "raw_series": len(res.series), "truncated": bool(res.truncated), "counts_by_band": counts, "rows": shown,
@@ -2260,7 +2298,7 @@ def endpoint_stats(ctx, days=30) -> List[Dict[str, Any]]:
     if db is None:
         return []
     days = max(1, int(days))
-    since = time.strftime("%Y-%m-%d", time.localtime(ctx.now() - days * 86400))
+    since = time.strftime("%Y-%m-%d", time.gmtime(ctx.now() - days * 86400))      # UTC: the stored `day` is UTC
     rows = db.endpoint_stats(since_day=since)
     agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for r in rows:
@@ -2384,9 +2422,11 @@ def _group_refs_check(ctx, name, force, dry, what, new_name=None):
     return refs
 
 
-def _ep_item(ep) -> Any:
+def _ep_item(ep, now=None) -> Any:
     if isinstance(ep, str):
-        return ep
+        if not ep.strip() or re.search(r"\s", ep.strip()):
+            raise _err("invalid", "empty or invalid endpoint address %r" % ep)
+        return ep.strip()
     if not isinstance(ep, dict):
         raise _err("invalid", "endpoint must be an address or a mapping")
     addr = str(ep.get("addr") or ep.get("endpoint") or "").strip()
@@ -2403,7 +2443,7 @@ def _ep_item(ep) -> Any:
         d["note"] = str(ep["note"])
     mu = ep.get("maintenance_until")
     if mu not in (None, "", False):
-        ts = float(mu) if isinstance(mu, (int, float)) and not isinstance(mu, bool) else parse_when(mu, time.time(), "maintenance_until")
+        ts = float(mu) if isinstance(mu, (int, float)) and not isinstance(mu, bool) else parse_when(mu, time.time() if now is None else now, "maintenance_until")
         if ts >= FAR_FUTURE:
             ts = _dt.datetime(2099, 12, 31).timestamp()
         d["maintenance_until"] = _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%dT%H:%M:%S")
@@ -2418,7 +2458,7 @@ def group_save(ctx, name, endpoints, canary=None, orig_name=None, force=False, d
         raise _err("invalid", "group name may contain letters, digits and _ . : - only (max 64)")
     if not isinstance(endpoints, list) or not endpoints:
         raise _err("invalid", "a group needs at least one endpoint")
-    items = [_ep_item(e) for e in endpoints]
+    items = [_ep_item(e, ctx.now()) for e in endpoints]
     refs: List[str] = []
     if orig_name and orig_name != name:
         refs = _group_refs_check(ctx, orig_name, force, dry, "rename", new_name=name)
@@ -2477,7 +2517,7 @@ def group_delete(ctx, name, force=False, dry=False) -> Dict[str, Any]:
 
 
 def endpoint_save(ctx, group, ep_dict, orig_addr=None) -> Dict[str, Any]:
-    item = _ep_item(ep_dict)
+    item = _ep_item(ep_dict, ctx.now())
     addr = item if isinstance(item, str) else item["endpoint"]
 
     def a_of(x):
@@ -3190,10 +3230,34 @@ def _control(ctx, kind, args, wait) -> Dict[str, Any]:
     return res
 
 
+def _engine_lock_held(ctx) -> bool:
+    """True when an engine process holds <db dir>/<name>.engine.lock (a probe flock that is released at once). A missing lock file = no engine."""
+    try:
+        import fcntl
+        lp = os.path.join(os.path.dirname(os.path.abspath(ctx.db_file)), "%s.engine.lock" % ctx.name)
+        if not os.path.exists(lp):
+            return False
+        fd = os.open(lp, os.O_RDONLY)
+    except (OSError, ImportError, ServiceError):
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, IOError):
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def state_prune(ctx, older_s, dry=True, wait=True) -> Dict[str, Any]:
-    older_s = float(older_s)
-    if older_s < 0:
-        raise _err("invalid", "older_s must be >= 0")
+    try:
+        older_s = float(older_s)
+    except (TypeError, ValueError):
+        raise _err("invalid", "older_s must be a number")
+    if not math.isfinite(older_s) or older_s < 0:
+        raise _err("invalid", "older_s must be a finite number >= 0")
     ents = [e for e in state_orphans(ctx, older_s=older_s) if e["state"] == "nodata" and e["age_s"] >= older_s]
     if dry:
         return {"dry": True, "count": len(ents), "entries": ents[:500]}
@@ -3263,7 +3327,7 @@ def settings_save(ctx, patch) -> Dict[str, Any]:
     _post_reload(ctx)
     p1 = ctx.project_or_none()
     after = cfgmod.lint(p1)[1] if p1 is not None else []
-    return {"warnings": [w for w in after if w not in before]}
+    return {"warnings": [w for w in after if w not in before] + [w for w in cfgmod.last_write_warnings() if w not in after]}
 
 
 # ======================================================================================
@@ -3368,6 +3432,7 @@ def user_passwd(ctx, name, password, must_change=False) -> Dict[str, Any]:
     u = _user_or_404(db, name)
     _policy(password, None, name)
     db.put_user(name, auth.hash_password(password), u["role"], 1 if must_change else 0, now=ctx.now())
+    db.update_user(name, locked_until=u["locked_until"] or 0, last_login=u["last_login"] or 0)       # a manual lock survives a password reset
     return _user_view(db.get_user(name))
 
 
@@ -3413,14 +3478,17 @@ def authenticate(ctx, name, password, ip=None):
     name = str(name or "")
     password = str(password or "")
     pkey = auth.pair_key(name, ip)
-    for kind, key in (("pair", pkey), ("user", name), ("ip", ip or "")):
+    for kind, key in (("pair", pkey), ("ip", ip or "")):
         if key:
             left = th.locked(kind, key)
             if left > 0:
                 raise _err("forbidden", "too many failed attempts, try again in %d s" % int(left + 0.999), {"retry_after": int(left + 0.999)})
+    # The per-user bucket (if it is configured to lock at all; by default it only counts) must not let strangers' wrong guesses lock the
+    # real owner out: it only refuses WRONG passwords, the correct one still gets in.
+    user_left = th.locked("user", name) if name else 0.0
     db = ctx.db_rw()
-    if not db.users():
-        auth.ensure_default_admin(db)
+    # No admin/admin is created here: an empty users table (default project switched, database restored) must not turn the next
+    # anonymous login attempt into an admin login. The default admin is created at web start only (ensure_admin).
     u = db.get_user(name) if name else None
     if u is None:
         if _DUMMY_HASH is None:
@@ -3431,6 +3499,8 @@ def authenticate(ctx, name, password, ip=None):
         ok = auth.verify_password(password, u["pw_hash"])
     if ok and (u["locked_until"] or 0) > time.time():
         ok = False                                     # manually locked: same answer as a wrong password (no oracle)
+    if not ok and user_left > 0:
+        raise _err("forbidden", "too many failed attempts, try again in %d s" % int(user_left + 0.999), {"retry_after": int(user_left + 0.999)})
     if not ok:
         th.fail("pair", pkey)
         th.fail("user", name)
@@ -3552,12 +3622,42 @@ def _parse_log(lines) -> List[Dict[str, Any]]:
     return out
 
 
-def logs(ctx, source="engine", level=None, q=None, limit=300, before=None) -> List[Dict[str, Any]]:
+_LOG_STOP_NAMES = frozenset(("default", "web", "engine", "error", "info", "warning", "p"))
+
+
+def logs(ctx, source="engine", level=None, q=None, limit=300, before=None, all_projects=False) -> List[Dict[str, Any]]:
+    """The supervisor and web logs are shared by every project: unless all_projects=True (admin callers only) the lines that name another
+    project are dropped, so a viewer of project A cannot read project B's events."""
     path = log_file(ctx, source)
     lines: List[str] = []
     for p in (path + ".1", path):                  # the previous rotation first, then the live file
         lines.extend(_tail_lines(p, _TAIL_BYTES // 2 if p != path else _TAIL_BYTES))
     items = _parse_log(lines)
+    if source != "engine" and not all_projects:
+        try:
+            known = list(projmod.load(ctx.projects_file, create=False).get("projects", {}))
+            # a healthy registry exists on disk AND lists this project; a missing / empty one (or one that hides this project)
+            # proves nothing about the other projects, so it fails closed like an unreadable one
+            others = [n for n in known if n != ctx.name] if (ctx.name in known and os.path.exists(ctx.projects_file)) else None
+        except Exception:
+            others = None
+        if others is None:
+            # fail closed: the registry is unreadable, so keep only the lines that name THIS project
+            mine = re.compile(r"(?<![A-Za-z0-9_.-])%s(?![A-Za-z0-9_.-])" % re.escape(ctx.name))
+            items = [i for i in items if mine.search(i["msg"]) or mine.search(i["logger"])]
+        elif others:
+            # names that are common words (or too short) would drop unrelated lines: those only filter in an explicit
+            # project=<name>, [<name>] or quoted form
+            strong = [n for n in others if len(n) >= 3 and n.lower() not in _LOG_STOP_NAMES]
+            weak = [n for n in others if n not in strong]
+            parts = []
+            if strong:
+                parts.append(r"(?<![A-Za-z0-9_.-])(?:%s)(?![A-Za-z0-9_.-])" % "|".join(re.escape(n) for n in sorted(strong, key=len, reverse=True)))
+            if weak:
+                w = "|".join(re.escape(n) for n in sorted(weak, key=len, reverse=True))
+                parts.append(r"(?:project[=:]\s*|\[|[\"'])(?:%s)(?:\]|[\"']|(?![A-Za-z0-9_.-]))" % w)
+            rx = re.compile("|".join(parts), re.I)
+            items = [i for i in items if not rx.search(i["msg"]) and not rx.search(i["logger"])]
     if level:
         lv = LOG_LEVELS.get(str(level).upper())
         if lv is None:
@@ -3685,7 +3785,10 @@ def db_backup(ctx, dest=None) -> Dict[str, Any]:
     db = ctx.db_ro()
     if dest is None:
         d = os.path.join(os.path.dirname(db.path), "backup")
-        os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except OSError as e:
+            raise _err("internal", "cannot create the backup directory %s: %s" % (d, e.strerror or e))
         try:
             os.chmod(d, 0o700)                 # the backup holds password hashes
         except OSError:
@@ -3694,7 +3797,10 @@ def db_backup(ctx, dest=None) -> Dict[str, Any]:
     dest = os.path.abspath(dest)
     if os.path.exists(dest):
         raise _err("conflict", "%s already exists" % dest)
-    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    except OSError as e:
+        raise _err("internal", "cannot create the backup directory %s: %s" % (os.path.dirname(dest), e.strerror or e))
     old_umask = os.umask(0o077)
     try:
         db.backup(dest)
@@ -3931,13 +4037,15 @@ def config_reset(ctx, dry=True) -> Dict[str, Any]:
     res["log_cleared"] = cleared
     _post_reload(ctx)                                   # the reload row goes first: state_reset then runs against the NEW (default) rules
     res["state_cleared"] = False
-    if ctx.engine_alive():
+    if ctx.engine_alive() or _engine_lock_held(ctx):    # a stale heartbeat is not proof the engine is gone: only the lock is
         try:
-            _control(ctx, "state_reset", {"rule": None}, False)
-            res["state_cleared"] = True
-        except Exception:
-            pass
-    elif os.path.exists(ctx.db_file):                   # no engine to ask: nobody else writes the state, clear it directly
+            r = _control(ctx, "state_reset", {"rule": None}, True)
+            res["state_cleared"] = r.get("status") == "done"       # honest: only when the engine really applied it
+            if not res["state_cleared"]:
+                res["state_reset_queued"] = True                    # the engine will apply it when it next polls
+        except Exception as e:
+            res["state_reset_error"] = scrub(str(e))[:200]
+    elif os.path.exists(ctx.db_file):                   # no engine process (lock free): nobody else writes the state, clear it directly
         try:
             db = ctx.db_rw()
             db.x("DELETE FROM series")
@@ -4079,6 +4187,34 @@ def status(ctx) -> Dict[str, Any]:
             "health": {"status": h["status"], "checks": h["checks"]}}
 
 
+_TG_HIST: Dict[str, List[Tuple[float, int, int, int]]] = {}       # project -> [(ts, failed, sent, rate_limited)] health() snapshots, last 15 min
+_TG_WINDOW_S = 900
+
+
+def _tg_window(ctx, ns, now, started=None) -> Tuple[int, int, int]:
+    """(failed, sent, rate_limited) over the last 15 minutes. The notifier's own sent_15m/failed_15m/rate_limited_15m win when present;
+    otherwise the delta between health() snapshots kept in memory (lifetime counters would flag an old, long-fixed outage forever)."""
+    if all(k in ns for k in ("sent_15m", "failed_15m", "rate_limited_15m")):
+        return int(ns["failed_15m"] or 0), int(ns["sent_15m"] or 0), int(ns["rate_limited_15m"] or 0)
+    cur = (int(ns.get("failed") or 0), int(ns.get("sent") or 0), int(ns.get("rate_limited") or 0))
+    key = str(getattr(ctx, "name", "") or ctx.db_file)
+    with _SER_LOCK:
+        hist = [h for h in _TG_HIST.get(key, []) if 0 <= now - h[0] <= _TG_WINDOW_S]
+        base = hist[0] if hist else None
+        if base is not None and any(c < b for c, b in zip(cur, base[1:])):       # engine restarted: counters went back to zero
+            hist, base = [], None
+        if not hist or now - hist[-1][0] >= 5:
+            hist.append((now,) + cur)
+        _TG_HIST[key] = hist[-200:]
+    if base is None:                                  # first snapshot: the lifetime counters ARE the window only for a young engine
+        try:
+            young = now - float(started) <= _TG_WINDOW_S
+        except (TypeError, ValueError):
+            young = False
+        return cur if young else (0, 0, 0)
+    return cur[0] - base[1], cur[1] - base[2], cur[2] - base[3]
+
+
 def health(ctx, _prefetched=None) -> Dict[str, Any]:
     pf = _prefetched or {}
     st = pf["st"] if "st" in pf else (ctx.engine_status() or {})
@@ -4116,6 +4252,9 @@ def health(ctx, _prefetched=None) -> Dict[str, Any]:
             add("ENGINE_PAUSED", "WRN", "sending is paused (rules still evaluate)", ["resume: alm engine resume"])
         if st.get("cfg_error"):
             add("CONFIG_RELOAD_FAILED", "WRN", "config on disk is invalid; engine runs the previous config", [str(st["cfg_error"])[:300]])
+        te = st.get("tick_errors")
+        if isinstance(te, int) and not isinstance(te, bool) and te > 0:
+            add("ENGINE_DEGRADED", "WRN", "engine loop failed %d tick(s) in a row" % te, ["see the engine log: alm logs --source engine"])
         down, degraded, maint = [], [], []
         for g, sg in (st.get("ds") or {}).items():
             eps = sg.get("endpoints") or []
@@ -4164,11 +4303,11 @@ def health(ctx, _prefetched=None) -> Dict[str, Any]:
         qmax = int(((project.settings.get("msg") or {}) if project else {}).get("queue_max_size", 1000)) or 1000
         if (ns.get("queued") or 0) > qmax * 0.5:
             add("TG_QUEUE_BACKLOG", "WRN", "send queue is at %d/%d" % (ns.get("queued", 0), qmax), ["check Telegram reachability and per_chat_rate"])
-        failed, sent = ns.get("failed") or 0, ns.get("sent") or 0
-        if failed >= 5 and ns.get("last_error") and failed >= sent:
-            add("TG_SEND_FAILING", "ERR", "sending keeps failing (%d failed, %d sent)" % (failed, sent), [scrub(ns.get("last_error", ""))])
-        elif (ns.get("rate_limited") or 0) >= 10:
-            add("TG_SEND_FAILING", "WRN", "Telegram is rate limiting us (%d x 429)" % ns["rate_limited"], ["lower msg.per_chat_rate or use more chats"])
+        failed, sent, rl = _tg_window(ctx, ns, now, st.get("started"))
+        if failed >= 5 and failed >= sent:
+            add("TG_SEND_FAILING", "ERR", "sending keeps failing (%d failed, %d sent in 15 min)" % (failed, sent), [scrub(ns.get("last_error", "") or "")])
+        elif rl >= 10:
+            add("TG_SEND_FAILING", "WRN", "Telegram is rate limiting us (%d x 429 in 15 min)" % rl, ["lower msg.per_chat_rate or use more chats"])
     elif st.get("cfg_error"):
         add("CONFIG_RELOAD_FAILED", "WRN", "config on disk is invalid", [str(st["cfg_error"])[:300]])
     if project is None:

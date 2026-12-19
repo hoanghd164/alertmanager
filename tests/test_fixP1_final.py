@@ -54,6 +54,7 @@ class P1EditorNotify(unittest.TestCase):
             f.write(code)
         return json.loads(subprocess.run([JSC, p], capture_output=True, text=True).stdout.strip())
 
+    @unittest.skipUnless(os.path.exists(JSC), "no jsc")
     def test_hide_and_show_labels_round_trip(self):
         r = self.js("var b = {id:'a', query:'up', levels:{'1':'warning'}, notify:'team', hide_labels:['job'], show_labels:['path','cn']};"
                     " var m = toModel(b); var d = toDict(m, b); print(JSON.stringify([m.hide, m.show, d.hide_labels, d.show_labels]));", False)
@@ -63,6 +64,7 @@ class P1EditorNotify(unittest.TestCase):
                     " var m = toModel(b); m.show = ''; m.hide = 'job, datasource_group'; var d = toDict(m, b); print(JSON.stringify([d.show_labels, d.hide_labels]));", False)
         self.assertEqual(r, [[], ["job", "datasource_group"]])
 
+    @unittest.skipUnless(os.path.exists(JSC), "no jsc")
     def test_legacy_drop_labels_become_hide_labels_on_save(self):
         r = self.js("var b = {id:'a', query:'up', levels:{'1':'warning'}, notify:'team', drop_labels:['instance','job'], hide_labels:['job']};"
                     " var m = toModel(b); var d = toDict(m, b); print(JSON.stringify([m.hide, d.hide_labels, 'drop_labels' in d]));", False)

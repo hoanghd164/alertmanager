@@ -45,7 +45,7 @@ var ICONS = {
   var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
   window.fmtTs = function (ts, short) {
     if (!ts) return '—';
-    var d = new Date(Number(ts) * 1000); if (isNaN(d)) return esc(ts);
+    var d = new Date(Number(ts) * 1000); if (isNaN(d)) return String(ts);       /* raw text: callers escape */
     var day = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()), tm = p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
     return short ? tm : day + ' ' + tm;
   };
@@ -54,7 +54,7 @@ var ICONS = {
     if (d) return d + 'd ' + h + 'h'; if (h) return h + 'h ' + m + 'm'; if (m) return m + 'm ' + (s % 60) + 's'; return s + 's';
   };
   window.fmtAgo = function (ts) { return ts ? window.fmtDur(Date.now() / 1000 - Number(ts)) : '—'; };
-  window.fmtVal = function (v) { if (v === null || v === undefined) return '—'; var n = Number(v); return isFinite(n) ? String(Math.round(n * 1000) / 1000) : esc(v); };
+  window.fmtVal = function (v) { if (v === null || v === undefined) return '—'; var n = Number(v); return isFinite(n) ? String(Math.round(n * 1000) / 1000) : String(v); };     /* raw text: callers escape */
   window.toLocalInput = function (ts) { var d = new Date(Number(ts) * 1000); return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
   /* Strict: the Date is built, then year/month/day/hour/minute are compared back with the typed components. A rolled-over date
      (2026-02-31 -> 03-03) or a nonexistent DST time (hour skipped by the clock change) differs and gives null = format error. */

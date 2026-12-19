@@ -23,7 +23,8 @@ import yaml
 from . import __version__, cli_write, paths, service
 from . import config as cfgmod
 from .service import Context, ServiceError
-from .util import fmt_duration, fmt_ts, parse_age, parse_duration
+from .statemachine import json_safe
+from .util import backup_sort_key, fmt_duration, fmt_ts, parse_age, parse_duration
 
 EXIT_OK, EXIT_WARN, EXIT_ERR, EXIT_USAGE = 0, 1, 2, 3
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -65,7 +66,7 @@ class Out(object):
         sys.stdout.write(str(text) + "\n")
 
     def dump(self, data):
-        sys.stdout.write(json.dumps(data, indent=2, default=str, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(json_safe(data), indent=2, default=str, ensure_ascii=False) + "\n")      # NaN/Inf samples -> null (valid JSON)
 
     def table(self, headers: Sequence[str], rows: List[Sequence[Any]], gap=2):
         rows = [[("" if c is None else str(c)) for c in r] for r in rows]
@@ -123,6 +124,8 @@ def fmt_val(v):
     if v is None:
         return "-"
     f = float(v)
+    if f != f or f in (float("inf"), float("-inf")):
+        return "NaN" if f != f else ("Inf" if f > 0 else "-Inf")
     return str(int(f)) if f.is_integer() else ("%.4g" % f)
 
 
@@ -608,7 +611,8 @@ def _backups_of(pd, bk, rel):
         return []
     base = os.path.basename(rel)
     rx = cfgmod._backup_name_re(base, hashlib.sha1(cfgmod._rel(pd, os.path.join(pd, rel)).encode("utf-8")).hexdigest()[:6])
-    return [os.path.join(bk, f) for f in sorted(os.listdir(bk)) if rx.match(f)]
+    found = sorted((backup_sort_key(m.group(1), m.group(2)), f) for f, m in ((f, rx.match(f)) for f in os.listdir(bk)) if m)   # (stamp, n), same key as config._backup_file
+    return [os.path.join(bk, f) for _k, f in found]
 
 
 _SECRET_KEY = re.compile(r"(?<![A-Za-z0-9])(?:tokens?|passwords?|passwd|secrets?|api[_-]?keys?|passphrase)(?![A-Za-z0-9])", re.I)
@@ -873,6 +877,8 @@ def _rule_lint(args, ctx, o):
                 doc = service.load_yaml12(f.read()) or {}
         except (OSError, service.YamlError) as e:
             raise ServiceError("invalid", "cannot read %s: %s" % (args.file, e))
+        if isinstance(doc, dict) and "rules" not in doc and "id" in doc:
+            doc = [doc]                                 # a single bare rule mapping, as `rule add -f` accepts
         lst = doc if isinstance(doc, list) else (doc.get("rules") if isinstance(doc, dict) else None)
         if not isinstance(lst, list):
             raise ServiceError("invalid", "%s: expected a `rules:` list" % args.file)
@@ -911,7 +917,9 @@ def cmd_sim(args, ctx, o):
     proj = ctx.project()
     interval = int(parse_duration(sc.get("interval", 30), 30)) or 30
     overrides = sc.get("override") or {}
-    rules: Dict[str, Any] = {}
+    if not isinstance(overrides, dict) or not all(isinstance(v, dict) for v in overrides.values()):
+        raise UsageError("%s: `override:` must be a mapping of rule id -> {field: value}" % args.file)
+    rules:Dict[str, Any] = {}
     series = []
     for i, s in enumerate(sc["series"]):
         if not isinstance(s, dict) or "values" not in s or not (s.get("rule") or s.get("rule_def")):
@@ -928,7 +936,8 @@ def cmd_sim(args, ctx, o):
             d.update(overrides[rule.id])
             _d, rule = service._rule_from_dict(proj, d)
         rules[rule.id] = rule
-        vals = service.parse_values(s["values"]) if isinstance(s["values"], str) else [None if v in ("-", None) else float(v) for v in s["values"]]
+        vals = service.parse_values(s["values"]) if isinstance(s["values"], str) else [
+            "DOWN" if isinstance(v, str) and v.strip().lower() == "down" else (None if v in ("-", None) else float(v)) for v in s["values"]]
         series.append({"rule": rule, "labels": dict(s.get("labels") or {}), "values": vals, "entry": None, "name": "%s %s" % (rule.id, labels_str(s.get("labels"), 20))})
     n = max(len(s["values"]) for s in series)
     smset = service._sm_settings(proj)
@@ -1136,7 +1145,10 @@ def cmd_endpoint(args, ctx, o):
         o.p("%d event(s) - stored in the database, never pruned automatically" % len(h))
         return EXIT_OK
     if sub == "stats":
-        days = max(1, int(_dur_arg(args.since, "--since") / 86400) or 1)
+        secs = _dur_arg(args.since, "--since")
+        if secs < 86400 or secs % 86400:
+            raise UsageError("--since: endpoint stats is kept per UTC day, so use whole days (7d, 30d, 48h); got %s" % args.since)
+        days = int(secs // 86400)
         r = service.endpoint_stats(ctx, days=days)
         if o.json:
             o.dump(r)
@@ -1363,7 +1375,18 @@ def cmd_project(args, ctx, o):
         res = service.project_create(ctx, args.name, args.copy_from)
     elif sub == "delete":
         if not args.yes:
-            o.p("DRY RUN - project %s would be moved to config/.trash/ (it must be disabled first). Re-run with --yes." % args.name)
+            plist = service.projects(ctx)["projects"]               # the same checks as the real run, before promising anything
+            found = [p for p in plist if p["name"] == args.name]
+            if not found:
+                raise ServiceError("not_found", "project '%s' not found" % args.name)
+            if found[0]["enabled"]:
+                raise ServiceError("invalid", "disable the project first")
+            if len(plist) <= 1:
+                raise ServiceError("invalid", "cannot delete the last project (create another one first)")
+            if o.json:
+                o.dump({"dry": True, "project": args.name, "action": "delete", "target": "config/.trash/"})
+            else:
+                o.p("DRY RUN - project %s would be moved to config/.trash/ (it must be disabled first). Re-run with --yes." % args.name)
             return EXIT_OK
         res = service.project_delete(ctx, args.name)
     else:
@@ -1453,7 +1476,7 @@ def _log_line(l):
 
 
 def cmd_logs(args, ctx, o):
-    items = service.logs(ctx, source=args.source, level=args.level, q=args.grep, limit=args.lines)
+    items = service.logs(ctx, source=args.source, level=args.level, q=args.grep, limit=args.lines, all_projects=True)      # the CLI runs on the host as the operator
     if o.json and not args.follow:
         o.dump(items)
         return EXIT_OK
@@ -1553,7 +1576,6 @@ COMMANDS: Dict[str, Callable] = {
     "state": cmd_state, "engine": cmd_engine, "project": cmd_project, "user": cmd_user, "db": cmd_db, "logs": cmd_logs, "version": cmd_version,
     "supervisor": cmd_supervisor, "web": cmd_web,
 }
-NO_CTX = ("version", "supervisor", "web")
 
 
 def _hoist_set_flags(argv):

@@ -170,10 +170,20 @@ truyền và `main.yml` không có khoá tương ứng (xem [14 §7](14-van-hanh
 ## 8. Query và dữ liệu trả về
 
 - `GET /api/v1/query` (instant). Hỗ trợ `vector`, `scalar` (1 series không nhãn), `matrix` (lấy mẫu cuối).
-- `NaN`/`±Inf` bị bỏ ngay khi parse; `__name__` bị bỏ.
+- `NaN`/`±Inf` được GIỮ khi parse (series vẫn hiện diện, phân loại là OK); `__name__` bị bỏ.
 - HTTP 4xx (trừ 408/429) hoặc `status: error` ⇒ query **bị từ chối** (`ok=None`): tính `rule_error`, không đổi state. Lỗi mạng,
   5xx, 408/429, body hỏng ⇒ `ok=False` (replica có vấn đề): không đổi state, tính lỗi vào leader.
 - Kết nối dùng `requests.Session` keep-alive cho mỗi endpoint; JSON parse bằng `orjson` nếu có.
+
+## Cập nhật review 2026-12-19 (vòng 1 quy trình đầy đủ)
+
+- **Lỗi endpoint và lỗi rule (sửa vòng 2):** chỉ HTTP 401, 403, 407 (proxy/auth) và phản hồi 200 có `status=error` kiểu `internal`/`unavailable`/`timeout`/`canceled`, cộng 5xx/timeout/lỗi kết nối, tính là **lỗi endpoint** (failover). HTTP 400, 404, 422 và `errorType=execution` (vd "many-to-many matching", "too many samples", "expanding series") là **lỗi rule** (`ok=None`): không tính vào endpoint, không đổi leader, không vào grace; engine ghi `rule_error` kèm thông điệp Prometheus (throttle lần 1/10/100). Trước đây một rule hỏng làm leader bị coi là down, đổi replica rồi nhóm vào grace và bỏ qua mọi rule (failover flapping).
+- **Gửi tin lỗi (vòng 2):** submit lỗi hai lần ghi `rule_error` throttle (1/10/100), không ghi lại lịch sử mỗi tick; resolved/band_up/improving thử lại một lần ở tick sau (tối đa 1000). Heartbeat khi tick lỗi liên tục quá 10 phút sẽ ngừng ghi để supervisor restart; `status.tick_errors` luôn được cập nhật.
+- **Giới hạn dung lượng:** phản hồi vượt 64 MiB bị bỏ (kiểm tra `Content-Length`, rồi cắt khi đọc), báo lỗi "narrow the query"; endpoint không bị đánh dấu down vì lỗi của một rule.
+- **NaN/Inf:** mẫu NaN/Inf được giữ qua datasource. Chỉ NaN là OK (trung tính), nên alert đang firing mà query chuyển sang NaN sẽ hồi phục bình thường (Resolved sau N vòng, KHÔNG phải "metric absent"). `+Inf`/`-Inf` so sánh bình thường với ngưỡng (`Inf >= 5` là đúng; rule `<` thì `-Inf` là đúng), nên alert firing có giá trị chuyển sang `+Inf` (vd errors/requests*100 khi requests=0) vẫn firing. Khi gộp series trùng (nhãn replica), mẫu NaN không bao giờ thay thế mẫu khác, Inf là giá trị so sánh được; tin nhắn in `NaN`/`Inf`/`-Inf`; JSON lưu giá trị không hữu hạn là `null`.
+- **Retry gửi lỗi:** `_run_retry` chạy TRƯỚC khi đánh giá rule (sự kiện cũ đi trước). Khi có sự kiện mới của cùng series (rule, group, skey), các mục retry cũ của series đó bị bỏ (Resolved cũ không được gửi sau Alert mới). Engine đang pause thì không gửi lại (giữ nguyên trong store); band_up/band_down/improving bị bỏ nếu có silence khớp. WARNING của retry thất bại chỉ ghi ở lần 1, 10, 100.
+- **Gửi tin thất bại bền vững:** event resolved/band_up/band_down/improving mà `notifier.submit` lỗi 2 lần được lưu vào `meta.retry_events` (tối đa 1000, bỏ cái cũ nhất), thử lại mỗi tick (và ngay khi engine khởi động lại) cho tới khi submit thành công hoặc quá `msg.queue_max_age_seconds` (TTL của outbox). Chỉ xoá khỏi kho sau khi submit xong và flush; crash giữa chừng có thể lặp tin 1 lần, không mất tin.
+- **Thông báo datasource:** địa chỉ endpoint dạng `http://user:pass@host` được che phần `user:pass@` trước khi vào tin Telegram, bảng `events` và log.
 
 ## Cập nhật vòng 3 (K1, K6, K8)
 

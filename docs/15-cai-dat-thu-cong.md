@@ -122,7 +122,7 @@ Ghi chú:
 - Hai dịch vụ dùng chung DB SQLite (WAL) nên phải cùng user và cùng `ALM_HOME`.
 - Log của `alm web` đi ra stderr ⇒ journald (`journalctl -u alm-web`); supervisor vừa ghi `log/supervisor.log` vừa ra stderr.
 - **Không** chạy `alm engine run -p X` song song với supervisor đã bật `X`: gửi tin trùng.
-- Bật: `sudo systemctl daemon-reload && sudo systemctl enable --now alm-supervisor alm-web`. Kiểm sau cài: `alm status`, `alm health`, mở console (đổi mật khẩu `admin`).
+- Bật: `sudo systemctl daemon-reload && sudo systemctl enable --now alm-supervisor alm-web`. Kiểm sau cài: `alm status`, `alm health`, mở console và đăng nhập lần đầu bằng `admin` / `admin` (tài khoản này được tạo khi `alm web` khởi động với bảng users rỗng; hệ thống bắt đổi mật khẩu ngay lần đăng nhập đầu).
 - Nếu engine cần ra internet qua proxy, đặt trong `main.yml` (`telegram_proxies`/`datasource_policy.proxies`, [04](04-cau-hinh.md)), không phải ở unit.
 
 ## 3. Nâng cấp và gỡ

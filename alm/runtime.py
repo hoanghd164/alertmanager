@@ -47,6 +47,29 @@ def acquire_engine_lock(db_path, name):
     return fd
 
 
+def acquire_db_lock(db_path):
+    """Second guard, tied to the resolved DATABASE file (not the project name): two projects whose database.path points to the same
+    file would otherwise both run. flock on <realpath dir>/<db file name>.db.lock. Returns the fd, or None when it is held."""
+    real = os.path.realpath(os.path.abspath(db_path))
+    d = os.path.dirname(real)
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(os.path.join(d, "%s.db.lock" % os.path.basename(real)), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, IOError) as e:
+        os.close(fd)
+        if getattr(e, "errno", None) in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return None
+        raise OSError(e.errno, "cannot take the database lock for %s: %s" % (real, e.strerror or e))
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+    except OSError:
+        pass
+    _LOCK_FDS.append(fd)
+    return fd
+
+
 def root_dir():
     return paths.base()
 
@@ -147,6 +170,10 @@ def run_engine(project_dir, base=None):
     if fcntl is not None and acquire_engine_lock(paths.db_path(_ident(project), project.settings, base), _ident(project)) is None:
         log.error("another engine already owns project %s (lock %s.engine.lock is held); exiting with code %d",
                   project.name, _ident(project), EXIT_ENGINE_LOCKED)
+        sys.exit(EXIT_ENGINE_LOCKED)
+    if fcntl is not None and acquire_db_lock(paths.db_path(_ident(project), project.settings, base)) is None:
+        log.error("another engine already uses the database file of project %s (%s); two projects must not share one database.path; "
+                  "exiting with code %d", project.name, paths.db_path(_ident(project), project.settings, base), EXIT_ENGINE_LOCKED)
         sys.exit(EXIT_ENGINE_LOCKED)
     eng, warnings = build_engine(project_dir, base)
     try:                                 # records which directory owns this DB (paths.project_name legacy-name check)

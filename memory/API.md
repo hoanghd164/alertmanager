@@ -112,7 +112,7 @@ Cột Role: `any` = admin hoặc viewer đã đăng nhập; `admin` = chỉ admi
 | GET /api/state/orphans | `older_s(0..10 năm giây)` | list entry |
 | GET /api/settings | - | `{default:{...}, sections..., console:{title,language,theme,...}}`; admin: `://user:pass@` bị che; viewer: redaction mạnh |
 | GET /api/projects | - | `{projects:[{name,enabled,...}], default, web}` |
-| GET /api/users | - | `[{name,role,must_change,locked_until,locked,last_login,created}]` (không bao giờ pw_hash/fails) |
+| GET /api/users | - | `[{name,role,must_change,locked_until,locked,last_login,created}]` (không bao giờ pw_hash/fails). Từ 2026-12-19: admin thấy tất cả, viewer chỉ thấy dòng của chính mình. Phiên có hạn tuyệt đối 7 ngày (`SESSION_MAX_SECONDS`); `/api/ext/*`: 30 token sai/phút/IP => 429. `/api/logs?source=supervisor|web` chỉ admin xem đủ (user khác bị lọc dòng nhắc project khác) |
 | GET /api/logs | `source(engine|supervisor|web, def engine; khác -> 400), level, q (substring KHÔNG regex, ≤100), limit(1..2000, def 300), before, after, meta(bool)` | mặc định list `[{ts,level,logger,msg}]` (cũ -> mới). Có `after=<ts>` (số hữu hạn, sai -> 400): service đọc tối đa 5000 dòng rồi chỉ giữ dòng có ts `>=` cursor (>= để không mất dòng cùng giây), cắt `limit` từ dòng CŨ nhất. `meta=1` -> `{items, truncated}`; `truncated` = đủ 5000 dòng và dòng cũ nhất vẫn >= cursor (có thể mất dòng) |
 | GET /api/config/check | `network(bool)` | list `{status,name,detail}`; `network=1` (probe ra ngoài) chỉ hiệu lực với admin; viewer: detail chỉ basename |
 | GET /api/db | - | `db_info` (viewer: không có `path`) |

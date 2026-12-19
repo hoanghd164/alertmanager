@@ -299,5 +299,5 @@ Icon datasource: `🔀` switch, `🔴` down, `🔥` group down, `✅` group up, 
 
 ## 7. Trạng thái queue
 
-`Notifier.stats()`: `sent`, `failed`, `queued`, `dropped` (queue đầy/hết TTL), `rate_limited`, `last_error`. Engine ghi vào
+`Notifier.stats()`: `sent`, `failed`, `queued`, `dropped` (queue đầy/hết TTL), `rate_limited`, `last_error`, và (từ 2026-12-19) `sent_15m`, `failed_15m`, `rate_limited_15m` (đếm 15 phút gần nhất; cảnh báo sức khoẻ `TG_SEND_FAILING` dùng các khoá này thay cho tổng cộng dồn). TTL và `retry_at` của hàng đợi dùng đồng hồ đơn điệu, nên NTP nhảy giờ không làm hết hạn cả hàng đợi. Engine ghi vào
 `meta['status'].notifier`; CLI/web đọc từ đó. `recent()` giữ vòng 200 kết quả gần nhất (receiver, ok, detail đã che token).

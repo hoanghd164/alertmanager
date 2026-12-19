@@ -435,6 +435,8 @@ def _http_json(sess, url, params, timeout):
         return None, None, _errstr(e)
     try:
         body = _read_bounded(r, timeout)
+    except _TooBig as e:
+        return r.status_code, None, str(e)                   # status set + err set: a rule-specific problem, not a dead endpoint
     except _SlowBody as e:
         return None, None, str(e)
     except Exception as e:
@@ -449,8 +451,48 @@ def _http_json(sess, url, params, timeout):
 BODY_MIN_S = 30.0                                        # a body may take at least this long once the headers are in (4 x the read timeout if larger)
 
 
+MAX_BODY_BYTES = 64 * 1024 * 1024                        # a response body larger than this is refused (memory guard)
+
+
 class _SlowBody(Exception):
     pass
+
+
+class _TooBig(Exception):
+    pass
+
+
+def _collect(r):
+    """The body of `r`, refusing more than MAX_BODY_BYTES (streamed, so a huge answer never sits in memory whole)."""
+    msg = "response body larger than %d MiB (narrow the query)" % (MAX_BODY_BYTES // (1024 * 1024))
+    try:
+        cl = int((getattr(r, "headers", None) or {}).get("Content-Length") or 0)
+    except (TypeError, ValueError, AttributeError):
+        cl = 0
+    if cl > MAX_BODY_BYTES:
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise _TooBig(msg)
+    it = getattr(r, "iter_content", None)
+    if it is None:
+        data = r.content
+        if len(data) > MAX_BODY_BYTES:
+            raise _TooBig(msg)
+        return data
+    parts = []
+    n = 0
+    for chunk in it(65536):
+        n += len(chunk)
+        if n > MAX_BODY_BYTES:
+            try:
+                r.close()
+            except Exception:
+                pass
+            raise _TooBig(msg)
+        parts.append(chunk)
+    return b"".join(parts)
 
 
 def _read_bounded(r, timeout):
@@ -461,7 +503,7 @@ def _read_bounded(r, timeout):
     if sock is None:                                         # urllib3 2.x detaches it: http.client keeps it under _fp.fp.raw._sock
         sock = getattr(getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None), "_sock", None)
     if sock is None:
-        return r.content                                     # a test double, or the body is already in memory
+        return _collect(r)                                   # a test double, or the body is already in memory
     rt = timeout[1] if isinstance(timeout, (tuple, list)) else timeout
     limit = max(4.0 * float(rt or 0), BODY_MIN_S)
     fired = []
@@ -476,7 +518,9 @@ def _read_bounded(r, timeout):
     timer.daemon = True
     timer.start()
     try:
-        data = r.content
+        data = _collect(r)
+    except _TooBig:
+        raise
     except Exception:
         if fired:
             raise _SlowBody("response body too slow (more than %ds in total)" % limit)
@@ -489,7 +533,10 @@ def _read_bounded(r, timeout):
 
 
 def _parse_series(data, max_series):
-    """data = payload['data'] -> (series, truncated). One tuple per sample, nothing else."""
+    """data = payload['data'] -> (series, truncated). One tuple per sample, nothing else.
+    NaN/Inf samples are KEPT: the series is present. NaN classifies as OK (statemachine.classify), so a firing series whose
+    query turns NaN recovers normally instead of looking absent; +/-Inf compare normally against thresholds.
+    engine._evaluate collapses duplicate series NaN-safely (a NaN sample never replaces another sample)."""
     rt = data.get("resultType")
     res = data.get("result")
     if rt == "scalar":
@@ -497,7 +544,7 @@ def _parse_series(data, max_series):
             v = float(res[1])
         except Exception:
             return [], False
-        return ([({}, v)] if math.isfinite(v) else []), False
+        return [({}, v)], False
     if not isinstance(res, list):
         return [], False
     trunc = False
@@ -506,24 +553,20 @@ def _parse_series(data, max_series):
         trunc = True
     out = []
     ap = out.append
-    isfinite = math.isfinite
     if rt == "matrix":
         for r in res:
             vals = r.get("values")
             if not vals:
                 continue
             f = float(vals[-1][1])
-            if isfinite(f):
-                m = r["metric"]
-                m.pop("__name__", None)
-                ap((m, f))
+            m = r["metric"]
+            m.pop("__name__", None)
+            ap((m, f))
         return out, trunc
     for r in res:
         try:
             f = float(r["value"][1])
         except Exception:
-            continue
-        if f != f or f == _INF or f == -_INF:
             continue
         m = r["metric"]
         m.pop("__name__", None)
@@ -531,12 +574,29 @@ def _parse_series(data, max_series):
     return out, trunc
 
 
+# HTTP statuses of a query that say "this endpoint cannot serve it" (a failover candidate): only 401/403/407 (proxy or auth
+# in front). 400/404/422 and 200 "execution" error bodies are deterministic RULE errors ("many-to-many matching", "too many
+# samples"): counting them as endpoint failures would make one broken rule flap the leader of the whole group.
+ENDPOINT_FAULT_STATUS = (401, 403, 407)
+EXEC_ERROR_TYPES = ("internal", "unavailable", "timeout", "canceled")     # 200-body error types that are endpoint faults
+
+
+def safe_endpoint(addr):
+    """An endpoint address with any user:password@ part masked, for messages, events and logs."""
+    return scrub(addr if addr is not None else "")
+
+
 def _query_once(sess, addr, query, timeout, max_series):
     """Run one instant query -> FetchResult (endpoint filled by caller)."""
     status, obj, err = _http_json(sess, _base(addr) + "/api/v1/query", {"query": query}, timeout)
     if status is None:
         return FetchResult(False, [], addr, err)
-    if 400 <= status < 500 and status not in (408, 429):
+    if err:                                                   # body too large: the query is the problem, not the endpoint
+        return FetchResult(None, [], addr, scrub("HTTP %d: %s" % (status, err)))
+    if status in ENDPOINT_FAULT_STATUS:                       # proxy/auth/path faults and execution errors: another replica may answer
+        msg = obj.get("error") if isinstance(obj, dict) else None
+        return FetchResult(False, [], addr, scrub("HTTP %d%s" % (status, (": " + str(msg)[:200]) if msg else "")))
+    if 400 <= status < 500 and status not in (408, 429):      # 400 (bad PromQL) and other 4xx: permanent rule error
         msg = obj.get("error") if isinstance(obj, dict) else None
         return FetchResult(None, [], addr, scrub("HTTP %d: %s" % (status, (msg or "rejected")[:300])))
     if status != 200:
@@ -545,6 +605,8 @@ def _query_once(sess, addr, query, timeout, max_series):
     if not isinstance(obj, dict) or obj.get("status") != "success" or not isinstance(obj.get("data"), dict):
         msg = obj.get("error") if isinstance(obj, dict) else None
         if isinstance(obj, dict) and obj.get("status") == "error":
+            if str(obj.get("errorType") or "") in EXEC_ERROR_TYPES:
+                return FetchResult(False, [], addr, scrub("query execution error: %s" % (str(msg)[:300],)))
             return FetchResult(None, [], addr, scrub("query error: %s" % (str(msg)[:300],)))
         return FetchResult(False, [], addr, "bad response body")
     try:
@@ -1063,6 +1125,7 @@ class DatasourceManager(object):
             self.store.save_endpoint_state(grp, ep, self._state_dict(grp, o))
 
     def _emit(self, kind, grp, from_ep, to_ep, reason, detail, ts, notify=True):
+        detail = scrub(detail)
         self.store.add_endpoint_event(ts, grp, from_ep, to_ep, reason, detail, 0)
         if notify:
             self._events.append(SwitchEvent(kind, grp, from_ep, to_ep, reason, detail, ts))

@@ -575,10 +575,27 @@ def rule(args, ctx, o):
             rules = [by_id[i] for i in args.ids]
         text = _dump_yaml({"rules": [r.to_dict() for r in rules]}) + "\n"
         if args.output:
+            if os.path.islink(args.output) and not args.force:
+                raise _usage("rule export: %s is a symlink (use --force to replace the link itself with a regular file)" % args.output)
             if os.path.exists(args.output) and not args.force:
                 raise _usage("rule export: %s exists (use --force to overwrite)" % args.output)
-            with open(args.output, "w", encoding="utf-8") as fh:
-                fh.write(text)
+            import tempfile
+            mode = None
+            if os.path.isfile(args.output) and not os.path.islink(args.output):
+                mode = os.stat(args.output).st_mode & 0o7777             # --force keeps the original permissions
+            # atomic: a crash never leaves a half-written file; mkstemp = unpredictable name, O_EXCL, never follows a symlink
+            fd, tmp = tempfile.mkstemp(prefix=".alm-export-", suffix=".tmp", dir=os.path.dirname(os.path.abspath(args.output)))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if mode is not None:
+                    os.chmod(tmp, mode)
+                os.replace(tmp, args.output)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
             o.p("%d rule(s) written to %s" % (len(rules), args.output))
         else:
             sys.stdout.write(text)

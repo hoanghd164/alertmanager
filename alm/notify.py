@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -32,10 +33,22 @@ def fmt_value(v) -> str:
     except (TypeError, ValueError):
         return str(v)
     if not math.isfinite(f):
-        return str(v)
+        return "NaN" if f != f else ("Inf" if f > 0 else "-Inf")
     if f == int(f) and abs(f) < 1e15:
         return str(int(f))
+    if abs(f) < 0.005:                                   # "%.2f" would print 0 for a non-zero value
+        return "%.3g" % f
     return ("%.2f" % f).rstrip("0").rstrip(".")
+
+
+def _clean(s) -> str:
+    """One line: control characters (newline, CR, tab, ...) become spaces, so a label cannot forge message lines."""
+    return "".join(" " if (ord(c) < 32 or ord(c) == 127) else c for c in str(s)) if s is not None else ""
+
+
+def endpoint_label(addr) -> str:
+    """An endpoint address safe for messages (user:password@ masked)."""
+    return scrub(str(addr if addr is not None else ""))
 
 
 def render_template(tpl: str, event, rule) -> str:
@@ -67,9 +80,9 @@ def render_template(tpl: str, event, rule) -> str:
         if k == "flaps":
             return str(vars_.get("flaps", ""))
         if k == "endpoint":
-            return str(vars_.get("endpoint", ""))
+            return endpoint_label(vars_.get("endpoint", ""))
         if k.startswith("labels."):
-            return " ".join(str((getattr(event, "labels", None) or {}).get(k[7:], "")).split("\n"))     # a label value must not forge extra message lines
+            return _clean((getattr(event, "labels", None) or {}).get(k[7:], ""))     # a label value must not forge extra message lines
         return ""
     return _PH.sub(sub, str(tpl))
 
@@ -92,7 +105,8 @@ class Item:
     tag: str = ""
     deferred: bool = False
     tries: int = 0                 # delivery attempts so far
-    retry_at: float = 0.0          # not before this time (backoff after a retryable failure)
+    retry_at: float = 0.0          # not before this time on the MONOTONIC scale (backoff after a retryable failure)
+    mono_ts: float = 0.0           # creation time on the monotonic scale (0 = derived lazily from the wall-clock age)
     oid: int = 0                   # row id in the persistent outbox (0 = not persisted)
     sent_parts: int = 0            # chunks already delivered (a retry resumes after them; also persisted in outbox.sent_parts)
     sent_sig: str = ""             # signature of the split that sent_parts refers to (a different split restarts at 0)
@@ -143,6 +157,7 @@ class Notifier(object):
         self._ring: deque = deque(maxlen=RING)
         self._sent = self._failed = self._dropped = self._rate_limited = self._retried = 0
         self._last_error = ""
+        self._win: Dict[int, List[int]] = {}      # minute -> [sent, failed, rate_limited] (health check window)
         self._channels: Dict[str, Any] = {}
         self._to_forget: List[Item] = []         # expired items whose outbox rows are deleted outside the lock
 
@@ -183,7 +198,7 @@ class Notifier(object):
     def _host(labels: Dict[str, str]) -> str:
         for k in HOST_LABELS:
             if labels.get(k):
-                return str(labels[k])
+                return _clean(labels[k])
         return ""
 
     @staticmethod
@@ -240,10 +255,14 @@ class Notifier(object):
             m = str(state) if state else ("%s %s" % (fmt_value(ev.value), unit)).strip()
         return m
 
-    def render(self, ev, rule) -> str:
+    @staticmethod
+    def _title(ev, rule) -> str:
         title = getattr(rule, "title", "") or getattr(rule, "id", "") or ev.rule_id
         rendered = render_template(title, ev, rule)
-        title = rendered if rendered.strip() or "{{" not in title else (getattr(rule, "id", "") or ev.rule_id)      # an all-empty title template falls back to the rule id, not to raw braces
+        return rendered if rendered.strip() or "{{" not in title else (getattr(rule, "id", "") or ev.rule_id)      # an all-empty title template falls back to the rule id, not to raw braces
+
+    def render(self, ev, rule) -> str:
+        title = self._title(ev, rule)
         lines = ["---- %s ----" % title]
         hidden = {str(x).strip().lower() for x in (getattr(rule, "hide_labels", None) or ())}
         if self.show_group and "datasource_group" not in hidden:          # not a label: a fixed line, so hide_labels knows it by name too
@@ -255,11 +274,11 @@ class Notifier(object):
             shown = {k: v for k, v in shown.items() if k not in extra}
         if host_key is not None:
             if host_key not in extra:                                      # a host label picked as an extra line is printed there instead
-                lines.append("Hostname: %s" % ev.labels[host_key])
+                lines.append("Hostname: %s" % _clean(ev.labels[host_key]))
         elif shown or not extra:
             lines.append("Labels: %s" % self._labels_str(shown, getattr(rule, "rename_labels", None)))
         for n in extra:
-            lines.append("%s: %s" % (n[:1].upper() + n[1:], ev.labels[n]))
+            lines.append("%s: %s" % (n[:1].upper() + n[1:], _clean(ev.labels[n])))
         lines.append("Severity: %s" % self._header(ev, rule))
         lines.append("Message: %s" % self._message(ev, rule))
         if ev.kind == "resolved" and (ev.vars or {}).get("duration_s") is not None:
@@ -307,6 +326,25 @@ class Notifier(object):
         """Group the tick's events per (rule, kind, severity, receiver). Output order = order of each group's first event.
         An event never joins a group if that would reorder it against another event of the same series and receiver."""
         pend, self._pending = self._pending, []
+        try:
+            groups = self._group(pend)
+        except Exception:
+            log.exception("flush: grouping failed; sending %d message(s) one by one", len(pend))
+            groups = [[p] for p in pend]
+        for items in groups:
+            done: list = []                                  # items already enqueued by the failing group: never resent below
+            try:
+                self._flush_group(items, done)
+            except Exception:
+                log.exception("flush: group of %d failed; falling back to single messages", len(items))
+                for p in items[len(done):]:
+                    try:
+                        self._enqueue(Item(p.receiver, p.text, self.clock.now(), p.event.kind,
+                                           getattr(p.rule, "id", "") or p.event.rule_id, p.event.severity))
+                    except Exception:
+                        log.exception("flush: single message failed")
+
+    def _group(self, pend: List[_Pending]) -> List[List[_Pending]]:
         groups: List[List[_Pending]] = []
         by_key: Dict[tuple, List[List[_Pending]]] = {}
         first_idx: Dict[int, int] = {}
@@ -326,15 +364,22 @@ class Notifier(object):
                 by_key.setdefault(key, []).append(target)
             target.append(p)
             seen.setdefault(sk, []).append(target)
-        for items in groups:
-            first = items[0]
-            rid = first.rule.id if hasattr(first.rule, "id") else first.event.rule_id
-            kind, sev, rcv = first.event.kind, first.event.severity, first.receiver
-            if self.digest_threshold > 0 and len(items) > self.digest_threshold:
-                self._enqueue(Item(rcv, self._digest_text(items), self.clock.now(), kind, rid, sev))
-            else:
-                for p in items:
-                    self._enqueue(Item(rcv, p.text, self.clock.now(), kind, rid, sev))
+        return groups
+
+    def _flush_group(self, items: List[_Pending], done: Optional[list] = None) -> None:
+        first = items[0]
+        rid = first.rule.id if hasattr(first.rule, "id") else first.event.rule_id
+        kind, sev, rcv = first.event.kind, first.event.severity, first.receiver
+        if self.digest_threshold > 0 and len(items) > self.digest_threshold:
+            text = self._digest_text(items)                  # rendered BEFORE anything is enqueued: a failure leaves nothing half-sent
+            self._enqueue(Item(rcv, text, self.clock.now(), kind, rid, sev))
+            if done is not None:
+                done.extend([1] * len(items))                # the digest covers every item: never re-send them as singles
+        else:
+            for p in items:
+                self._enqueue(Item(rcv, p.text, self.clock.now(), kind, rid, sev))
+                if done is not None:
+                    done.append(1)
 
     GENERIC_HEAD = {"reminder": "Reminder \U0001f514", "flapping": "Flapping \U0001f501", "improving": "Improving", "resolved": "Resolved ✅"}
 
@@ -349,16 +394,17 @@ class Notifier(object):
         head = first.head
         if kind in self.GENERIC_HEAD:                     # per-item details (durations, flaps, bands) differ: do not show the first item's
             head = "%s (%d items)" % (self.GENERIC_HEAD[kind], len(items))
-        lines = ["---- %s ----" % first.title,
-                 "Datasource_group: %s" % (", ".join(grps) if len(grps) <= 3 else "%d groups" % len(grps)),
-                 "Severity: %s" % head,
-                 "Count: %d" % len(items)]
+        lines = ["---- %s ----" % self._title(first.event, first.rule)]
+        hidden = {str(x).strip().lower() for x in (getattr(first.rule, "hide_labels", None) or ())}
+        if self.show_group and "datasource_group" not in hidden:
+            lines.append("Datasource_group: %s" % (", ".join(grps) if len(grps) <= 3 else "%d groups" % len(grps)))
+        lines += ["Severity: %s" % head, "Count: %d" % len(items)]
         for p in items[:self.digest_max]:
             extra = ""
             dur = (p.event.vars or {}).get("duration_s")
             if kind == "resolved" and dur is not None:
                 extra = " · Duration: %s" % fmt_duration(dur)
-            lines.append(" - %s%s · %s%s" % ("[%s] " % p.grp if multi else "", p.labels_str, p.msg, extra))
+            lines.append(" - %s%s · %s%s" % ("[%s] " % p.grp if multi else "", _clean(p.labels_str), _clean(p.msg), extra))
         if len(items) > self.digest_max:
             lines.append("… and %d more" % (len(items) - self.digest_max))
         rb = getattr(first.rule, "runbook", "") or ""
@@ -395,6 +441,7 @@ class Notifier(object):
             with self._cond:
                 self._record(item.receiver, True, "send_msg=false (not sent)", item)
             return
+        self._age(item, self._mono())                     # pin the monotonic birth time now (a later wall-clock step must not age it)
         if self.store is not None and not item.oid:       # persist FIRST (outside the queue lock): at-least-once, and before any drop decision
             try:
                 item.oid = int(self.store.outbox_add(item) or 0)
@@ -527,15 +574,47 @@ class Notifier(object):
         except Exception:
             return 1
 
+    def _mono(self, now: Optional[float] = None) -> float:
+        """A clock that does not jump when NTP steps the wall clock. A fake/injected clock without monotonic() is its own scale.
+        `now` is only the fallback for a bare object without a clock (unit tests that bypass __init__)."""
+        clk = getattr(self, "clock", None)
+        if clk is None:
+            return now if now is not None else time.monotonic()
+        m = getattr(clk, "monotonic", None)
+        if callable(m):
+            return float(m())
+        return time.monotonic() if type(clk) is Clock else clk.now()
+
+    def _age(self, it: Item, mnow: float) -> float:
+        """Seconds the item has lived. The persisted `ts` is wall-clock (valid across restarts); it is converted to the
+        monotonic scale once, the first time the item is looked at in this process."""
+        if not it.mono_ts:
+            clk = getattr(self, "clock", None)
+            it.mono_ts = mnow - (max(0.0, clk.now() - it.ts) if clk is not None else 0.0)
+        return mnow - it.mono_ts
+
+    def _bump(self, idx: int, n: int = 1) -> None:
+        """Count into the 15-minute window (idx 0 sent, 1 failed, 2 rate_limited). Lock held."""
+        if n <= 0:
+            return
+        m = int(self._mono() // 60)
+        b = self._win.get(m)
+        if b is None:
+            for k in [k for k in self._win if k <= m - 16]:
+                del self._win[k]
+            b = self._win[m] = [0, 0, 0]
+        b[idx] += n
+
     def _take_next(self, now) -> Optional[Tuple[Item, Tuple[str, str]]]:
         """Pick the first deliverable item (lock held). Preserves per-chat order."""
         blocked = set(self._busy)
         paced: set = set()
         waits: List[float] = []
+        mnow = self._mono(now)
         i = 0
         while i < len(self._queue):                      # expire first, so the priority pass below sees only live items
             it = self._queue[i]
-            if now - it.ts > self.max_age:
+            if self._age(it, mnow) > self.max_age:
                 del self._queue[i]
                 self._dropped += 1
                 self._last_error = "expired in queue"
@@ -547,22 +626,23 @@ class Notifier(object):
         first_of: Dict[Tuple[Tuple[str, str], str], int] = {}
         for j, q in enumerate(self._queue):
             first_of.setdefault((self._bucket_key(q), q.rule_id), j)
-            if q.retry_at > now:                         # a chat in backoff (flood wait, 5xx) is closed to EVERY priority, not only to later items
+            if q.retry_at > mnow:                        # a chat in backoff (flood wait, 5xx) is closed to EVERY priority, not only to later items
                 blocked.add(self._bucket_key(q))
-                waits.append(q.retry_at - now)
+                waits.append(q.retry_at - mnow)
         for i in order:
             it = self._queue[i]
             key = self._bucket_key(it)
             if it.rule_id and first_of[(key, it.rule_id)] != i:
                 continue                               # never overtake an older message of the same rule in the same chat (a Resolved must not pass its alert)
-            if it.retry_at > now:                      # waiting for its backoff: later items of the same chat wait too (order)
+            if it.retry_at > mnow:                     # waiting for its backoff: later items of the same chat wait too (order)
                 blocked.add(key)
-                waits.append(it.retry_at - now)
+                waits.append(it.retry_at - mnow)
                 continue
             if key in blocked:
                 if key in paced and not it.deferred:
                     it.deferred = True
                     self._rate_limited += 1
+                    self._bump(2)
                 continue
             if self.per_chat_rate > 0:
                 tokens = self._bucket_state(key, now)
@@ -573,6 +653,7 @@ class Notifier(object):
                     if not it.deferred:
                         it.deferred = True
                         self._rate_limited += 1
+                        self._bump(2)
                     continue
                 it.charged = self._chunks_needed(it)
                 self._buckets[key] = (tokens - it.charged, now)       # one token per chunk (may go negative: pays back later)
@@ -635,6 +716,7 @@ class Notifier(object):
         detail = scrub(detail)
         with self._cond:
             self._rate_limited += limited
+            self._bump(2, limited)
             if self.per_chat_rate > 0 and item.charged > delivered:
                 try:
                     bkey = self._bucket_key(item)
@@ -645,13 +727,15 @@ class Notifier(object):
             item.charged = 0
             if ok:
                 self._sent += 1
+                self._bump(0)
                 forget = True
                 self._record(item.receiver, True, detail, item)
             else:
                 self._failed += 1
+                self._bump(1)
                 self._last_error = "%s: %s" % (item.receiver, detail)
-                now = self.clock.now()
-                can_retry = retryable and now - item.ts < self.max_age
+                mnow = self._mono()
+                can_retry = retryable and self._age(item, mnow) < self.max_age
                 if can_retry and self._stop.is_set():
                     # shutting down: keep the outbox row so load_outbox() redelivers it on the next start
                     kept = "kept in outbox" if item.oid else "lost (no outbox row)"
@@ -663,7 +747,7 @@ class Notifier(object):
                     backoff = float(self.RETRY_BACKOFF[min(item.tries - 1, len(self.RETRY_BACKOFF) - 1)])
                     if retry_after:
                         backoff = max(backoff, float(retry_after))        # honour Telegram's retry_after (not capped here)
-                    item.retry_at = now + backoff
+                    item.retry_at = mnow + backoff
                     self._queue.insert(0, item)
                     self._retried += 1
                     log.warning("delivery to %s failed (%s); retry %d in %.0fs", item.receiver, detail, item.tries, backoff)
@@ -692,12 +776,14 @@ class Notifier(object):
             return 0
         with self._cond:
             have = {i.oid for i in self._queue if i.oid}
+            mnow = self._mono()
             for r in rows:
                 if r["id"] in have:
                     continue
                 self._queue.append(Item(receiver=r["receiver"], text=r["text"], ts=r["ts"], kind=r["kind"], rule_id=r["rule_id"], severity=r["severity"],
                                         tag=r["tag"], oid=r["id"], sent_parts=int(r.get("sent_parts") or 0),
                                         sent_sig=str(r.get("sent_sig") or "")))
+                self._age(self._queue[-1], mnow)        # persisted ts is wall-clock: convert its age once, now
                 n += 1
             self._cond.notify_all()
         return n
@@ -808,10 +894,11 @@ class Notifier(object):
     def _has_due(self) -> bool:
         """True when a queued item could be delivered now (future retries and paced items stay in the outbox). Lock held."""
         now = self.clock.now()
+        mnow = self._mono()
         blocked = set()
         for it in self._queue:
             key = self._bucket_key(it)
-            if it.retry_at > now:
+            if it.retry_at > mnow:
                 blocked.add(key)
                 continue
             if key in blocked:
@@ -828,8 +915,15 @@ class Notifier(object):
     # ------------------------------------------------------------ info / test
     def stats(self) -> Dict[str, Any]:
         with self._cond:
+            m = int(self._mono() // 60)
+            w = [0, 0, 0]
+            for k, b in self._win.items():
+                if m - 15 < k <= m:
+                    for i in range(3):
+                        w[i] += b[i]
             return {"sent": self._sent, "failed": self._failed, "queued": len(self._queue), "dropped": self._dropped,
-                    "rate_limited": self._rate_limited, "retried": self._retried, "last_error": self._last_error}
+                    "rate_limited": self._rate_limited, "retried": self._retried, "last_error": self._last_error,
+                    "sent_15m": w[0], "failed_15m": w[1], "rate_limited_15m": w[2]}
 
     def recent(self) -> List[Dict[str, Any]]:
         with self._cond:

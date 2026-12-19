@@ -19,15 +19,37 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import config as cfgmod
 from . import trace
+from .datasource import safe_endpoint
 from .db import Db
 from .events import Event
+from .statemachine import dumps_safe, json_safe
 from .statemachine import Ctx, Entry, Settings, step, classify, kind_of, _n_loops, SEV_ORDER as SEV_RANK
 from .util import Clock, fmt_duration, fmt_ts, parse_duration, skey as make_skey
 
 LOG = logging.getLogger("alm.engine")
 
 REARM = ("alert", "flapping", "flap_muted")        # events that open an episode
-SENDABLE_SILENCEABLE = ("alert", "band_up", "band_down", "improving", "nodata", "reminder", "flapping", "flap_muted")
+RETRY_ONCE = ("resolved", "band_up", "band_down", "improving")   # events re-submitted once in the same tick (before flush) after a double submit failure
+RETRY_CAP = 1000                # failed events kept (oldest dropped first); durable in meta[RETRY_META]
+RETRY_META = "retry_events"
+HEARTBEAT_ERR_MAX_S = 600.0     # error-path heartbeat stops after this long of continuous tick errors (the supervisor restarts the engine)
+SENDABLE_SILENCEABLE =("alert", "band_up", "band_down", "improving", "nodata", "reminder", "flapping", "flap_muted")
+
+
+HEARTBEAT_BACKOFF_EVERY = 10.0  # seconds between heartbeats while the loop sleeps in error backoff
+PENDING_EVENTS_MAX = 20000     # events kept in memory while the database refuses writes (oldest dropped first)
+STALE_COUNTER_LOOPS = 4         # after a downtime longer than this many loops (+ STALE_COUNTER_SLACK_S) loop counters restart from zero
+STALE_COUNTER_SLACK_S = 60.0
+
+
+class _FailedResult(object):
+    """Stands in for the result of a task when the whole fetch_all call raised: every query counts as failed."""
+    ok = False
+    truncated = False
+    series: list = []
+
+    def __init__(self, err):
+        self.err = err
 
 
 def _rank_state(entry):
@@ -67,6 +89,13 @@ class Engine(object):
         self.rule_errors: Dict[str, int] = {}
         self.rule_fail_n: Dict[Any, int] = {}        # (rule, group) -> consecutive loops whose query failed (ok is False)
         self._series_errors: Dict[tuple, int] = {}
+        self._submit_fail: Dict[tuple, int] = {}     # (rule, group, skey) -> consecutive double submit failures
+        # failed resolved/band events: dicts {"at", "rule", "grp", "ev": Event}; re-submitted every tick (before flush) until a submit
+        # returns or they are older than the notifier TTL; mirrored to meta[RETRY_META] so a restart does not lose them
+        self._retry_events: List[dict] = self._load_retry()
+        self._retry_dirty = False
+        self._status_unreadable_logged = False
+        self._err_since: Optional[float] = None     # monotonic time the current run of failed ticks began
         self.rule_capped: Dict[Tuple[str, str], float] = {}
         self.rule_times: Dict[str, float] = {}
         self._targets_at = 0.0
@@ -76,6 +105,8 @@ class Engine(object):
         self._sil_cache: List[tuple] = []
         self._sil_loaded = 0.0
         self._pending_events: List[tuple] = []
+        self._ctl_done: set = set()                  # control ids executed whose status row could not be written yet
+        self.tick_errors = 0                         # consecutive failed ticks (published as meta 'degraded')
         self.last_stats: Dict[str, Any] = {}
         self._apply_project(self.project, first=True)
         self._prune_after_apply()
@@ -138,12 +169,40 @@ class Engine(object):
             self.baselines = self.db.baselines()
             for (rid, grp, sk), e in self.db.load_series().items():
                 self.entries[(rid, grp)][sk] = e
+            self._reset_stale_counters()
         self.project = project
         for r in self.rules:
             self.next_due.setdefault(r.id, 0.0)
         for rid in list(self.next_due):
             if rid not in self.rules_by_id:
                 del self.next_due[rid]
+
+    def _reset_stale_counters(self):
+        """After a long downtime the persisted consecutive-loop counters (pend_n, rec_n, abs_n, cand_n) describe samples that are far
+        in the past: one fresh sample must not complete them alone (fire / resolve / nodata / band change). When the last heartbeat
+        is older than STALE_COUNTER_LOOPS loops (+ slack) the counters of every entry restart from zero. Loop = max(rule every,
+        interval). No heartbeat (new database) => nothing to do."""
+        try:
+            hb = float(self.db.get_meta("heartbeat"))
+        except (TypeError, ValueError, sqlite3.Error):
+            return
+        gap = self.clock.now() - hb
+        n = 0
+        for (rid, grp), m in self.entries.items():
+            rule = self.rules_by_id.get(rid)
+            loop_s = max(getattr(rule, "every_s", 0) or 0, self.interval, 1)
+            if gap <= STALE_COUNTER_LOOPS * loop_s + STALE_COUNTER_SLACK_S:
+                continue
+            for sk, e in m.items():
+                if e.state == "closed" or not (e.pend_n or e.rec_n or e.abs_n or e.cand_n):
+                    continue
+                e.pend_n = 0 if e.state == "pending" else e.pend_n
+                e.rec_n = e.abs_n = e.cand_n = 0
+                e.cand = ""
+                self.dirty[(rid, grp, sk)] = e
+                n += 1
+        if n:
+            LOG.warning("engine was down for %.0fs: loop counters of %d alert(s) restarted from zero", gap, n)
 
     def _note_rule_changes(self):
         """Mark an edited rule in the timeline of its open alerts, so "why did it resolve?" has an answer. The previous rule is
@@ -262,6 +321,9 @@ class Engine(object):
             return
         for c in queue:
             kind, args = c["kind"], c["args"]
+            if c["id"] in self._ctl_done:                 # status could not be written earlier: never run it twice
+                self._mark_control(c["id"], {"error": "already executed; status update was retried"}, "done")
+                continue
             try:
                 if kind == "reload":
                     res = {"reloaded": self.reload_if_changed(force=True), "error": self.cfg_error}
@@ -300,16 +362,29 @@ class Engine(object):
                     self.db.backup(dest)
                     res = {"path": dest}
                 else:
-                    self.db.control_done(c["id"], {"error": "unknown kind %s" % kind}, "error")
+                    self._mark_control(c["id"], {"error": "unknown kind %s" % kind}, "error")
                     continue
-                self.db.control_done(c["id"], res, "done")
             except Exception as e:
                 LOG.exception("control %s failed", kind)
-                self.db.control_done(c["id"], {"error": str(e)}, "error")
+                self._ctl_done.add(c["id"])
+                self._mark_control(c["id"], {"error": str(e)}, "error")
+                continue
+            self._ctl_done.add(c["id"])                   # executed: remembered until its status row is written
+            self._mark_control(c["id"], res, "done")
         try:
             self.db.control_trim()
         except sqlite3.Error as e:
             LOG.warning("control_trim skipped (%s)", e)
+
+    def _mark_control(self, cid, res, status):
+        """Best effort: a failing status write must not abort the tick; the id stays in _ctl_done so it is not replayed."""
+        try:
+            self.db.control_done(cid, res, status)
+            self._ctl_done.discard(cid)
+        except Exception:
+            LOG.exception("control %s: status '%s' could not be written (will not be executed again)", cid, status)
+            if len(self._ctl_done) > 1000:
+                self._ctl_done.clear()
 
     def _state_prune(self, older_s, dry, state):
         now = self.clock.now()
@@ -480,6 +555,8 @@ class Engine(object):
         self.loop_n += 1
         self.handle_control()
         self.reload_if_changed()
+        if self.notifier and self._retry_events:
+            self._run_retry()                           # BEFORE the rules: an old failed event must leave before a newer one of the same series
         ds = self.ds
         if ds is not None:
             self._probe(t0)
@@ -508,11 +585,14 @@ class Engine(object):
                     tasks.append((g, r.query))
         tasks = list(dict.fromkeys(tasks))
         results = {}
+        fetch_err = None
         if tasks and ds is not None:
             try:
                 results = ds.fetch_all(tasks, max_series=int((self.project.settings.get("datasource_policy") or {}).get("max_series", 200000)))
-            except Exception:
+            except Exception as exc:
                 LOG.exception("fetch_all failed")
+                fetch_err = "fetch failed: %s" % type(exc).__name__
+                results = {}
         stats["queries"] = len(tasks)
         usable = [g for g in usable if not ds.in_grace(g)]      # failover can happen INSIDE fetch_all: such a group is in grace now (ARCH rule 8)
         self._parent_idx = {}
@@ -523,6 +603,8 @@ class Engine(object):
                 if not self._rx[r.id].fullmatch(g):
                     continue
                 res = results.get((g, r.query))
+                if res is None and fetch_err:
+                    res = _FailedResult(fetch_err)             # the whole fetch raised: a failed query, not a silent freeze
                 if res is None:
                     continue
                 if res.ok is None:
@@ -546,8 +628,9 @@ class Engine(object):
                     self.rule_capped.pop((r.id, g), None)
                 _t = time.perf_counter()
                 try:
-                    complete = not getattr(res, "truncated", False) and (not hasattr(ds, "data_ok") or ds.data_ok(g))
-                    stats["series"] += self._evaluate(r, g, res, now, complete)
+                    dok = not hasattr(ds, "data_ok") or ds.data_ok(g)
+                    complete = not getattr(res, "truncated", False) and dok
+                    stats["series"] += self._evaluate(r, g, res, now, complete, expire_closed=dok)
                 except Exception:
                     LOG.exception("evaluation of rule %s on %s failed", r.id, g)
                     self._record("rule_error", r.id, g, "", "warning", r.title, "internal error (see log)")
@@ -555,11 +638,16 @@ class Engine(object):
         self._sync_rule_errors()
         self._ds_events()
         self._refresh_targets(now)
-        try:                                            # messages are queued (and written to the outbox) BEFORE the state is saved:
-            if self.notifier:                           # a crash in between repeats a message instead of losing it
-                self.notifier.flush()
-        except Exception:
-            LOG.exception("notifier flush failed")
+        if self.notifier:                           # messages are queued (and written to the outbox) BEFORE the state is saved:
+            for attempt in (1, 2):                      # a crash in between repeats a message instead of losing it
+                try:
+                    self.notifier.flush()
+                    break
+                except Exception:
+                    LOG.exception("notifier flush failed (attempt %d of 2)", attempt)
+                    if attempt == 2:
+                        self._record("rule_error", "", "", "", "warning", "Notifier", "notifier flush failed twice; queued messages may be delayed or lost (see log)")
+        self._save_retry()                              # after flush: a crash before this line repeats a message once, never loses it
         self._persist()
         if ds is not None and hasattr(ds, "end_loop"):
             ds.end_loop()
@@ -605,7 +693,7 @@ class Engine(object):
             except Exception:
                 snap = {}
         doc = {"ts": self.clock.now(), "pid": os.getpid(), "started": self.started, "version": __version__, "project": self.project.name,
-               "interval": self.interval, "paused": self.paused, "cfg_error": self.cfg_error, "rules": len(self.rules),
+               "interval": self.interval, "tick_errors": self.tick_errors, "paused": self.paused, "cfg_error": self.cfg_error, "rules": len(self.rules),
                "rules_total": len(self.project.rules), "loop": stats, "loop_n": self.loop_n, "notifier": ns, "alerts": by,
                "rule_errors": dict(self.rule_errors), "rule_capped": sorted({k[0] for k in self.rule_capped}),
                "rule_times": {k: round(v, 4) for k, v in sorted(self.rule_times.items(), key=lambda kv: -kv[1])[:25]}, "ds": snap}
@@ -643,7 +731,9 @@ class Engine(object):
                             idx[(grp, vals)] = rk
         return idx
 
-    def _evaluate(self, rule, grp, res, now, complete=True):
+    def _evaluate(self, rule, grp, res, now, complete=True, expire_closed=None):
+        if expire_closed is None:
+            expire_closed = complete
         key = (rule.id, grp)
         store = self.entries[key]
         drop = self.drop[rule.id]
@@ -664,6 +754,11 @@ class Engine(object):
             sk = self._skey(rule.id, grp, lab)
             old = worst.get(sk)
             if old is not None:                         # several series collapsed into one (HA replica labels): keep the worst
+                if value != value:                      # NaN never replaces another sample (NaN compares False with everything); Inf is a normal value
+                    continue
+                if old[1] != old[1]:                    # any non-NaN sample replaces a NaN one
+                    worst[sk] = (lab, value)
+                    continue
                 if is_levels:
                     if (is_ge and value <= old[1]) or (not is_ge and value >= old[1]):
                         continue
@@ -686,7 +781,10 @@ class Engine(object):
                 last_exc = type(exc).__name__
                 LOG.exception("series %s of rule %s on %s failed (labels=%s)", sk, rule.id, grp, lab)
             n += 1
-        for sk in ([k for k in store if k not in seen] if complete else []):    # absence only counts when the answer is complete
+        # absence only counts when the answer is complete; a CLOSED entry is not alerting, so it still ages out (and delivers its
+        # owed Resolved) when the answer is merely truncated by max_series
+        for sk in ([k for k in store if k not in seen] if complete else
+                   ([k for k in store if k not in seen and store[k].state == "closed"] if expire_closed else [])):
             e = store.get(sk)
             if e is None:
                 continue
@@ -725,6 +823,7 @@ class Engine(object):
         if new is None or new.state == "gone":
             if entry is not None:
                 del store[sk]
+                self._submit_fail.pop(k3, None)         # a stale failure counter must not outlive its entry (dispatch below re-sets it if needed)
                 self.dirty.pop(k3, None)
                 self.deleted.add(k3)
         else:
@@ -756,11 +855,13 @@ class Engine(object):
         now = ctx.now
         if self.paused or entry.flap_until > now or self._silence_for(rule.id, entry.labels, grp, now):
             return events
-        entry.extra.pop("swallowed", None)
+        mark = entry.extra.pop("swallowed", None)
         entry.announced = True
         entry.notified_at = now
         v = {"title": rule.title, "unit": getattr(rule, "unit", "") or "", "state": entry.extra.get("name", ""), "rule": rule.id, "group": grp,
              "when": getattr(rule, "when", ">=") or ">="}
+        if mark == "submit":
+            v["resubmit"] = 1       # re-emit of an alert whose submit failed: its history row already exists (see _dispatch)
         return list(events) + [Event(kind="alert", rule_id=rule.id, grp=grp, skey=entry.skey, severity=entry.sev, value=entry.value,
                                      band=entry.band, labels=dict(entry.labels), vars=v, ts=now)]
 
@@ -777,7 +878,7 @@ class Engine(object):
                         merged.append(r)
                 entry.receivers = merged
             elif ev.kind in ("nodata", "resolved", "reminder"):
-                ev.receivers = list(entry.receivers) or self._route(rule, ev.severity or "warning")
+                ev.receivers = list(ev.receivers) or list(entry.receivers) or self._route(rule, ev.severity or "warning")
             if not ev.quiet and ev.kind in SENDABLE_SILENCEABLE:
                 sid = self._silence_for(rule.id, ev.labels, grp, now)
                 if sid or self.paused:
@@ -793,18 +894,127 @@ class Engine(object):
                     self._record("silenced", rule.id, grp, ev.skey, ev.severity, rule.title, "%s muted by %s" % (ev.kind, sid or "pause"), ev.labels, ev.value)
             if ev.kind == "resolved" and not getattr(rule, "send_resolved", True):
                 ev.quiet, ev.receivers = True, []          # closed and kept in history, nothing sent
-            self._record(ev.kind, rule.id, grp, ev.skey, ev.severity, rule.title, self._summary(rule, ev), ev.labels, ev.value, ev.receivers)
+            if not (ev.kind in REARM and ev.vars.get("resubmit")):      # re-emit after a failed submit: no second history row
+                self._record(ev.kind, rule.id, grp, ev.skey, ev.severity, rule.title, self._summary(rule, ev), ev.labels, ev.value, ev.receivers)
             out.append(ev)
         send = [e for e in out if not e.quiet and e.kind not in ("silenced", "nodata_closed")]
         if send and self.notifier:
+            for ev in send:                              # per event: one bad event must not drop the others
+                for attempt in (1, 2):
+                    try:
+                        self.notifier.submit([ev], rule)
+                        if ev.kind in REARM or ev.kind in RETRY_ONCE:
+                            self._supersede_retry(rule.id, grp, ev.skey)      # only events that were really submitted supersede older retries
+                        self._submit_fail.pop((rule.id, grp, ev.skey), None)
+                        break
+                    except Exception:
+                        LOG.exception("notifier.submit failed for %s %s (attempt %d of 2)", ev.kind, ev.skey, attempt)
+                        if attempt == 2:
+                            fk = (rule.id, grp, ev.skey)
+                            if len(self._submit_fail) > 5000:
+                                self._submit_fail.clear()
+                            c = self._submit_fail[fk] = self._submit_fail.get(fk, 0) + 1
+                            if ev.kind in REARM and entry.state != "closed":
+                                entry.announced = False              # announce again later (same path as a swallowed alert)
+                                entry.extra["swallowed"] = "submit"
+                            elif ev.kind in RETRY_ONCE:
+                                self._supersede_retry(rule.id, grp, ev.skey)     # older retries of this series are stale; keep the failure counter
+                                self._submit_fail[fk] = c
+                                self._retry_events.append({"at": self.clock.now(), "rule": rule.id, "grp": grp, "ev": ev})   # retried this tick and later ones
+                                del self._retry_events[:-RETRY_CAP]             # oldest dropped first
+                                self._retry_dirty = True
+                            if c in (1, 10, 100) or (c > 100 and c % 100 == 0):      # throttled like _series_errors
+                                self._record("rule_error", rule.id, grp, ev.skey, "warning", rule.title,
+                                             "%s message could not be queued (%d in a row; see log)" % (ev.kind, c), ev.labels, ev.value)
+
+    # ------------------------------------------------------------------ durable submit retry
+    def _retry_ttl(self):
+        try:
+            return float(getattr(self.notifier, "max_age", 900.0))     # same TTL as the outbox (msg.queue_max_age_seconds)
+        except Exception:
+            return 900.0
+
+    def _load_retry(self):
+        """Failed events saved by a previous run (meta[RETRY_META]); an unreadable value is ignored."""
+        out = []
+        try:
+            raw = self.db.get_meta(RETRY_META)
+            for d in (json.loads(raw) if raw else [])[-RETRY_CAP:]:
+                e = d["ev"]
+                ev = Event(kind=e["kind"], rule_id=e["rule_id"], grp=e["grp"], skey=e["skey"], severity=e.get("severity", ""), value=e.get("value"),
+                           band=e.get("band", ""), labels=e.get("labels") or {}, vars=e.get("vars") or {}, receivers=e.get("receivers") or [],
+                           quiet=bool(e.get("quiet")), ts=e.get("ts", 0.0))
+                out.append({"at": float(d["at"]), "rule": d["rule"], "grp": d["grp"], "ev": ev})
+        except Exception:
+            LOG.warning("saved retry events unreadable; ignored")
+        return out
+
+    def _save_retry(self):
+        if not self._retry_dirty:
+            return
+        rows = [{"at": r["at"], "rule": r["rule"], "grp": r["grp"],
+                 "ev": json_safe({k: getattr(r["ev"], k) for k in ("kind", "rule_id", "grp", "skey", "severity", "value", "band", "labels",
+                                                                    "vars", "receivers", "quiet", "ts")})} for r in self._retry_events]
+        try:
+            self.db.set_meta(RETRY_META, dumps_safe(rows, default=str))
+            self._retry_dirty = False
+        except Exception:
+            LOG.exception("retry events not saved (will retry on the next tick)")
+
+    def _supersede_retry(self, rule_id, grp, skey):
+        """A newer event of the series is being dispatched: pending retries of the same series are older, so they are dropped
+        (a stale Resolved must not follow a newer Alert) and the stale _submit_fail key is cleared (the new event gets its history row)."""
+        keep = [r for r in self._retry_events if not (r["rule"] == rule_id and r["grp"] == grp and r["ev"].skey == skey)]
+        if len(keep) != len(self._retry_events):
+            LOG.info("pending retry of %s dropped: superseded by a newer event", skey)
+            self._retry_events = keep
+            self._retry_dirty = True
+            self._submit_fail.pop((rule_id, grp, skey), None)       # only the key of a dropped retry; a failing alert keeps its throttle
+
+    def _run_retry(self):
+        """Re-submit failed resolved/band events. An event leaves the list only when submit returned (or it is older than the notifier
+        TTL); the saved copy is removed after the flush, so a crash in between can repeat one message but never loses it."""
+        now, ttl = self.clock.now(), self._retry_ttl()
+        keep = []
+        for r in self._retry_events:
+            ev, rule = r["ev"], self.rules_by_id.get(r["rule"])
+            fk = (r["rule"], r["grp"], ev.skey)
+            if rule is None or now - r["at"] > ttl:
+                LOG.warning("retry of %s %s dropped (%s)", ev.kind, ev.skey, "rule removed" if rule is None else "older than the queue TTL")
+                self._submit_fail.pop(fk, None)         # do not hide the next episode's history row
+                self._retry_dirty = True
+                continue
+            if ev.kind in ("band_up", "band_down", "improving"):
+                cur = (self.entries.get((r["rule"], r["grp"])) or {}).get(ev.skey)
+                if cur is None or cur.state == "closed" or cur.band != ev.band:
+                    LOG.warning("retry of %s %s dropped (series moved on)", ev.kind, ev.skey)
+                    self._submit_fail.pop(fk, None)
+                    self._retry_dirty = True
+                    continue
+            if self.paused and ev.kind != "resolved":    # paused: hold band events; a Resolved is never blocked by pause
+                keep.append(r)
+                continue
+            if ev.kind != "resolved" and self._silence_for(rule.id, ev.labels, r["grp"], now):
+                LOG.warning("retry of %s %s dropped (silenced)", ev.kind, ev.skey)
+                self._submit_fail.pop(fk, None)
+                self._retry_dirty = True
+                continue
             try:
-                self.notifier.submit(send, rule)
-            except Exception:
-                LOG.exception("notifier.submit failed")
+                self.notifier.submit([ev], rule)
+                self._submit_fail.pop(fk, None)
+                self._retry_dirty = True
+            except Exception as exc:
+                r["n"] = r.get("n", 0) + 1
+                if r["n"] in (1, 10, 100):               # throttled: an always-failing event must not log every tick
+                    LOG.warning("notifier.submit retry failed for %s %s (attempt %d, kept, will retry): %s", ev.kind, ev.skey, r["n"], exc)
+                keep.append(r)
+        self._retry_events = keep
 
     def _summary(self, rule, ev):
         v = ev.value
-        if v is not None and float(v).is_integer():
+        if v is not None and not math.isfinite(float(v)):
+            v = "NaN" if v != v else ("Inf" if v > 0 else "-Inf")
+        elif v is not None and float(v).is_integer():
             v = int(v)
         unit = getattr(rule, "unit", "") or ""
         base = ("%s%s" % (v, unit)) if kind_of(rule) == "levels" else ev.vars.get("state", "")
@@ -842,13 +1052,13 @@ class Engine(object):
             return
         for e in evs:
             self._record("ds_" + e.kind, "", e.grp, "", "warning" if e.kind != "group_down" else "critical", "Datasource",
-                         "%s %s -> %s (%s)" % (e.kind, e.from_ep or "-", e.to_ep or "-", e.reason))
+                         "%s %s -> %s (%s)" % (e.kind, safe_endpoint(e.from_ep) or "-", safe_endpoint(e.to_ep) or "-", e.reason))
         name = (self.project.settings.get("datasource_notify") or "").strip()
         if name and self.notifier:
             lines = ["---- Datasource ----"]
             for e in evs[:20]:
                 icon = {"switch": "🔀", "down": "🔴", "group_down": "🔥", "group_up": "✅", "nodata": "❓"}.get(e.kind, "•")
-                lines.append("%s %s: %s -> %s · %s" % (icon, e.grp, e.from_ep or "-", e.to_ep or "-", e.reason + (" (" + e.detail + ")" if getattr(e, "detail", "") else "")))
+                lines.append("%s %s: %s -> %s · %s" % (icon, e.grp, safe_endpoint(e.from_ep) or "-", safe_endpoint(e.to_ep) or "-", e.reason + (" (" + e.detail + ")" if getattr(e, "detail", "") else "")))
             if len(evs) > 20:
                 lines.append("... and %d more" % (len(evs) - 20))
             try:
@@ -877,6 +1087,10 @@ class Engine(object):
                 self._pending_traces = []
         except Exception:
             del self._pending_traces[:-5000]       # bounded while the database refuses writes
+            if len(self._pending_events) > PENDING_EVENTS_MAX:
+                LOG.error("persist keeps failing: dropping %d oldest queued events (kept %d)", len(self._pending_events) - PENDING_EVENTS_MAX,
+                          PENDING_EVENTS_MAX)
+                del self._pending_events[:-PENDING_EVENTS_MAX]
             LOG.exception("persist failed (state kept in memory, will retry)")
             for e in ups:
                 self.dirty[(e.rule_id, e.grp, e.skey)] = e
@@ -913,12 +1127,19 @@ class Engine(object):
 
     def _healthcheck_one(self, hc, at, hh, mm, now, lt):
         if True:
+            # The most recent scheduled time not after `now` (today's, else yesterday's). It is due when it has not run yet:
+            # independent of the loop interval and of restarts (an engine back at 00:10 still sends the 23:30 one, once).
             sched_ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
-            if not (0 <= now - sched_ts < 3600):          # due within the hour after its time (an engine tick may skip the exact minute)
+            if sched_ts > now:
+                sched_ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - 1, hh, mm, 0, 0, 0, -1))
+            if not (0 <= now - sched_ts < 86400):
                 return
-            occ = "%s:%s" % (time.strftime("%Y-%m-%d", lt), at)
             mk = "hc:%s" % at
-            if self.db.get_meta(mk) == occ:
+            occ = "%s:%s" % (time.strftime("%Y-%m-%d", time.localtime(sched_ts)), at)
+            last = self.db.get_meta(mk)
+            if last == occ:
+                return
+            if last is None and now - sched_ts >= 3600:   # never ran before (just enabled): no catch-up for an old time of day
                 return
             firing = sum(1 for m in self.entries.values() for e in m.values() if e.state == "firing")
             nodata = sum(1 for m in self.entries.values() for e in m.values() if e.state == "nodata")
@@ -936,6 +1157,41 @@ class Engine(object):
                     LOG.warning("healthcheck %s not delivered (not retried)", at, exc_info=True)
 
     # ------------------------------------------------------------------ run loop
+    def _beat(self, errors):
+        """Heartbeat outside a successful tick (failed tick / backoff). meta 'degraded' = consecutive failed ticks (0 = healthy)."""
+        self.tick_errors = errors
+        mono = self._mono()
+        if errors <= 0:
+            self._err_since = None
+        elif self._err_since is None:
+            self._err_since = mono
+        try:
+            self.db.set_meta("degraded", str(errors))
+            doc = None
+            try:                                         # status doc must carry the live tick_errors even when ticks fail
+                raw = self.db.get_meta("status")
+                doc = json.loads(raw) if raw else {}
+                if not isinstance(doc, dict):
+                    raise ValueError("status is not an object")
+                self._status_unreadable_logged = False       # readable again: a later corruption is logged again
+            except Exception:
+                doc = None
+                if not self._status_unreadable_logged:
+                    self._status_unreadable_logged = True
+                    LOG.warning("status doc unreadable: not rewriting it from the heartbeat")
+            if doc is not None:
+                doc["tick_errors"] = int(errors)
+                self.db.set_meta("status", json.dumps(doc, default=str))
+            if errors > 0 and self._err_since is not None and mono - self._err_since > HEARTBEAT_ERR_MAX_S:
+                LOG.error("ticks failed for more than %ds: heartbeat no longer written (supervisor will restart the engine)", HEARTBEAT_ERR_MAX_S)
+                return
+            self.db.set_meta("heartbeat", "%f" % self.clock.now())
+        except Exception:
+            LOG.exception("heartbeat could not be written")
+
+    def _mono(self):
+        return time.monotonic()
+
     def run_forever(self, sleep=None):
         def stop(signum, frame):
             self.stopping = True
@@ -950,16 +1206,19 @@ class Engine(object):
             m0 = time.monotonic()
             try:
                 self.tick()
+                if err_streak:
+                    self._beat(0)
                 err_streak = 0
             except Exception:
                 err_streak += 1
                 LOG.exception("loop failed (%dx in a row)", err_streak)
+                self._beat(err_streak)        # alive but degraded: the supervisor must not kill an engine that holds queued messages
             wait = min(max(self.interval, 1) * (1 + min(err_streak, 9)), 300) if err_streak else self.interval
             # R20: durations come from the monotonic clock (a wall-clock step backwards must not stall the loop); a fake clock
             # advances only through sleep(), so the requested sleeps are counted too and tests stay deterministic
             used = max(0.0, self.clock.now() - t0, time.monotonic() - m0)
             remaining = max(0.2, wait - used)
-            m1, slept = time.monotonic(), 0.0
+            m1, slept, last_beat = time.monotonic(), 0.0, 0.0
             while not self.stopping:
                 left = remaining - max(slept, time.monotonic() - m1)
                 if left <= 0:
@@ -967,6 +1226,9 @@ class Engine(object):
                 s = min(0.5, left)
                 self.clock.sleep(s)
                 slept += s
+                if err_streak and slept - last_beat >= HEARTBEAT_BACKOFF_EVERY:      # long backoff: keep the heartbeat fresh
+                    last_beat = slept
+                    self._beat(err_streak)
         self.shutdown()
 
     def shutdown(self):

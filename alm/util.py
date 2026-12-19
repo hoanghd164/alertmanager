@@ -21,14 +21,24 @@ def parse_duration(v, default=0):
     if isinstance(v, bool):
         return default
     if isinstance(v, (int, float)):
-        return int(v)
+        return _to_seconds(v, v)
     s = str(v).strip().lower()
     if s in ("", "0", "off", "none", "no", "never", "false"):
         return default
     m = _DUR.match(s)
     if not m:
         raise ValueError("bad duration %r (use 30s, 2m, 6h, 1d)" % (v,))
-    return int(float(m.group(1)) * _UNIT[m.group(2).lower() or "s"])
+    return _to_seconds(float(m.group(1)) * _UNIT[m.group(2).lower() or "s"], v)
+
+
+def _to_seconds(x, orig):
+    """float seconds -> int. A positive sub-second value rounds UP to 1 (0 would silently mean 'off'); inf/nan raise ValueError."""
+    if x != x or x in (float("inf"), float("-inf")):
+        raise ValueError("bad duration %r (must be finite)" % (orig,))
+    n = int(x)
+    if n == 0 and x > 0:
+        return 1
+    return n
 
 
 _NEVER_WORDS = ("", "0", "off", "none", "no", "never", "false")
@@ -89,6 +99,30 @@ def skey(rule_id, grp, labels):
 
 
 SECRET_FILES = ("notify.yml", ".web_secret")
+_STAMP_RE = re.compile(r"(\d{8}-\d{6})")
+
+
+def backup_stamp(existing_stamps):
+    """Timestamp for a new backup name that never sorts BEFORE an existing one (the wall clock may have gone back)."""
+    now = time.strftime("%Y%m%d-%H%M%S")
+    return max([now] + [s for s in existing_stamps if s])
+
+
+def backup_sort_key(stamp, n):
+    return (stamp, int(n or 0))
+
+
+def _fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
@@ -96,6 +130,7 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
 
     An existing file keeps its mode (and owner/group when running as root); a new file gets `mode`, else 0600 for
     SECRET_FILES (notify.yml ...) and 0644 for the rest."""
+    orig_name = os.path.basename(path)     # SECRET_FILES is checked on the name as given AND on the resolved one
     path = os.path.realpath(path)          # a symlink is updated in place; the tmp file lives next to the target
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
@@ -107,8 +142,10 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
                 os.chmod(backup_dir, 0o700)
         except OSError:
             pass
-        stamp = time.strftime("%Y%m%d-%H%M%S")
         base = os.path.basename(path)
+        brx = re.compile(r"^%s\.%s(?:\.(\d+))?$" % (re.escape(base), _STAMP_RE.pattern))
+        have = [(m.group(1), m.group(2)) for m in (brx.match(f) for f in os.listdir(backup_dir)) if m]
+        stamp = backup_stamp([h[0] for h in have])
         bpath = os.path.join(backup_dir, "%s.%s" % (base, stamp))
         n = 1
         while os.path.exists(bpath):
@@ -118,7 +155,7 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
             smode = stat.S_IMODE(os.stat(path).st_mode)
         except OSError:
             smode = 0o600
-        bmode = 0o600 if (os.path.basename(path) in SECRET_FILES or not smode & 0o077) else smode
+        bmode = 0o600 if (base in SECRET_FILES or orig_name in SECRET_FILES or not smode & 0o077) else smode
         with open(path, "rb") as src:
             bfd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(bfd, "wb") as dst:
@@ -127,8 +164,12 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
                     os.fchmod(dst.fileno(), bmode)
                 except OSError:
                     pass
-        olds = sorted(f for f in os.listdir(backup_dir) if f.startswith(base + "."))
-        for f in olds[:-keep]:
+        olds = []
+        for f in os.listdir(backup_dir):
+            m = brx.match(f)
+            if m:
+                olds.append((backup_sort_key(m.group(1), m.group(2)), f))
+        for _k, f in sorted(olds)[:-keep]:
             try:
                 os.remove(os.path.join(backup_dir, f))
             except OSError:
@@ -142,7 +183,7 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
                 st = os.stat(path)
             except OSError:
                 st = None
-            secret = os.path.basename(path) in SECRET_FILES
+            secret = os.path.basename(path) in SECRET_FILES or orig_name in SECRET_FILES
             if st is not None:
                 m = stat.S_IMODE(st.st_mode) if mode is None else mode      # an explicit mode wins over the old one
                 if secret:
@@ -167,6 +208,7 @@ def atomic_write(path, data, backup_dir=None, keep=20, mode=None):
                         pass
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        _fsync_dir(d)
     except Exception:
         try:
             os.remove(tmp)

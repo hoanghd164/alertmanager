@@ -116,6 +116,14 @@ Núm "ẩn": `Policy.from_settings` (và engine, với `targets_refresh`) còn �
 | `config_files` | `[]` | file rule (tương đối thư mục project, cho phép `../shared/x.yml`); rỗng = mọi `rules/*.yml` | có |
 | `rule_defaults` | xem dưới | giá trị rule thừa hưởng khi không tự khai | có |
 
+Kiểm tra bổ sung (vòng review 1): hai project cùng trỏ một `database.path` là **lỗi** (`config check`); khoá lạ trong các
+mục lồng (`flapping`, `datasource_policy`, `msg`, ...) chỉ **cảnh báo**; `telegram_proxies.enable: true` mà `ipaddr` còn là `x`
+là lỗi; `datasource_policy.proxies.enable` phải là boolean thật; `hysteresis` (cả trong `overrides`) phải ≥ 0 và ≤ 1e15;
+`repeat` nhỏ hơn `every` hoặc `interval` thì cảnh báo (nhắc tối đa một lần mỗi vòng). Sửa `database.path`, `logging.*`,
+`msg.telegram_workers` qua web/CLI sẽ kèm cảnh báo "restart required". `type` của channel không phân biệt hoa thường
+(`Telegram` = `telegram`). `projects.yml` rỗng/hỏng: ghi bị từ chối (không tự đặt mọi project về disabled); project tạm
+thời mất `main.yml` không bị xoá khỏi registry khi lưu. Thời lượng dưới 1 giây (`0.5s`) được làm tròn lên 1s.
+
 ### `rule_defaults`
 
 Các khoá được phép đặt mặc định: `for`, `repeat`, `every`, `groups`, `on_absent`, `notify`, `contacts`,

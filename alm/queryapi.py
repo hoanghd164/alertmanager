@@ -96,6 +96,7 @@ def token_revoke(db, token_id) -> Dict[str, Any]:
         if len(left) == len(rows):
             raise QueryApiError("not_found", "token not found")
         _store(db, left)
+        _HITS.pop(token_id, None)
     return {"revoked": token_id}
 
 
@@ -113,7 +114,10 @@ def token_check(db, token, now=None, rate=None, need="query") -> Dict[str, Any]:
     if need == "debug" and row.get("scope") != "debug":
         raise QueryApiError("forbidden", "this token has no access to the debug API (create a token with scope debug)")
     with _LOCK:
-        hits = _HITS[row["id"]] = [t for t in _HITS.get(row["id"], []) if now - t < 60]
+        live = set(str(r["id"]) for r in _load(db) if float(r.get("expires") or 0) > now)
+        for k in [k for k in _HITS if k not in live]:
+            _HITS.pop(k, None)                                  # revoked / expired token ids do not pile up
+        hits = _HITS[row["id"]] =[t for t in _HITS.get(row["id"], []) if now - t < 60]
         limit = RATE_PER_MIN if rate is None else int(rate)        # 0 = unlimited (set in Settings > Query API)
         if limit > 0 and len(hits) >= limit:
             raise QueryApiError("too_many", "more than %d requests per minute for this token (raise it in Settings > Query API)" % limit)

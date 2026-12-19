@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import time
+import urllib.parse
 from typing import Any, Dict, Optional
 
 
@@ -82,7 +83,7 @@ def _db_owner(path: str, tries: int = 3):
     table / no row: a legacy database); _READ_ERROR = the database could not be read (locked, corrupt ...) after `tries` tries."""
     for i in range(tries):
         try:
-            c = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3f"), uri=True, timeout=1.0)
+            c = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(os.path.abspath(path)), uri=True, timeout=1.0)
             try:
                 r = c.execute("SELECT value FROM meta WHERE key='project_dir'").fetchone()
             finally:

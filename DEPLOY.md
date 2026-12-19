@@ -88,6 +88,8 @@ cat /usr/local/bin/alm
 alm version
 ```
 
+Lưu ý: vì wrapper chạy bằng user `alm`, mọi đường dẫn ghi file (ví dụ `alm db backup --dest ...`) phải nằm chỗ user `alm` ghi được (dưới `$H`, ví dụ `$H/db/backup/`); muốn lưu ở nơi khác (`/root`...) thì `cp` bằng root sau đó.
+
 Kỳ vọng: `alm 2.0.0` (hoặc phiên bản hiện tại).
 
 ## 5. Project và config
@@ -386,14 +388,14 @@ Sao lưu DB định kỳ (an toàn khi engine chạy), ví dụ cron hằng ngà
 
 ```bash
 cat > /etc/cron.d/alm-backup <<EOF
-15 3 * * * root /usr/local/bin/alm db backup >/dev/null 2>&1
+15 3 * * * root /usr/local/bin/alm db backup >>/var/log/alm-backup.log 2>&1 && find $H/db/backup -type f -mtime +14 -delete || logger -t alm-backup "daily db backup or cleanup FAILED (see /var/log/alm-backup.log; old backups kept)"
 EOF
 alm db backup && ls -l "$H/db/backup"
 ```
 
-Lưu ý: cron trên chỉ sao lưu project mặc định (thêm một dòng `alm db backup -p <tên>` cho mỗi project khác); `db/backup/` không tự xoá bản cũ (dọn tay hoặc thêm `find "$H/db/backup" -mtime +14 -delete`). Cấu hình (settings, notify, rule) KHÔNG nằm trong DB: lấy bằng nút **Export config (.tar.gz)** ở Settings → Maintenance (file chứa bot token, giữ kín; không gồm DB, user, token API) và nạp lại bằng **Restore config from file**.
+Lưu ý: cron trên chỉ sao lưu project mặc định (thêm một dòng `alm db backup -p <tên>` cho mỗi project khác); dòng `find ... -mtime +14 -delete` xoá bản sao lưu quá 14 ngày; lỗi sao lưu được ghi vào `/var/log/alm-backup.log` và syslog (`logger -t alm-backup`), không bị nuốt. Cấu hình (settings, notify, rule) KHÔNG nằm trong DB: lấy bằng nút **Export config (.tar.gz)** ở Settings → Maintenance (file chứa bot token, giữ kín; không gồm DB, user, token API) và nạp lại bằng **Restore config from file**.
 
-Kèm sao lưu `$H/config/` (chứa token, giữ quyền 600). `db/backup/` không tự xoay vòng: dọn file cũ bằng tay.
+Kèm sao lưu `$H/config/` (chứa token, giữ quyền 600). `db/backup/` được dọn bởi dòng `find` trong cron ở trên (giữ 14 ngày).
 
 ## 13. Thêm project khác trên cùng máy
 
@@ -449,7 +451,9 @@ systemctl start alm-supervisor && alm engine resume
 
 ```bash
 systemctl disable --now alm-supervisor alm-web
-alm db backup --dest /root/alm-final-$(date +%Y%m%d).sqlite
+F=alm-final-$(date +%Y%m%d).sqlite
+alm db backup --dest "$H/db/backup/$F"                        # runs as user alm: it can only write under $H, not into /root
+cp "$H/db/backup/$F" /root/$F && chmod 600 /root/$F           # copy as root
 tar czf /root/alm-config-final.tgz -C "$H" config            # holds the bot token: keep private or destroy
 rm -f /etc/systemd/system/alm-supervisor.service /etc/systemd/system/alm-web.service /etc/cron.d/alm-backup /usr/local/bin/alm
 systemctl daemon-reload

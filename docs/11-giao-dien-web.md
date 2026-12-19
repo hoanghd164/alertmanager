@@ -30,7 +30,7 @@ alm web --host 127.0.0.1 --port 8080
 | Vai trò `viewer` | chỉ đọc. Mọi request ghi (trừ đổi mật khẩu/đăng xuất của chính mình) trả 403 `read-only account`; nút ghi bị ẩn hoặc vô hiệu; Test lab chỉ đọc |
 | Quản lý user | **chỉ bằng CLI** (`alm user add|passwd|del|lock|unlock`, [17 §11](17-cli-alm.md#11-quản-trị)); trang Settings chỉ liệt kê |
 | Khoá đăng nhập | 5 lần sai liên tiếp khoá cặp (user, IP) và khoá riêng theo IP 60 s, trả 429 + `Retry-After`; KHÔNG có khoá toàn cục theo user: bộ đếm theo user (50 lần/10 phút) chỉ ghi cảnh báo `possible password spraying on <user>` vào log và event `audit`, nên kẻ tấn công từ xa không thể khoá admin thật; tài khoản bị khoá thủ công trả cùng lỗi "sai mật khẩu" (không lộ mật khẩu đúng hay sai); bộ đếm nằm trong bộ nhớ tiến trình (restart là reset); `alm user unlock` chỉ reset bộ đếm của chính tiến trình CLI đó, KHÔNG xoá khoá đang nằm trong tiến trình web (chờ hết 60 s hoặc restart web); tên user do client gửi được làm sạch (repr, bỏ ký tự điều khiển, cắt 64 ký tự) trước khi ghi log/audit |
-| Hết phiên | phiên hết hạn sau 12 giờ không hoạt động; đổi mật khẩu/khoá/xoá user làm mọi phiên cũ của user đó mất hiệu lực (cookie gắn với dấu vân tay của password hash) |
+| Hết phiên | phiên hết hạn sau 12 giờ không hoạt động, và tối đa 7 ngày kể từ lúc đăng nhập dù vẫn đang dùng (`SESSION_MAX_SECONDS`, hết hạn thì 401 và phải đăng nhập lại); viewer thấy `/api/status`, `/api/overview`, kết quả debug-token đã bị rút gọn đường dẫn tuyệt đối về tên file (không lộ cách cài đặt), `GET /api/users` của viewer chỉ trả tài khoản của chính họ; debug token không đọc được `pragma_*` trong SQL; kết quả SQL debug cắt ở 4 MiB (`truncated=true`); `/api/ext/*`: sai token/project quá 30 lần/phút từ một IP bị 429, log cảnh báo tối đa 1 dòng/IP/phút; đổi mật khẩu/khoá/xoá user làm mọi phiên cũ của user đó mất hiệu lực (cookie gắn với dấu vân tay của password hash) |
 
 Đăng nhập sai không phân biệt "sai tên" hay "sai mật khẩu" (cùng thông báo `invalid username or password`).
 
@@ -94,7 +94,7 @@ web:
 | Phiên | cookie `alm_session` ký (`HttpOnly`, `SameSite=Lax`, `Secure` theo §5), khoá ký 32 byte ngẫu nhiên lưu ở `db/.web_secret` (mode `0600`, tạo lần đầu; mất file hoặc file rỗng/cắt cụt sau crash thì được tạo lại tự động, mọi phiên cũ hết hiệu lực); hết hạn sau 12 h không hoạt động |
 | CSRF | request ghi phải có `Content-Type: application/json`, `Origin` (nếu có) cùng host (`Origin: null` bị từ chối) **và** header `X-ALM-CSRF` bằng token của phiên (lấy từ `/api/me`) |
 | Mật khẩu | `scrypt` (N=2^14, r=8, p=1) + salt; so sánh hằng thời gian; hash không bao giờ ra API/log |
-| Throttle | 5 lần sai → khoá 60 s theo cặp (user, IP) và theo IP; thêm bộ đếm theo user 50 lần/10 phút chỉ để cảnh báo (log WARNING + event audit), không khoá. **Đứng sau proxy mà không bật `trust_proxy` thì mọi người cùng một IP** |
+| Throttle | 5 lần sai → khoá 60 s theo cặp (user, IP) và theo IP; thêm bộ đếm theo user 50 lần/10 phút chỉ để cảnh báo (log WARNING + event audit), không khoá. **Đứng sau proxy mà không bật `trust_proxy` thì mọi người cùng một IP** (một người gõ sai 5 lần là khoá cả nhóm 60 s): mỗi lần đăng nhập sai ghi log WARNING `login failed user=... ip=...`, kèm cảnh báo nếu thấy header `X-Forwarded-For` mà `trust_proxy` đang tắt |
 | Header | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP chặt (`default-src 'none'`, script/style chỉ `'self'`), `Cache-Control: no-store` cho `/api/*` |
 | Đầu vào | body ≤ 1 MB; tên project/regex/tham số được kiểm; project lạ trả 404 trước khi tới service; đường dẫn tĩnh bỏ qua file ẩn |
 | Lỗi | không trả stack trace; lỗi nội bộ chỉ ghi log |
@@ -205,6 +205,8 @@ echo 'https://alm.example.com' > ~/.config/alm/url
 bin/alm-query query 'ceph_mgr_status'
 bin/alm-query range 'sum by (cluster)(swift_handoff_parts)' --since 6h --step 300
 ```
+
+Ghi chú (vòng review 2): token hợp lệ được kiểm tra TRƯỚC khi áp giới hạn 429 (30 lần token sai/phút/IP), nên token đúng không bao giờ bị khoá vì IP đã có nhiều lần sai; chỉ request có token sai mới bị 429 và mới được tính. Gõ nhầm `?project=` với token đúng chỉ trả 401, không tính lần sai. Token `debug` và danh sách event của viewer chỉ che các đường dẫn cài đặt đã biết (thư mục gốc, config, file DB, thư mục log, home); mount point như `/var/lib/ceph` hay `/dev/sda1` giữ nguyên. Vòng review 3: mỗi đường dẫn đã biết được che cả dạng `realpath` và `abspath` (symlink, `/private/var` vs `/var`, base tương đối), bỏ qua đường dẫn ngắn dưới 4 ký tự; khớp có ranh giới hai đầu nên `/mnt/opt/alm` và `/opt/almost` không bị che nhầm. `alm project enable` từ chối bật project có file database trùng với project khác đang bật. Truy vấn SQL debug từ chối thêm `zeroblob`/`randomblob`.
 
 ## Nút `?` và key cấu hình
 

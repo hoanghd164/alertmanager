@@ -14,6 +14,26 @@ from .events import Event
 SEV_ORDER = {"info": 0, "warning": 1, "error": 2, "critical": 3}
 
 
+def json_safe(o):
+    """Copy of `o` with every NaN/Inf float replaced by None (NaN is not valid JSON; strict parsers reject it)."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [json_safe(v) for v in o]
+    return o
+
+
+def dumps_safe(o, **kw):
+    """json.dumps that never emits NaN/Infinity: the fast path is strict, a non-finite value falls back to json_safe()."""
+    import json
+    try:
+        return json.dumps(o, allow_nan=False, **kw)
+    except ValueError:
+        return json.dumps(json_safe(o), allow_nan=False, **kw)
+
+
 # ---------------------------------------------------------------- data classes
 @dataclass
 class Settings:
@@ -77,8 +97,8 @@ class Entry:
         return (self.rule_id, self.grp, self.skey, json.dumps(self.labels, sort_keys=True, separators=(",", ":")), self.state, self.band,
                 self.sev, self.value, self.since, self.notified_at, self.pend_n, self.rec_n, self.abs_n, self.cand, self.cand_n,
                 int(self.quiet), int(self.announced), self.flaps, self.flap_until, self.closed_at,
-                json.dumps(self.pending_resolved) if self.pending_resolved else None, json.dumps(self.receivers),
-                self.last_seen, self.nodata_since, json.dumps(self.extra) if self.extra else None)
+                dumps_safe(self.pending_resolved) if self.pending_resolved else None, json.dumps(self.receivers),
+                self.last_seen, self.nodata_since, dumps_safe(self.extra) if self.extra else None)
 
     @classmethod
     def from_row(cls, r):
@@ -104,6 +124,8 @@ class Ctx:
 # ---------------------------------------------------------------- classification
 def fmt_thr(t):
     t = float(t)
+    if not math.isfinite(t):
+        return "NaN" if t != t else ("Inf" if t > 0 else "-Inf")
     return str(int(t)) if t.is_integer() else repr(t)
 
 
@@ -150,7 +172,7 @@ def _level_hit(when, value, thr):
 
 def classify(rule, labels, value, cur_key=""):
     """Band the value falls in (None = OK). Applies hysteresis relative to the currently notified band."""
-    if value is None or (isinstance(value, float) and (math.isnan(value) or math.isinf(value))):
+    if value is None or (isinstance(value, float) and math.isnan(value)):      # only NaN is neutral; +/-Inf compare normally
         return None
     if kind_of(rule) == "levels":
         levels, hyst = _levels_for(rule, labels)
@@ -270,7 +292,8 @@ def step(rule, entry, value, ctx, labels, grp, skey):
             pr = e.pending_resolved
             e.pending_resolved = None
             ev.append(Event(kind="resolved", rule_id=rule.id, grp=grp, skey=skey, severity=pr.get("severity", ""), value=pr.get("value"),
-                            band=pr.get("band", ""), labels=dict(labels), vars=pr.get("vars", {}), ts=now))
+                            band=pr.get("band", ""), labels=dict(labels), vars=pr.get("vars", {}), ts=now,
+                            receivers=list(e.receivers)))            # the old episode's receivers, before the reset below
         # failing again: reopen
         if e.flap_until and now > e.flap_until:
             flaps, flap_until = 0, 0.0
@@ -290,6 +313,8 @@ def step(rule, entry, value, ctx, labels, grp, skey):
         e.pending_resolved = None
         e.announced = had_deferred            # a RESOLVED that was never sent: the receiver still sees one open episode
         e.quiet = False
+        if not had_deferred:
+            e.receivers = []                  # a NEW episode is routed afresh; only a continued (deferred-resolved) one keeps them
         e.extra["name"] = band.name
         if had_deferred:
             e.extra["carry_resolved"] = carry   # V2: if this reopening turns out to be a blip, the owed RESOLVED is still delivered
@@ -516,7 +541,7 @@ def simulate(rule, values, interval_s=30, settings=None, route=None, baseline=Fa
 def _sim_text(rule, x, fmt_duration):
     emo = {"info": "ℹ️ Info", "warning": "⚠️ Warning", "error": "❌ Error", "critical": "🔥 Critical"}.get(x.severity, x.severity)
     unit = getattr(rule, "unit", "") or ""
-    what = ("%s%s" % (fmt_thr(x.value) if x.value is not None and float(x.value).is_integer() else x.value, unit)) if kind_of(rule) == "levels" else "[%s]" % x.vars.get("state", "")
+    what = ("%s%s" % (fmt_thr(x.value) if x.value is not None and (float(x.value).is_integer() or not math.isfinite(float(x.value))) else x.value, unit)) if kind_of(rule) == "levels" else "[%s]" % x.vars.get("state", "")
     k = x.kind
     if k in ("alert", "band_up"):
         return "%s: %s %s" % (emo, rule.title, what)
